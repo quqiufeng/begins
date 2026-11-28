@@ -1,6 +1,8 @@
 -- apps/music.lua — 音乐播放器（/root/music.sh = mpv 全屏 + 频谱 + 列表 OSD）
 --
 -- 控制口是 mpv 的 JSON IPC：/tmp/m.sock，一行一个 JSON 请求，一行 JSON 应答。
+--   {"command":["script-message","music-select","up"]}    歌单光标上移（pl-osd.lua 处理）
+--   {"command":["script-message","music-select","play"]}  播光标那首（光标已在当前曲 = 播放/暂停）
 --   {"command":["cycle","pause"]}       播放/暂停
 --   {"command":["playlist-next","force"]} 下一首（force=队列末尾也切）
 --   {"command":["add","volume",5]}      音量 ±
@@ -18,9 +20,12 @@ local M = {
 M.socket = os.getenv("MUSIC_SOCK") or "/tmp/m.sock"
 
 M.map = {
-	-- 播放/暂停
-	ENTER = "toggle", KPENTER = "toggle", OK = "toggle", SELECT = "toggle",
-	SPACE = "toggle", PLAYPAUSE = "toggle", PLAY = "toggle", PAUSE = "toggle",
+	-- 歌单光标：上下选歌，OK 播
+	UP = "selup", DOWN = "seldown", PAGEUP = "selup", PAGEDOWN = "seldown",
+	CHANNELUP = "selup", CHANNELDOWN = "seldown",
+	-- 播放/暂停（光标不在当前曲时 OK = 跳到光标那首）
+	ENTER = "play", KPENTER = "play", OK = "play", SELECT = "play",
+	SPACE = "toggle", PLAYPAUSE = "toggle", PLAY = "play", PAUSE = "toggle",
 	-- 上一首 / 下一首
 	RIGHT = "next", NEXTSONG = "next",
 	LEFT = "prev", PREVIOUSSONG = "prev",
@@ -36,6 +41,9 @@ M.map = {
 }
 
 local CMD = {
+	selup = '{"command":["script-message","music-select","up"]}',
+	seldown = '{"command":["script-message","music-select","down"]}',
+	play = '{"command":["script-message","music-select","play"]}',
 	toggle = '{"command":["cycle","pause"]}',
 	next = '{"command":["playlist-next","force"]}',
 	prev = '{"command":["playlist-prev","force"]}',
@@ -49,6 +57,7 @@ local CMD = {
 -- 长按连发：切歌/音量可以重复，开关类不行
 function M.repeatable(action)
 	return action == "next" or action == "prev" or action == "volup" or action == "voldn"
+		or action == "selup" or action == "seldown"
 end
 
 local function ipc(env, json, ms)
