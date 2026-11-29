@@ -155,6 +155,11 @@ hp = cfg.usb.enabled and hotplug.new(cfg, {
 refresh_roots()
 
 local running = true
+-- 让出显示器但不退出进程：外部 app（播放器/阅读器）要独占 KMS 时，
+-- 桌面 win:suspend() 放掉 DRM master，进程和全部状态保留，主循环继续跑
+-- （自动化口照常应答），回来 view.restore 重新开窗。
+-- 这样不必 systemctl stop desktop —— 停服务会把进程连目录/纹理/字号一起丢掉。
+local yielded = false
 local dirty = true
 local last_clock = ""
 local need_scan = true
@@ -441,7 +446,7 @@ local CAPS = {
 		ping = true, list = true, state = true, brief = true, digest = true,
 		click = true, key = true, call = true,
 	},
-	click = { "^nav%.[a-z]+$", "^select%.", "^open%." },
+	click = { "^nav%.[a-z]+$", "^select%.", "^open%.", "^view%.yield$", "^view%.restore$" },
 	keys = {
 		LEFT = true, RIGHT = true, UP = true, DOWN = true,
 		PAGEUP = true, PAGEDOWN = true, HOME = true, END = true,
@@ -454,7 +459,8 @@ local CAPS = {
 	},
 	calls = {
 		"^app%.capture$", "^app%.goto$", "^app%.rescan$", "^app%.size$",
-		"^app%.key$", "^reader%.[%w_.]+$", "^player%.[%w_.]+$",
+		"^app%.key$", "^app%.yield$", "^app%.restore$",
+		"^reader%.[%w_.]+$", "^player%.[%w_.]+$",
 	},
 }
 
@@ -577,8 +583,38 @@ local ACTIONS = {
 	"nav.left", "nav.right", "nav.up", "nav.down", "nav.pageup", "nav.pagedown",
 	"nav.home", "nav.end", "nav.ok", "nav.back", "nav.refresh", "nav.roots",
 	"nav.menu", "nav.theme", "nav.fontup", "nav.fontdown", "nav.fontreset",
-	"view.screenshot", "view.quit",
+	"view.screenshot", "view.quit", "view.yield", "view.restore",
 }
+
+-- 让出显示器：销毁 renderer + 窗口、放掉 DRM master，进程留下继续跑。
+-- 之前 suspend/restore 的调用方是 launcher:open（阻塞等外部 app 退出），
+-- 这里给外部一条异步通路：谁要独占屏幕谁来要，桌面自己让，不关进程。
+local function yield_display()
+	if yielded then return { ok = true, yielded = true, already = true } end
+	if not win.ren then return { ok = false, error = "renderer 已交出（外部 app 正在跑）" } end
+	win:suspend()
+	yielded = true
+	logf("让出显示器（进程保留，后台继续跑）")
+	return { ok = true, yielded = true, w = win.W, h = win.H }
+end
+
+local function restore_display()
+	if not yielded then return { ok = true, yielded = false, already = true } end
+	local ok, err = win:resume()
+
+	if not ok then
+		-- 拿不回来就别装死：状态回成"没让出"，外部按 next 逻辑重试
+		yielded = false
+		logf("收回显示器失败：" .. tostring(err))
+		return { ok = false, yielded = false, error = tostring(err) }
+	end
+	yielded = false
+	theme.fit(win.H)
+	layout()
+	dirty = true
+	logf(("显示器已收回 %dx%d"):format(win.W, win.H))
+	return { ok = true, yielded = false, w = win.W, h = win.H }
+end
 
 local function action_map()
 	return {
@@ -607,6 +643,9 @@ local function action_map()
 			return { ok = p ~= nil, path = p }
 		end,
 		["view.quit"] = function() running = false; return true end,
+		-- 让出 / 收回显示器：进程不退出，后台继续跑
+		["view.yield"] = function() return yield_display() end,
+		["view.restore"] = function() return restore_display() end,
 	}
 end
 
@@ -660,6 +699,7 @@ auto = automation.start(cfg.sock, {
 		for k, v in pairs(sem:state()) do st[k] = v end
 		st.preview = pv.open and pv.idx or false
 		st.window = { w = win.W, h = win.H, driver = win.driver }
+		st.yielded = yielded
 		st.cols, st.rows = g.cols, g.rows
 		st.visible = g.rows * g.cols
 		st.roots = {}
@@ -689,6 +729,10 @@ auto = automation.start(cfg.sock, {
 		local KEY_BACK = {
 			BACK = true, ESC = true, EXIT = true, QUIT = true, STOPCD = true,
 		}
+		-- 让出/收回显示器：外部 app 跑着时也必须能要（yield 幂等）
+		if how == "click" and (id == "view.yield" or id == "view.restore") then
+			return (id == "view.yield") and yield_display() or restore_display()
+		end
 		local back = (how == "click") and CLICK_BACK[id] or false
 
 		if how ~= "click" then back = KEY_BACK[id] or false end
@@ -732,6 +776,10 @@ auto = automation.start(cfg.sock, {
 		elseif fn == "app.quit" then
 			running = false
 			return { ok = true }
+		elseif fn == "app.yield" then
+			return yield_display()
+		elseif fn == "app.restore" then
+			return restore_display()
 		elseif fn:match("^reader%.") then
 			return reader_call(fn, args)
 		elseif fn:match("^player%.") then
@@ -812,7 +860,9 @@ while running do
 	local t0 = sdl.ticks()
 	local handled = 0
 
-	while sdl.poll(ev) do
+	-- 让出显示器期间窗口/ renderer 都已销毁：再 poll 只会拿到陈旧事件，
+	-- 有 keybd 走自动化口，这里跳过，主循环其余部分（auto/hp/deferred）照跑
+	while (not yielded) and sdl.poll(ev) do
 		local ty = ev.type
 
 		if ty == sdl.QUIT then
@@ -866,7 +916,7 @@ while running do
 
 	if now ~= last_clock then last_clock = now; dirty = true end
 	if bar:tick() then dirty = true end
-	if dirty then draw() end
+	if dirty and not yielded then draw() end
 
 	local spent = sdl.ticks() - t0
 
