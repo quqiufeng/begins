@@ -182,6 +182,16 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 		})
 	end
 	add_app({ name = "本机", kind = "host", meta = "本机文件", goto = M.home })
+	-- 命令行：lite 的 TUI 跑在 VT1 上（这是台常显设备，命令行也得能遥控操作，
+	-- 所以不是 exec 一个 shell 了事，见 deploy/lite.sh 里的三条理由）。
+	-- 脚本不在就不出现，开发机上不着痕迹。
+	if exists(env("DESKTOP_TERM_APP_CMD", "/root/lite.sh")) then
+		add_app({
+			name = "lite", kind = "term", meta = "终端",
+			app = true,
+			cmd = env("DESKTOP_TERM_APP_CMD", "/root/lite.sh"),
+		})
+	end
 	-- 音乐：mpv 全屏（频谱 + 播放列表 OSD）放 NAS 曲库，遥控由 keybd 的
 	-- apps/music.lua 走 mpv 的 IPC 口 /tmp/m.sock（键位见那个文件）。
 	-- 脚本在 /root/music.sh（deploy/music.sh），歌单默认 /root/music.m3u。
