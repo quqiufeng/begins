@@ -2,7 +2,7 @@
 # x98h（H618 百兆网口版）新机器一键装内核 7.2.12-x98
 #
 # 一条命令:
-#   curl -fsS -u '18072858035:<WEBDAV_PASS>' -O http://192.168.1.53:5005/sata11-18072858035/X98H/install-x98h-kernel.sh && bash install-x98h-kernel.sh
+#   curl -fsS -u "$WEBDAV_USER:$WEBDAV_PASS" -O http://192.168.1.53:5005/sata11-18072858035/X98H/install-x98h-kernel.sh && bash install-x98h-kernel.sh
 #
 # 开关（原样透传给包里的 install.sh）:
 #   -y                  不问直接装
@@ -19,7 +19,8 @@ KVER=7.2.12-x98
 NAME=x98h-kernel-$KVER
 WANT_SHA=10fbd727e15c3c484d077071ea379abc8fbbcb5418c6cdb1fed748db29fc195e
 BASE="${X98_BASE:-http://192.168.1.53:5005/sata11-18072858035/X98H}"
-USERPASS="${X98_AUTH:-18072858035:<WEBDAV_PASS>}"
+# 凭据不落在仓库里：优先 X98_AUTH，其次环境里的 WEBDAV_USER/WEBDAV_PASS
+USERPASS="${X98_AUTH:-${WEBDAV_USER:-}:${WEBDAV_PASS:-}}"
 LOCAL_TAR=""
 PASS_ARGS=()
 
