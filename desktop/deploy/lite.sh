@@ -11,42 +11,103 @@
 #
 # 退出路径反过来走：解绑 fbcon（回到桌面持有 master 前的状态）→ 拉起 keybd
 # → 桌面 run() 结束后自己 resume。全程不动 desktop.service。
+#
+# 「已经有了就别再起第二个」：VT1 上若已有 lite 在直推显示器，它就该独占屏幕，
+# 这个脚本只负责把 VT 切过去、守着它退出，然后照常解绑回桌面。以前是无条件再
+# 起一个：openvt 抢 console 失败（rc=8）就崩，而旧的那个还在跑 —— 桌面拿到
+# master，旧 lite 变成后台空转（实测 47% CPU），lite 自己的退出码还被 openvt
+# 的 rc=8 顶掉，日志里完全看不出到底为什么退。
 set -u
 
 LITE=${LITE_BIN:-/root/.local/share/lite/tools/lite}
 VTCON=${VTCON_BIND:-/sys/class/vtconsole/vtcon1/bind}
-LOG=/tmp/lite-tty.log
+MEMLOCK=${MEMLOCK_PATH:-/root/mem.lock}
+LOG=${LITE_LOG:-/tmp/lite-tty.log}
 VT=${TERM_VT:-1}
 
 say() { echo "[lite.sh $(date +%H:%M:%S)] $*"; }
 
 [ -x "$LITE" ] || { echo "[lite.sh] 找不到 $LITE"; exit 1; }
 
+# ---- keybd：进出各管一次 -------------------------------------------------
 kb=no
-if systemctl is-active --quiet keybd; then
+keybd_off() {
+	systemctl is-active --quiet keybd || { kb=yes; return 0; }  # 别人停的，退出时我们负责拉起
 	# keybd 停掉才放得开 evdev 独占；起不动也只是少个遥控，不拦着进命令行
 	if systemctl stop keybd; then kb=yes; say "keybd 已停（键盘交还 tty）"
 	else say "提示：keybd 停不下来，键盘可能还是被它独占"; fi
-fi
+}
+keybd_on() { [ "$kb" = yes ] && systemctl start keybd && say "keybd 已恢复"; }
 
 cleanup() {
 	local rc=$?
 	if [ -w "$VTCON" ] && [ "$(cat "$VTCON" 2>/dev/null)" != 0 ]; then
 		echo 0 > "$VTCON" 2>/dev/null && say "fbcon 已解绑（交还给桌面）"
 	fi
-	[ "$kb" = yes ] && systemctl start keybd && say "keybd 已恢复"
+	keybd_on
 	exit $rc
 }
 trap cleanup INT TERM HUP QUIT EXIT
 
-# 桌面已 suspend，fbcon 还绑在 0 上；绑回去 tty1 才有画面。
+# ---- 已经在 VT$VT 上直推显示器的 lite？ ----------------------------------
+# fbterm 自己开 pty，lite 的 tty 是 pts/N，所以不能看 lite 的 tty；
+# 看它的祖先里有没有「本脚本起的 fbterm / openvt -c $VT」。
+ppid_of() { sed -n 's/^[0-9]* (.*) . \(.*\)$/\1/p' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f1; }
+on_vt() {
+	local p=$1 depth=0
+	while [ -n "$p" ] && [ "$p" != 0 ] && [ "$p" != 1 ] && [ "$depth" -lt 16 ]; do
+		case "$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null)" in
+			*openvt*-c\ "$VT"*) return 0 ;;
+			*/fbterm\ *|fbterm\ *) return 0 ;;
+		esac
+		p=$(ppid_of "$p"); depth=$((depth + 1))
+	done
+	return 1
+}
+
+find_live() {
+	local cand
+	# mem.lock 的持有者就是那个可写的 TUI；pgrep 只是兜底（比如它没抢到锁）
+	for cand in $(cut -d' ' -f1 "$MEMLOCK" 2>/dev/null) \
+	            $(pgrep -f 'lua/main\.lua' 2>/dev/null); do
+		case "$cand" in ''|*[!0-9]*|1) continue ;; esac
+		kill -0 "$cand" 2>/dev/null || continue
+		if on_vt "$cand"; then echo "$cand"; return 0; fi
+	done
+	return 1
+}
+
+# ---- 桌面已 suspend，fbcon 还绑在 0 上；绑回去 tty1 才有画面。 ------------
 # 这一步会让 CRTC 切到 fbcon 自己的模式，退出时再解绑由桌面摆回原分辨率，
 # 一进一出会闪一下 —— 这是 fbcon 与 DRM 直出共存的代价，play.sh 同样如此。
-if [ -w "$VTCON" ]; then
-	echo 1 > "$VTCON" 2>/dev/null || say "提示：$VTCON 写不进去"
-else
-	say "提示：$VTCON 不可写，tty1 可能是黑屏"
+fbcon_bind() {
+	if [ -w "$VTCON" ]; then
+		echo 1 > "$VTCON" 2>/dev/null || say "提示：$VTCON 写不进去"
+	else
+		say "提示：$VTCON 不可写，tty$VT 可能是黑屏"
+	fi
+}
+
+if live=$(find_live); then
+	# 它已经在独占显示器：切过去，别再起一个抢 console
+	say "lite 已在 VT$VT 上跑（pid $live），切过去独占显示"
+	# 这里绝对不能碰 vtcon：那个 lite 的画面是 fbterm 自己 mmap /dev/fb0 画的，
+	# 把 fbcon 绑回来它就接管 console 重画一张空白 tty1 —— 屏幕直接黑掉（实测过）。
+	# 只有「要起新实例」那条路才需要先把 fbcon 绑回去给 tty 撑住字形。
+	keybd_off
+	if command -v chvt >/dev/null 2>&1; then
+		chvt "$VT" || say "提示：chvt $VT 失败，按 Ctrl+Alt+F$VT 手动切"
+	else
+		say "提示：没装 chvt，按 Ctrl+Alt+F$VT 手动切到命令行"
+	fi
+	# 桌面 run() 还卡在本脚本上，所以不能立刻退出（那会让桌面 resume 抢回 master）
+	while kill -0 "$live" 2>/dev/null; do sleep 1; done
+	say "VT$VT 上的 lite 已退出，回桌面"
+	exit 0
 fi
+
+keybd_off
+fbcon_bind
 
 # 字体：不用 fbcon 的点阵，改用 fbterm —— 它自己 mmap /dev/fb0 画字，走 fontconfig
 # 渲染 ttf，能指定字体和字号，中文才有字形。fbcon 这条路在 meson 上走不通：
@@ -65,12 +126,24 @@ export LITE_ESC_QUIT=1
 # fbterm 的 TERM 是它自己的 terminfo（f/b/fbterm），lite 的 TUI 只吐 ANSI 序列，
 # 走 fbterm 才能拿到 ttf 字形；没有 fbterm 就照旧直跑，至少还能用。
 cd /root || cd /
-# -w 等子进程退出，-s 切到该 VT，-f 允许占用已有 getty 的 VT
+# lite 自己的退出码单独记一行：openvt 抢不到 console 会返回 8，把它当 lite 的
+# 退出码写进日志只会误导（上一轮就是这么查歪的）。
+RUN='echo "[lite.sh $(date +%H:%M:%S)] lite 自身 rc=$?"'
+# 切 VT 自己做，不给 openvt 传 -s：-s 在退出时会 KDISALLOCATE 当前 VT，而 tty1 正是
+# active，内核不给解分配 → 每次都刷 "openvt: Couldn't deallocate console 1" 并让
+# openvt 返回 8（实测最小用例：-w -f 无报错 rc=0，加 -s 就 rc=8）。目标 VT 本来就是
+# 桌面所在的 active VT，这步几乎总是空操作，但换个 VT 号时还得切。
+cur=$(cat /sys/class/tty/tty0/active 2>/dev/null)
+if [ "$cur" != "tty$VT" ] && command -v chvt >/dev/null 2>&1; then
+	chvt "$VT" 2>/dev/null || say "提示：chvt $VT 失败，按 Ctrl+Alt+F$VT 手动切"
+fi
+# -w 等子进程退出，-f 允许占用已有 getty 的 VT
 # （不用 set -- 改写位置参数：say() 里的 $* 会跟着变）
 if command -v fbterm >/dev/null 2>&1; then
-	TERM=fbterm openvt -c "$VT" -w -s -f -- \
-		fbterm -n "$LITE_FONT" -s "$LITE_FONT_SIZE" -- "$LITE" >>"$LOG" 2>&1
+	TERM=fbterm openvt -c "$VT" -w -f -- \
+		fbterm -n "$LITE_FONT" -s "$LITE_FONT_SIZE" -- \
+		sh -c "\"$LITE\"; $RUN" >>"$LOG" 2>&1
 else
-	openvt -c "$VT" -w -s -f -- "$LITE" >>"$LOG" 2>&1
+	openvt -c "$VT" -w -f -- sh -c "\"$LITE\"; $RUN" >>"$LOG" 2>&1
 fi
-say "lite 已退出（rc=$?），回桌面"
+say "openvt 返回 rc=$?，回桌面"
