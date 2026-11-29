@@ -48,17 +48,29 @@ else
 	say "提示：$VTCON 不可写，tty1 可能是黑屏"
 fi
 
-# 8x16 在 2560x1440 上是 320x90 格，太小，换粗一点的（有就换，没有就算了）
-for f in /usr/share/consolefonts/Lat15-Terminus16.psf.gz \
-         /usr/share/consolefonts/Latin1-Terminus16.psf.gz; do
-	[ -r "$f" ] && { setfont "$f" 2>/dev/null && break; }
-done
+# 字体：不用 fbcon 的点阵，改用 fbterm —— 它自己 mmap /dev/fb0 画字，走 fontconfig
+# 渲染 ttf，能指定字体和字号，中文才有字形。fbcon 这条路在 meson 上走不通：
+# 内核没实现 KDFONTOP，setfont 直接 "Function not implemented"（rc=71），
+# 点阵换不了，8x16 在 2560 宽上有 320 列，小得没法看。
+LITE_FONT=${LITE_FONT:-TsangerJinKai02}
+LITE_FONT_SIZE=${LITE_FONT_SIZE:-18}
+if ! command -v fbterm >/dev/null 2>&1; then
+	say "提示：没装 fbterm，退回内核点阵字体（中文会缺字）"
+fi
 
 say "VT$VT 上启动 lite（退出：遥控「返回」= ESC，或 lite 里 /exit、Ctrl+D）"
 # LITE_ESC_QUIT=1：让 lite 把空闲时的 ESC（遥控「返回」）当成退出键 —— 电视上只有遥控，
 # 没有 Ctrl+D 可敲。lite 里必须同时支持孤立 ESC 超时派发（tui/input.lua 的 flush）。
 export LITE_ESC_QUIT=1
+# fbterm 的 TERM 是它自己的 terminfo（f/b/fbterm），lite 的 TUI 只吐 ANSI 序列，
+# 走 fbterm 才能拿到 ttf 字形；没有 fbterm 就照旧直跑，至少还能用。
 cd /root || cd /
-# -w 等 lite 退出，-s 切到该 VT，-f 允许占用已有 getty 的 VT
-openvt -c "$VT" -w -s -f -- "$LITE" >>"$LOG" 2>&1
+# -w 等子进程退出，-s 切到该 VT，-f 允许占用已有 getty 的 VT
+# （不用 set -- 改写位置参数：say() 里的 $* 会跟着变）
+if command -v fbterm >/dev/null 2>&1; then
+	TERM=fbterm openvt -c "$VT" -w -s -f -- \
+		fbterm -n "$LITE_FONT" -s "$LITE_FONT_SIZE" -- "$LITE" >>"$LOG" 2>&1
+else
+	openvt -c "$VT" -w -s -f -- "$LITE" >>"$LOG" 2>&1
+fi
 say "lite 已退出（rc=$?），回桌面"
