@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#0b0f14">
+<title>遥控器 · x98h</title>
+<style>
+  :root{
+    --bg:#0b0f14; --card:#141b23; --card2:#1b242e; --line:#26313d;
+    --txt:#e8eef5; --dim:#8b9aab; --acc:#3ddc97; --acc2:#2bb3ff; --warn:#ffb454;
+    --r:16px;
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%}
+  body{
+    background:radial-gradient(1200px 600px at 50% -10%,#16222e 0%,var(--bg) 60%);
+    color:var(--txt);
+    font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Noto Sans SC",sans-serif;
+    display:flex;justify-content:center;
+    padding:12px 12px calc(12px + env(safe-area-inset-bottom));
+  }
+  #app{width:100%;max-width:440px;display:flex;flex-direction:column;gap:10px}
+
+  /* 顶部状态 */
+  .top{display:flex;align-items:center;gap:8px;padding:2px 4px}
+  .dot{width:8px;height:8px;border-radius:50%;background:#e5484d;box-shadow:0 0 8px #e5484d88;flex:0 0 auto}
+  .dot.on{background:var(--acc);box-shadow:0 0 10px var(--acc)}
+  .who{font-size:13px;color:var(--dim)}
+  .who b{color:var(--txt);font-weight:600}
+  .badge{
+    margin-left:auto;font-size:12px;padding:3px 9px;border-radius:999px;
+    background:#1d2a36;color:var(--acc2);border:1px solid #274257;
+  }
+  .badge.focus{color:var(--acc);border-color:#1f4d3b;background:#12281f}
+
+  /* 卡片 */
+  .card{background:linear-gradient(180deg,var(--card) 0%,#111820 100%);
+        border:1px solid var(--line);border-radius:var(--r);padding:12px}
+
+  /* 媒体区 */
+  .mrow{display:flex;align-items:baseline;gap:8px}
+  .title{font-size:15px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1}
+  .pcount{font-size:12px;color:var(--dim);flex:0 0 auto}
+  .sub{font-size:12px;color:var(--dim);margin-top:2px;display:flex;justify-content:space-between}
+  .bar{height:6px;border-radius:99px;background:#0c1218;margin-top:8px;overflow:hidden}
+  .bar>i{display:block;height:100%;width:0;border-radius:99px;
+         background:linear-gradient(90deg,var(--acc2),var(--acc));transition:width .3s}
+
+  /* 遥控盘 */
+  .pad{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+  .pad .k{height:64px;font-size:20px}
+  .k{
+    display:flex;align-items:center;justify-content:center;
+    background:var(--card2);border:1px solid var(--line);border-radius:14px;
+    color:var(--txt);font-size:14px;font-weight:600;user-select:none;
+    transition:transform .06s,background .12s,border-color .12s,box-shadow .12s;
+  }
+  .k:active,.k.hit{background:#27384a;border-color:var(--acc2);
+    transform:scale(.96);box-shadow:0 0 0 1px var(--acc2) inset}
+  .k.ok{background:linear-gradient(180deg,#1d4f3c,#153a2d);border-color:#2b7d5f;color:#b9f5da;font-size:17px}
+  .k.ok:active,.k.ok.hit{background:#22684d;border-color:var(--acc)}
+  .k.back{color:var(--warn)}
+  .k.ghost{background:transparent;color:var(--dim);font-weight:500;font-size:13px}
+  .k.wide{grid-column:span 1}
+
+  /* 播放控制 */
+  .row{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+  .row.four{grid-template-columns:repeat(4,1fr)}
+  .row.five{grid-template-columns:repeat(5,1fr)}
+  .row .k{height:52px;font-size:14px}
+
+  /* 截图 */
+  .shot{width:100%;border-radius:12px;border:1px solid var(--line);display:none;background:#000}
+  .shot.on{display:block}
+  .hint{font-size:12px;color:var(--dim);text-align:center;padding:2px}
+
+  /* toast */
+  #toast{position:fixed;left:50%;bottom:calc(22px + env(safe-area-inset-bottom));
+    transform:translate(-50%,14px);opacity:0;pointer-events:none;
+    background:#1e2b38;border:1px solid #2f4256;color:#dbe7f3;
+    padding:8px 14px;border-radius:999px;font-size:13px;max-width:80vw;
+    transition:opacity .18s,transform .18s;z-index:9}
+  #toast.on{opacity:1;transform:translate(-50%,0)}
+  #toast.bad{border-color:#6b2b2f;color:#ffc9cb;background:#2a191b}
+</style>
+</head>
+<body>
+<div id="app">
+  <div class="top">
+    <span class="dot" id="dot"></span>
+    <span class="who" id="who">连接中…</span>
+    <span class="badge" id="focus">—</span>
+  </div>
+
+  <!-- 媒体 -->
+  <div class="card" id="mediaCard">
+    <div class="mrow">
+      <div class="title" id="title">没有在播的曲目</div>
+      <div class="pcount" id="pcount"></div>
+    </div>
+    <div class="sub"><span id="tpos">0:00</span><span id="tdur">0:00</span></div>
+    <div class="bar"><i id="prog"></i></div>
+  </div>
+
+  <!-- 遥控盘 -->
+  <div class="pad">
+    <div class="k ghost" data-key="MENU">菜单</div>
+    <div class="k" data-key="UP">▲</div>
+    <div class="k ghost" data-key="INFO">信息</div>
+
+    <div class="k" data-key="LEFT">◀</div>
+    <div class="k ok" data-key="OK">OK</div>
+    <div class="k" data-key="RIGHT">▶</div>
+
+    <div class="k back" data-key="BACK">返回</div>
+    <div class="k" data-key="DOWN">▼</div>
+    <div class="k ghost" data-key="HOME">首页</div>
+  </div>
+
+  <!-- 翻页 / 选歌 -->
+  <div class="row">
+    <div class="k" data-key="PAGEUP">上一页</div>
+    <div class="k" data-key="CHANNELUP">选集 −</div>
+    <div class="k" data-key="CHANNELDOWN">选集 +</div>
+    <div class="k" data-key="PAGEDOWN">下一页</div>
+  </div>
+
+  <!-- 播放 -->
+  <div class="card">
+    <div class="row four" style="margin-bottom:8px">
+      <div class="k" data-media="prev">⏮</div>
+      <div class="k" data-media="toggle" id="btnPlay">▶ 播放</div>
+      <div class="k" data-media="next">⏭</div>
+      <div class="k" data-media="mute">🔇 静音</div>
+    </div>
+    <div class="row four">
+      <div class="k" data-media="volup">音量 +</div>
+      <div class="k" data-media="voldn">音量 −</div>
+      <div class="k" data-media="seek" data-delta="-10">« 10s</div>
+      <div class="k" data-media="seek" data-delta="10">10s »</div>
+    </div>
+  </div>
+
+  <!-- 屏幕 -->
+  <div class="row" style="grid-template-columns:repeat(2,1fr)">
+    <div class="k" id="btnShot">📺 看屏幕</div>
+    <div class="k ghost" id="btnLive">自动刷新：关</div>
+  </div>
+  <img class="shot" id="shot" alt="屏幕">
+  <div class="hint" id="hint">长按方向键 / 音量键可连发</div>
+</div>
+<div id="toast"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+let toastTimer = null;
+function toast(msg, bad) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.className = 'on' + (bad ? ' bad' : '');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.className = '', 1600);
+}
+
+async function api(path, body) {
+  const opt = body ? {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)} : {};
+  const r = await fetch(path, opt);
+  let j = null;
+  try { j = await r.json(); } catch (e) { j = {ok:false, error:'非 JSON 应答 ' + r.status}; }
+  return j;
+}
+
+/* ---------- 发键 ---------- */
+async function sendKey(name, count) {
+  const j = await api('/api/key', {name, count: count || 1});
+  if (!j.ok) toast(j.error || '发键失败', true);
+  return j;
+}
+
+/* 长按连发：按下 350ms 后开始，每 180ms 一个（键名合法才连发） */
+const REPEATABLE = new Set(['UP','DOWN','LEFT','RIGHT','VOLUMEUP','VOLUMEDOWN',
+  'CHANNELUP','CHANNELDOWN','PAGEUP','PAGEDOWN','NEXT','PREVIOUS']);
+function bindHold(el) {
+  const key = el.dataset.key;
+  if (!key) return;
+  let t1 = null, t2 = null;
+  const stop = () => { clearTimeout(t1); clearInterval(t2); t1 = t2 = null;
+                       el.classList.remove('hit'); };
+  const start = (e) => {
+    e.preventDefault();
+    el.classList.add('hit');
+    sendKey(key);
+    if (REPEATABLE.has(key)) {
+      t1 = setTimeout(() => { t2 = setInterval(() => sendKey(key), 180); }, 350);
+    }
+  };
+  el.addEventListener('pointerdown', start);
+  el.addEventListener('pointerup', stop);
+  el.addEventListener('pointercancel', stop);
+  el.addEventListener('pointerleave', stop);
+}
+
+/* ---------- 播放器 ---------- */
+async function media(action, extra) {
+  const j = await api('/api/media', Object.assign({action}, extra || {}));
+  if (!j.ok) toast(j.error || (action + ' 失败'), true);
+  setTimeout(loadState, 120);
+}
+
+/* ---------- 状态 ---------- */
+const fmt = s => {
+  s = Math.max(0, Math.floor(s || 0));
+  return Math.floor(s/60) + ':' + String(s%60).padStart(2,'0');
+};
+
+async function loadState() {
+  let j;
+  try { j = await api('/api/state'); }
+  catch (e) { $('#dot').className = 'dot'; $('#who').textContent = '连不上盒子'; return; }
+  const kbdUp = !!j.focus || !!j.keys;
+  $('#dot').className = 'dot' + (kbdUp ? ' on' : '');
+  $('#who').innerHTML = kbdUp ? '遥控通道 <b>就绪</b>' : 'keybd 未响应';
+  const f = j.focus || '—';
+  $('#focus').textContent = f;
+  $('#focus').className = 'badge' + (kbdUp ? ' focus' : '');
+
+  const m = j.music;
+  if (m) {
+    $('#title').textContent = m.title || '—';
+    $('#pcount').textContent = (m.ppos != null && m.pcount) ? (m.ppos + 1) + '/' + m.pcount : '';
+    $('#tpos').textContent = fmt(m.pos);
+    $('#tdur').textContent = fmt(m.dur);
+    const p = m.dur > 0 ? Math.min(100, m.pos / m.dur * 100) : 0;
+    $('#prog').style.width = p + '%';
+    $('#btnPlay').textContent = m.pause ? '▶ 播放' : '⏸ 暂停';
+  } else {
+    $('#title').textContent = '没有在播的曲目';
+    $('#pcount').textContent = '';
+    $('#prog').style.width = '0%';
+    $('#btnPlay').textContent = '▶ 播放';
+  }
+}
+
+/* ---------- 截屏 ---------- */
+let liveTimer = null;
+function stopLive() {
+  if (liveTimer) { clearInterval(liveTimer); liveTimer = null; }
+  $('#btnLive').textContent = '自动刷新：关';
+}
+async function grabShot() {
+  const img = $('#shot');
+  img.classList.add('on');
+  const r = await fetch('/shot.png?t=' + Date.now());
+  const ct = r.headers.get('Content-Type') || '';
+  if (!ct.startsWith('image/')) {
+    let msg = '抓屏失败';
+    try { const j = await r.json(); msg = j.error || msg; } catch (e) {}
+    toast(msg, true);
+    stopLive();
+    return;
+  }
+  img.src = URL.createObjectURL(await r.blob());
+}
+$('#btnShot').addEventListener('click', async () => {
+  $('#hint').textContent = '抓屏中…';
+  await grabShot();
+  $('#hint').textContent = '长按方向键 / 音量键可连发';
+});
+$('#btnLive').addEventListener('click', () => {
+  if (liveTimer) {
+    stopLive();
+  } else {
+    grabShot();
+    liveTimer = setInterval(grabShot, 3000);
+    $('#btnLive').textContent = '自动刷新：3s';
+  }
+});
+
+/* ---------- 绑定 ---------- */
+document.querySelectorAll('[data-key]').forEach(bindHold);
+document.querySelectorAll('[data-media]').forEach(el => {
+  el.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    el.classList.add('hit');
+    const d = el.dataset.delta;
+    media(el.dataset.media, d ? {delta: Number(d)} : undefined);
+  });
+  const up = () => el.classList.remove('hit');
+  el.addEventListener('pointerup', up);
+  el.addEventListener('pointercancel', up);
+  el.addEventListener('pointerleave', up);
+});
+// 空格键在电脑上也可用
+document.addEventListener('keydown', e => {
+  const m = {ArrowUp:'UP',ArrowDown:'DOWN',ArrowLeft:'LEFT',ArrowRight:'RIGHT',
+             Enter:'OK',Escape:'BACK',' ':'SPACE'};
+  if (m[e.key]) { e.preventDefault(); sendKey(m[e.key]); }
+});
+
+loadState();
+setInterval(loadState, 1500);
+</script>
+</body>
+</html>
