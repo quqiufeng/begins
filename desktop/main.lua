@@ -32,6 +32,7 @@ local preview = require("ui.preview")
 local window = require("ui.window")
 local FS = require("core.fs")
 local launcher = require("core.launcher")
+local httpget = require("core.httpget")
 local hotplug = require("core.hotplug")
 local automation = require("core.automation")
 local png = require("util.png")
@@ -73,7 +74,7 @@ local launcher_ = launcher.new(cfg, win, bar)
 -- 缩略图和图标都是按 renderer 缓存纹理的，不在这里丢引用的话，回来以后
 -- tex_size 返回 0，图标就永久只剩文字徽章（123 上开完阅读器就变成这样）。
 -- 二维码全屏视图的纹理也挂在 renderer 上，同理只能丢引用不能 destroy。
-local qr_on, qr_tex = false, nil
+local qr_on, qr_tex, qr_src = false, nil, nil
 win.hooks.before_suspend = function()
 	g:clear_thumbs(false)
 	ico:clear(false)
@@ -172,6 +173,18 @@ end
 -- 最近一次交出去的外部 app（reader/player）：前台语义靠它 + launcher_:busy()
 local last_open = nil
 
+-- 「遥控」格子的二维码：现问本机 openresty 要图（8081 /qr.png），落到 tmp 再交给
+-- SDL2_image。返回图片路径；失败返回 nil, 错误（分开报：curl 连不上 ≠ HTTP 500）。
+local function fetch_remote_qr()
+	local ok, err = httpget.get_to_file(cfg.remote_qr_url, cfg.remote_qr_path,
+		{ timeout = 4, connect_timeout = 2 })
+
+	if not ok then
+		return nil, ("取遥控二维码失败：%s（%s）"):format(err, cfg.remote_qr_url)
+	end
+	return cfg.remote_qr_path
+end
+
 local function open_current()
 	local item = fs:current()
 
@@ -189,10 +202,24 @@ local function open_current()
 	-- 外部 app 回来了：解除自动化口的 busy（pump 期间只答只读查询）
 	if auto then auto.busy = false end
 
-	if res == "qr" then
-		-- 二维码：全屏大字才扫得动（launcher 只说"这是二维码"，怎么画归 main）
-		qr_on, qr_tex = true, nil
-		dirty = true
+	if res == "qr" or res == "qr_remote" then
+		-- 二维码：全屏大字才扫得动（launcher 只说"这是二维码"，怎么画归 main）。
+		-- qr = 本地 assets/icons/qr.png（8080 配置页）；qr_remote = 现取 8081 的
+		-- /qr.png（遥控页），取不到就只弹错误，别把上一次的旧图当新的给人扫。
+		local src, err
+		if res == "qr" then
+			local dir = cfg.icons_dir or (cfg.assets_dir and (cfg.assets_dir .. "/icons"))
+			src = dir and (dir .. "/qr.png")
+		else
+			src, err = fetch_remote_qr()
+		end
+		if src then
+			qr_on, qr_tex, qr_src = true, nil, src
+			dirty = true
+		else
+			toast(err or "没有二维码", 4, theme.warn)
+			logf("qr 失败：" .. tostring(err))
+		end
 	elseif res == "into" then
 		-- 进目录只是 fs:enter()，全程没碰 KMS（launcher:open 对 item.dir 直接 return，
 		-- 根本不跑外部命令），所以【绝对不能】suspend/resume。
@@ -748,8 +775,7 @@ end
 local function draw_qr(ren)
 	if not qr_on then return end
 	if not qr_tex then
-		local dir = cfg.icons_dir or (cfg.assets_dir and (cfg.assets_dir .. "/icons"))
-		qr_tex = dir and img.texture(ren, dir .. "/qr.png") or nil
+		if qr_src then qr_tex = img.texture(ren, qr_src) end
 	end
 	if not qr_tex then qr_on = false; return end
 	local tw, th = sdl.tex_size(qr_tex)

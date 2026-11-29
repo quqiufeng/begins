@@ -326,7 +326,7 @@ function M:draw(ren, fs, W, H)
 					sdl.clip(ren)
 				end
 				sdl.frame(ren, ix, iy, iw, ih, t.border, 120)
-			elseif self.icons and self.icons:draw(ren, item.kind, ix, iy, iw, ih) then
+			elseif self.icons and self.icons:draw(ren, item.icon or item.kind, ix, iy, iw, ih) then
 				-- 类别图标已画（等比居中）
 			else
 				local label

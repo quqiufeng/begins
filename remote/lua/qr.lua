@@ -184,12 +184,17 @@ end
 
 local function default_url()
 	-- 用 Host 头原文（ngx.var.http_host 带端口，ngx.var.host 不带），
-	-- 否则 8080 会被丢掉，扫出来是 80 端口。
+	-- 否则端口会被丢掉，扫出来是 80。
 	local host = ngx.var.http_host or ngx.var.host or ""
 	if host ~= "" and host ~= "localhost" and not host:match("^127%.") then
 		return ("http://%s/"):format(host)
 	end
-	return ("http://%s:8080/"):format(first_ipv4() or "127.0.0.1")
+	-- 回环/无 Host（桌面自己来取图就是这种情况，见 desktop 的「遥控」格子）：
+	-- 主机换成第一个非回环 IPv4，端口跟**当前站点**走——这里原来写死 8080，
+	-- 8081 上取的二维码就会把手机指到配置页去。
+	local port = ngx.var.server_port or "8080"
+	if port == "80" then return ("http://%s/"):format(first_ipv4() or "127.0.0.1") end
+	return ("http://%s:%s/"):format(first_ipv4() or "127.0.0.1", port)
 end
 
 --------------------------------------------------------------------------- main
