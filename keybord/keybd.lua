@@ -104,7 +104,7 @@ local function log(fmt, ...)
 	end
 end
 
-local ENV = { sock = sock, log = log, cfg = CFG, root = ROOT }
+local ENV = { sock = sock, log = log, cfg = CFG, root = ROOT, now_ms = evdev.now_ms }
 
 -- —— 加载 app 模块 ——
 local apps, app_by_name = {}, {}
@@ -566,14 +566,21 @@ end
 -- —— 控制口 ——
 local running = true
 
-local function ctl_state()
+-- light=true 时不逐个探测 app 列表：desktop 的 detect 一次要 ~800ms
+-- （桌面自动化口每请求 ~400ms 才回，ping+brief 两个来回），而 H5/nginx
+-- 每秒都在问 state，这 800ms 全卡在单线程主循环里，按键就被推到 1–3s。
+-- app 列表只是诊断信息，只有 cmd=apps 才值得付这笔钱。
+local function ctl_state(light)
 	local app, why = resolve(false)
-	local list = {}
+	local list
 
-	for _, a in ipairs(apps) do
-		local ok, det = pcall(a.detect, ENV)
+	if not light then
+		list = {}
+		for _, a in ipairs(apps) do
+			local ok, det = pcall(a.detect, ENV)
 
-		list[#list + 1] = { name = a.name, order = a.order or 0, up = ok and det and true or false }
+			list[#list + 1] = { name = a.name, order = a.order or 0, up = ok and det and true or false }
+		end
 	end
 	return {
 		ok = true,
@@ -589,7 +596,9 @@ local function ctl_state()
 end
 
 local function ctl_handle(cfd)
-	local req = sock.read(cfd, 400)
+	-- 客户端写完不 half-close，sock.read 会一直等到 400ms 超时；
+	-- 请求本来就以换行结尾，收到换行立刻返回（0.4s 基线就是这么来的）
+	local req = sock.readline(cfd, 400)
 
 	if not req or req == "" then sock.close(cfd); return end
 	req = req:gsub("^%s+", ""):gsub("%s+$", "")
@@ -605,7 +614,7 @@ local function ctl_handle(cfd)
 	local resp
 
 	if cmd == "state" then
-		resp = ctl_state()
+		resp = ctl_state(true)
 	elseif cmd == "apps" then
 		resp = ctl_state()
 	elseif cmd == "key" then
