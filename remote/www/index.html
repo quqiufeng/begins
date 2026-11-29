@@ -78,7 +78,7 @@
 
   /* 截图 */
   .shot{width:100%;border-radius:12px;border:1px solid var(--line);display:none;background:#000}
-  .shot.on{display:block}
+  .shot.on{display:block;cursor:zoom-in}
   .hint{font-size:12px;color:var(--dim);text-align:center;padding:2px}
 
   /* toast */
@@ -140,7 +140,7 @@
     <div class="k" id="btnShot">📺 看屏幕</div>
     <div class="k ghost" id="btnLive">自动刷新：关</div>
   </div>
-  <img class="shot" id="shot" alt="屏幕">
+  <img class="shot" id="shot" alt="屏幕" title="点图片在新标签页看大图">
   <div class="hint" id="hint">长按方向键 / 音量键可连发（和实体遥控器一致）</div>
 </div>
 <div id="toast"></div>
@@ -238,6 +238,7 @@ function stopLive() {
   if (liveTimer) { clearInterval(liveTimer); liveTimer = null; }
   $('#btnLive').textContent = '自动刷新：关';
 }
+let shotBlob = null;   // 最近一张原图，点开大图时复用它（不重新抓屏）
 async function grabShot() {
   const img = $('#shot');
   img.classList.add('on');
@@ -250,8 +251,21 @@ async function grabShot() {
     stopLive();
     return;
   }
-  img.src = URL.createObjectURL(await r.blob());
+  shotBlob = await r.blob();
+  if (img.dataset.url) URL.revokeObjectURL(img.dataset.url);
+  const u = URL.createObjectURL(shotBlob);
+  img.dataset.url = u;
+  img.src = u;
 }
+
+/* 点截图 → 新标签页开大图。
+   用新造的 objectURL（不是 img.src 那个），页面这边 revoke 也不会把新 tab 的图弄没。 */
+$('#shot').addEventListener('click', () => {
+  if (!shotBlob) return;
+  const url = URL.createObjectURL(shotBlob);
+  const w = window.open(url, '_blank');
+  if (!w) { toast('浏览器拦了新窗口，允许弹窗后再点', true); URL.revokeObjectURL(url); }
+});
 $('#btnShot').addEventListener('click', async () => {
   $('#hint').textContent = '抓屏中…';
   await grabShot();
