@@ -18,7 +18,7 @@ trim 源码树不长期压在本机（750M，且「解压 + trim-tools 裁剪」
 | 项 | 值 |
 |---|---|
 | NAS 目录 | `dav://192.168.1.53:5005/sata11-18072858035/x96max`（同路径 http 也能拉，WebDAV 服务） |
-| 账号 | `18072858035` / `<WEBDAV_PASS>`（仓库 `.env` 里的 `WEBDAV_USER/WEBDAV_PASS`） |
+| 账号 | 见 `.env` 的 `WEBDAV_USER` / `WEBDAV_PASS`（**密码不进仓库**） |
 | **现行源码包** | `linux-7.2.12-x96-trim-clean-20261129.tar.zst` —— 110242255 B（106M）、47251 文件 + 22 软链，sha256 `7d114f5bb069e0855d7b7a49c4ed308eee989900118df42def1e236fc2a20dfd`，**包内前缀 `7.2.12-trim/`** |
 | 历史源码包 | `linux-7.2.12-trim-src-20261116.tar.zst` —— 95738573 B、47271 文件，sha256 `fc72a9419ae46074a18012ba3d94d1517b200d65d665b891c888c236732e59b1`，**包内前缀 `linux-7.2.12/`**（同一棵树的 11-16 快照，vdec 还差后面 11-24 那几次改动，见下表） |
 | 同目录其它 | `x96-trim-autoinstall.img.gz`（288M 整卡镜像）、`x96src-autoinstall-2026-11-15-1825.img.gz`（284M）、`Armbian_26.11.0…img`（2.5G）、`emmc-original-backup/`（原厂 eMMC 四件套）、`SHA256SUMS` |
@@ -31,7 +31,7 @@ trim 源码树不长期压在本机（750M，且「解压 + trim-tools 裁剪」
 ```bash
 # 1) 从 NAS 取源码包（~1s，千兆局域网）；-u 用账号，别把密码写进 URL
 cd /x96-build   # 或任意有空间的目录，解压后 ~750M
-curl -u '18072858035:<WEBDAV_PASS>' -O \
+curl -u "$WEBDAV_USER:$WEBDAV_PASS" -O \
   'http://192.168.1.53:5005/sata11-18072858035/x96max/linux-7.2.12-x96-trim-clean-20261129.tar.zst'
 sha256sum linux-7.2.12-x96-trim-clean-20261129.tar.zst
 #   期望 7d114f5bb069e0855d7b7a49c4ed308eee989900118df42def1e236fc2a20dfd
@@ -577,7 +577,7 @@ ssh root@192.168.1.121 '
 ```bash
 # 0) 只在这一步需要 NAS —— /x96-build/7.2.12-trim 不在了才做（§0.0）
 cd /x96-build
-curl -u '18072858035:<WEBDAV_PASS>' -O \
+curl -u "$WEBDAV_USER:$WEBDAV_PASS" -O \
   'http://192.168.1.53:5005/sata11-18072858035/x96max/linux-7.2.12-x96-trim-clean-20261129.tar.zst'
 tar -I zstd -xf linux-7.2.12-x96-trim-clean-20261129.tar.zst -C /x96-build   # → 7.2.12-trim/
 #    树还在就跳过，直接改代码
