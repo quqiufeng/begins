@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f1115">
+<title>lite 初始化 · @@HOST@@</title>
+<style>
+  :root{
+    --bg:#0d1014; --card:rgba(24,28,35,.86); --line:rgba(255,255,255,.09);
+    --txt:#e8ecf3; --dim:#93a0b4; --accent:#4f8cff; --accent2:#7c5cff;
+    --ok:#2fbf71; --err:#ff5d5d; --radius:18px;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{
+    margin:0; color:var(--txt); background:var(--bg);
+    font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans SC","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+    display:flex; align-items:center; justify-content:center; padding:24px 16px;
+    -webkit-text-size-adjust:100%;
+  }
+  body::before{
+    content:""; position:fixed; inset:-20%; z-index:-1;
+    background:
+      radial-gradient(46% 38% at 18% 12%, rgba(79,140,255,.30), transparent 65%),
+      radial-gradient(42% 40% at 82% 8%, rgba(124,92,255,.26), transparent 68%),
+      radial-gradient(52% 46% at 60% 100%, rgba(47,191,113,.14), transparent 70%);
+    filter:blur(8px);
+  }
+  .card{
+    width:100%; max-width:560px; background:var(--card); border:1px solid var(--line);
+    border-radius:var(--radius); padding:34px 32px 28px;
+    box-shadow:0 24px 70px rgba(0,0,0,.55), inset 0 1px 0 rgba(255,255,255,.05);
+    backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px);
+  }
+  .brand{display:flex; align-items:center; gap:12px; margin-bottom:22px}
+  .logo{
+    width:42px;height:42px;border-radius:13px;display:grid;place-items:center;
+    background:linear-gradient(140deg,var(--accent),var(--accent2));
+    box-shadow:0 8px 24px rgba(79,140,255,.42); font-weight:700; font-size:19px; color:#fff;
+  }
+  h1{font-size:20px; margin:0; letter-spacing:.2px}
+  .sub{color:var(--dim); font-size:13px; margin-top:2px}
+  .badge{
+    margin-left:auto; font-size:12px; padding:5px 11px; border-radius:999px;
+    border:1px solid var(--line); color:var(--dim); white-space:nowrap;
+  }
+  .badge.on{color:#8ff0bb; border-color:rgba(47,191,113,.5); background:rgba(47,191,113,.12)}
+  .badge.off{color:#ffb4b4; border-color:rgba(255,93,93,.42); background:rgba(255,93,93,.10)}
+  label{display:block; font-size:13px; color:var(--dim); margin:18px 0 8px}
+  label .hint{float:right; color:#6f7c90; font-size:12px}
+  .tip{margin-top:8px; font-size:12px; line-height:1.5; color:#6f7c90}
+  /* 不用 flex：手机窄屏下 flex 项会按内容塌成一小截，宽度交给块级 + width:100% 最稳 */
+  .field{position:relative; width:100%}
+  input[type=password],input[type=text],select{
+    display:block; width:100%; padding:13px 46px 13px 14px; color:var(--txt);
+    background:rgba(9,12,17,.72); border:1px solid var(--line); border-radius:12px;
+    font:inherit; font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:14px;
+    transition:border-color .15s, box-shadow .15s;
+  }
+  select{font-family:inherit; padding-right:14px; appearance:none;
+    background-image:linear-gradient(45deg,transparent 50%,var(--dim) 50%),linear-gradient(135deg,var(--dim) 50%,transparent 50%);
+    background-position:calc(100% - 19px) 51%,calc(100% - 14px) 51%;
+    background-size:5px 5px,5px 5px; background-repeat:no-repeat;}
+  input:focus,select:focus{outline:none; border-color:rgba(79,140,255,.85); box-shadow:0 0 0 4px rgba(79,140,255,.16)}
+  .eye{
+    position:absolute; right:8px; top:50%; transform:translateY(-50%);
+    width:34px; height:34px; border:0; border-radius:9px;
+    background:transparent; color:var(--dim); cursor:pointer; font-size:15px; line-height:1;
+  }
+  .eye:hover{background:rgba(255,255,255,.07); color:var(--txt)}
+  .row{display:flex; gap:10px; margin-top:24px}
+  button.primary{
+    flex:1; padding:14px 18px; border:0; border-radius:12px; cursor:pointer;
+    font:600 15px/1 inherit; color:#fff;
+    background:linear-gradient(140deg,var(--accent),var(--accent2));
+    box-shadow:0 10px 26px rgba(79,140,255,.34); transition:transform .12s, filter .15s;
+  }
+  button.primary:hover{filter:brightness(1.07)}
+  button.primary:active{transform:translateY(1px)}
+  button.primary[disabled]{opacity:.6; cursor:default; transform:none}
+  button.ghost{
+    padding:14px 16px; border-radius:12px; cursor:pointer; font:500 14px/1 inherit;
+    color:var(--dim); background:transparent; border:1px solid var(--line);
+  }
+  button.ghost:hover{color:var(--txt); border-color:rgba(255,255,255,.22)}
+  .msg{margin-top:16px; padding:12px 14px; border-radius:12px; font-size:13.5px; display:none; white-space:pre-wrap; word-break:break-word}
+  .msg.show{display:block}
+  .msg.ok{color:#a8f0c6; background:rgba(47,191,113,.12); border:1px solid rgba(47,191,113,.4)}
+  .msg.err{color:#ffc0c0; background:rgba(255,93,93,.10); border:1px solid rgba(255,93,93,.36)}
+  .msg.busy{color:#c3d4ff; background:rgba(79,140,255,.10); border:1px solid rgba(79,140,255,.34)}
+  ol.steps{margin:24px 0 0; padding-left:18px; color:var(--dim); font-size:13px}
+  ol.steps li{margin:7px 0}
+  code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:12.5px; color:#cbd6e8;
+    background:rgba(255,255,255,.06); padding:2px 6px; border-radius:6px}
+  footer{margin-top:22px; padding-top:16px; border-top:1px solid var(--line); color:#66748a; font-size:12px;
+    display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap}
+  @media (max-width:480px){
+    body{padding:14px 12px}
+    .card{padding:24px 18px 20px; border-radius:16px}
+    h1{font-size:18px} .logo{width:36px;height:36px;border-radius:11px;font-size:16px}
+    .badge{display:none} .row{flex-direction:column}
+    /* 手机上 hint 别跟标题抢一行，掉到标签下面去；16px 免得 iOS 聚焦时自动放大 */
+    label .hint{float:none; display:block; margin-top:3px}
+    input[type=password],input[type=text],select{font-size:16px}
+  }
+</style>
+</head>
+<body>
+<main class="card">
+  <div class="brand">
+    <div class="logo">l</div>
+    <div>
+      <h1>lite 初始化</h1>
+      <div class="sub">填写 DeepSeek API Key，发给 <b>@@HOST@@</b></div>
+    </div>
+    <div class="badge @@BADGE_CLASS@@" id="badge">@@BADGE@@</div>
+  </div>
+
+  <form id="form" autocomplete="off">
+    <label for="key">DeepSeek API Key
+      <span class="hint">在 platform.deepseek.com → API keys 创建</span>
+    </label>
+    <div class="field">
+      <input id="key" name="key" type="password" inputmode="text" spellcheck="false"
+             placeholder="粘贴 sk- 开头的 Key" autofocus>
+      <button class="eye" type="button" id="eye" title="显示/隐藏" aria-label="显示或隐藏">👁</button>
+    </div>
+    <div class="tip" id="tip" style="display:none">已保存的 Key 不会回显；要换就直接填新的，提交后覆盖旧的。</div>
+
+    <label for="model">模型
+      <span class="hint" id="model-hint">粘贴 Key 后自动列出可用模型</span>
+    </label>
+    <input id="model" name="model" type="text" list="model-list" spellcheck="false"
+           autocomplete="off" placeholder="deepseek-flash" value="@@MODEL@@">
+    <datalist id="model-list"></datalist>
+
+    <div class="row">
+      <button class="primary" type="submit" id="save">测试并保存</button>
+      <button class="ghost" type="button" id="paste">粘贴</button>
+    </div>
+  </form>
+
+  <div class="msg" id="msg"></div>
+
+  <ol class="steps">
+    <li>保存后 Key 写入 <code>~/.config/lite/.env</code>（权限 0600），不会回显给你。</li>
+    <li>盒子上的 lite 会自动读到它，无需重启系统服务。</li>
+    <li>想换 Key 直接回到本页重填，旧的会被覆盖。</li>
+  </ol>
+
+  <footer>
+    <span>lite setup · v@@VERSION@@</span>
+    <span>@@HOSTNAME@@</span>
+  </footer>
+</main>
+<script>
+(function(){
+  var form = document.getElementById('form');
+  var input = document.getElementById('key');
+  var save = document.getElementById('save');
+  var msg = document.getElementById('msg');
+  var badge = document.getElementById('badge');
+  var eye = document.getElementById('eye');
+  var paste = document.getElementById('paste');
+  var modelEl = document.getElementById('model');
+  var modelList = document.getElementById('model-list');
+  var modelHint = document.getElementById('model-hint');
+  var modelFetchedFor = '';
+  var modelTimer = null;
+
+  /* 模型清单从 /api/models 现取（用你刚填的 key，不问本地已存的），页面不写死：
+     DeepSeek 上/下模型时这里自动跟上，不用改代码重发版 */
+  function fillModels(models){
+    modelList.innerHTML = '';
+    var ids = [];
+    models.forEach(function(m){
+      ids.push(m.id);
+      var o = document.createElement('option');
+      var label = m.name ? (m.name + ' · ' + m.id) : m.id;
+      if (m.ctx) label += ' · ' + Math.round(m.ctx / 1024) + 'K 上下文';
+      o.value = m.id;
+      o.label = label;
+      modelList.appendChild(o);
+    });
+    if (ids.indexOf(modelEl.value) < 0) modelEl.value = ids[0];
+    modelHint.textContent = ids.length + ' 个可用模型（可下拉选，也可手填）';
+  }
+  function fetchModels(force){
+    var key = (input.value || '').trim();
+    if (key.length < 16) { modelHint.textContent = '粘贴 Key 后自动列出可用模型'; return; }
+    if (!force && key === modelFetchedFor) return;
+    modelFetchedFor = key;
+    modelHint.textContent = '正在取模型列表…';
+    fetch('/api/models', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({key: key})
+    }).then(function(r){ return r.json(); })
+      .then(function(b){
+        if (b && b.ok && b.models && b.models.length) { fillModels(b.models); return; }
+        modelFetchedFor = '';
+        modelHint.textContent = (b && b.error && b.error.message) || '取列表失败，可手填模型名';
+      })
+      .catch(function(){
+        modelFetchedFor = '';
+        modelHint.textContent = '取列表失败，可手填模型名';
+      });
+  }
+  input.addEventListener('input', function(){
+    clearTimeout(modelTimer);
+    modelTimer = setTimeout(function(){ fetchModels(false); }, 800);
+  });
+  input.addEventListener('blur', function(){ fetchModels(false); });
+
+  function show(kind, text){
+    msg.className = 'msg show ' + kind;
+    msg.textContent = text;
+  }
+  function hide(){ msg.className = 'msg'; msg.textContent = ''; }
+
+  eye.addEventListener('click', function(){
+    input.type = input.type === 'password' ? 'text' : 'password';
+    input.focus();
+  });
+  paste.addEventListener('click', async function(){
+    try {
+      var t = await navigator.clipboard.readText();
+      if (t) { input.value = t.trim(); hide(); input.focus(); }
+    } catch (e) {
+      show('busy', '浏览器不允许读剪贴板，请手动粘贴（Ctrl+V / 长按粘贴）。');
+    }
+  });
+
+  form.addEventListener('submit', function(ev){
+    ev.preventDefault();
+    var key = (input.value || '').trim();
+    if (!key) { show('err', '请先填写 API Key。'); input.focus(); return; }
+    save.disabled = true;
+    save.textContent = '验证中…';
+    show('busy', '正在向 DeepSeek 验活并保存…');
+    fetch('/api/key', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({key: key, model: document.getElementById('model').value})
+    }).then(function(r){ return r.text().then(function(t){
+        try { return {status: r.status, body: JSON.parse(t)}; }
+        catch(e){ return {status: r.status, body: {ok:false, error:{message: t.slice(0,200)}}}; }
+      }); })
+      .then(function(res){
+        var b = res.body || {};
+        if (res.status === 200 && b.ok) {
+          var extra = '';
+          if (b.balance) extra = '余额 ' + b.balance + ' ' + (b.currency || '');
+          show('ok', '✅ 已保存到 ' + (b.path || '~/.config/lite/.env') + (extra ? '（' + extra + '）' : '') + '\n现在可以在盒子上跑 lite 了。');
+          badge.className = 'badge on';
+          badge.textContent = '已配置';
+          input.value = '';
+        } else {
+          var m = (b.error && b.error.message) || ('保存失败（HTTP ' + res.status + '）');
+          show('err', '❌ ' + m);
+        }
+      })
+      .catch(function(e){ show('err', '❌ 请求失败：' + e); })
+      .then(function(){
+        save.disabled = false;
+        save.textContent = '测试并保存';
+      });
+  });
+
+  fetch('/api/state').then(function(r){ return r.json(); }).then(function(s){
+    /* 已配过的模型名回显到输入框（服务端现读 .env，不是页面常量） */
+    if (s && s.model) modelEl.value = s.model;
+    if (s && s.configured) {
+      badge.className = 'badge on';
+      badge.textContent = '已配置';
+      /* 占位符只留掩码：手机上输入框 ~300px，再多几个字就被切掉尾巴 */
+      input.placeholder = s.masked || '已配置';
+      document.getElementById('tip').style.display = 'block';
+    }
+  }).catch(function(){});
+})();
+</script>
+</body>
+</html>

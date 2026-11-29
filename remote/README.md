@@ -161,5 +161,46 @@ curl -s 127.0.0.1:8081/shot.png -o /tmp/shot.png
 - 桌面被外部 app（音乐 / 播放器 / 阅读器）占着时它不答 `app.capture`：
   音乐、播放器有 mpv 兜底截图；**阅读器占屏时截不到**，`/shot.png` 回 503 并说明。
 - keybd 焦点靠 400ms 内的探测缓存，偶尔回空；页面侧在 mpv 有曲目时兜底显示 `music`。
-- 端口 8081 是写死的（`listen 8081 default_server`），和 lite 的 8080 / 8765 错开。
+- 端口 8081 是写死的（`listen 8081 default_server`），和 8080（配置页）/ 8765（lite serve）错开。
 - 只监听全地址、无鉴权，仅限内网。要外网必须自己套 TLS + 认证。
+
+---
+
+## 5. 8080 配置页（原来的 lite-setup.service 已撤）
+
+8080 以前是自建 unit `lite-setup.service`（`lite setup --host 0.0.0.0 --port 8080`）
+常驻一个 luajit 进程；现在由同一个 OpenResty 直接吃 8080，页面和接口语义不变：
+
+| 文件（仓库） | 装到盒子 |
+| --- | --- |
+| `remote/setup-site.conf` | `/usr/local/openresty/nginx/conf/site-setup.conf` |
+| `remote/www/setup.html` | `/opt/remote/www/setup.html`（从 lite 的 `core/setup.lua` PAGE 提取，含 `@@XX@@` 占位） |
+| `remote/lua/setup.lua` | `/opt/remote/lua/setup.lua`（`content_by_lua_file`） |
+
+接口（跟 `lite setup` 一致）：
+
+| 接口 | 说明 |
+| --- | --- |
+| `GET /` | 填 key 的表单页（自包含，不引 CDN） |
+| `GET /api/state` | `{ok,configured,masked,model,host,hostname,version}` |
+| `POST /api/key {key,model}` | 校验形状 → 打 `/user/balance` 验活 → 合并写 `/root/.config/lite/.env`（0600，先 `.tmp` 再 rename） |
+| `POST /api/models {key}` | 现取 DeepSeek `/models`（页面下拉不写死） |
+| `GET /api/health` | `{ok,version}` |
+
+出站 HTTPS 不走 lua 客户端（盒子上没有 lua-resty-http）：`setup.lua` 用
+`ngx.location.capture("/_ds/…")` 打内部 location，key 由父请求的 `X-Ds-Auth`
+头带进去，`proxy_ssl_server_name on` 由 nginx 校验证书；`proxy_pass` 用变量
+`https://$ds_upstream/` + `resolver`，**开机没网 nginx 也能起来**，只是那时填 key
+会报「网络不通」。
+
+`remote/install.sh` 里第 4 步负责撤旧 unit：
+
+```sh
+systemctl disable --now lite-setup.service
+cp -f /etc/systemd/system/lite-setup.service /root/lite-setup.service.bak
+rm -f /etc/systemd/system/lite-setup.service && systemctl daemon-reload
+```
+
+回滚：把 `/root/lite-setup.service.bak` 拷回 `/etc/systemd/system/` 并
+`systemctl enable --now lite-setup.service`（同时从 `nginx.conf` 去掉
+`include site-setup.conf;`，否则 8080 端口冲突）。
