@@ -1,0 +1,297 @@
+-- remote.lua — H5 遥控器的后端（OpenResty / ngx_lua）
+--
+-- 盒子上的控制面本来就是两个 unix socket：
+--   /tmp/keybd.sock              键闸门（grab 了所有遥控/键盘设备，按焦点分发）
+--   /tmp/m.sock                  mpv JSON IPC（音乐播放器）
+--   /tmp/desktop-automation.sock 桌面自动化（截屏 app.capture）
+-- 这里只做「HTTP → socket」的翻译，不新增任何权限面：能发的键与手机上的
+-- 遥控键完全一致，多出来的只有只读状态和一张按需截屏。
+--
+--   GET  /api/state                聚合 keybd.focus + mpv 播放状态
+--   POST /api/key   {name,count}   发键（走 keybd，跟真遥控等价）
+--   POST /api/media {action,delta} 播放器语义动作（后端翻译成白名单 mpv 命令）
+--   GET  /shot.png                 按需截屏（app.capture → /tmp/desktop-shot.png）
+
+local cjson = require "cjson.safe"
+
+local KEYBD   = "/tmp/keybd.sock"
+local MPV     = "/tmp/m.sock"
+local DESKTOP = "/tmp/desktop-automation.sock"
+local SHOT    = "/tmp/desktop-shot.png"
+
+local M = {}
+
+-- ------------------------------------------------------------------ socket
+
+-- 一行请求 / 一行应答（keybd、automation 都是这个协议）
+local function line_req(path, tbl, timeout)
+    local s = ngx.socket.tcp()
+    s:settimeout(timeout or 900)
+    local ok, err = s:connect("unix:" .. path)
+    if not ok then return nil, "connect: " .. tostring(err) end
+    local ok2, err2 = s:send(cjson.encode(tbl) .. "\n")
+    if not ok2 then s:close(); return nil, "send: " .. tostring(err2) end
+    local line, err3 = s:receive("*l")
+    s:close()
+    if not line then return nil, "recv: " .. tostring(err3 or "closed") end
+    return cjson.decode(line)
+end
+
+-- mpv IPC 支持流水线：一个连接发 N 条命令，按 request_id 收 N 行
+local function mpv(cmds, timeout)
+    local s = ngx.socket.tcp()
+    s:settimeout(timeout or 700)
+    local ok, err = s:connect("unix:" .. MPV)
+    if not ok then return nil, tostring(err) end
+    local out = {}
+    for i, c in ipairs(cmds) do
+        out[i] = cjson.encode({ command = c, request_id = i })
+    end
+    local ok2, err2 = s:send(table.concat(out, "\n") .. "\n")
+    if not ok2 then s:close(); return nil, tostring(err2) end
+    local res = {}
+    for _ = 1, #cmds do
+        local line = s:receive("*l")
+        if not line then break end
+        local v = cjson.decode(line)
+        if v and v.request_id then res[v.request_id] = v end
+    end
+    s:close()
+    return res
+end
+
+-- ----------------------------------------------------------------- helpers
+
+local function keybd(tbl, timeout)
+    return line_req(KEYBD, tbl, timeout)
+end
+
+local function reply(tbl, status)
+    ngx.status = status or 200
+    ngx.header["Content-Type"] = "application/json; charset=utf-8"
+    ngx.header["Cache-Control"] = "no-store"
+    ngx.print(cjson.encode(tbl))
+end
+
+local function body_json()
+    ngx.req.read_body()
+    local raw = ngx.req.get_body_data()
+    if not raw or raw == "" then return {} end
+    local v = cjson.decode(raw)
+    if type(v) ~= "table" then return {} end
+    return v
+end
+
+-- 只放行遥控器上真有的键名；组合键（C-4 …）靠白名单模式判定
+local KEYS = {
+    UP = true, DOWN = true, LEFT = true, RIGHT = true,
+    OK = true, ENTER = true, BACK = true, ESC = true,
+    MENU = true, INFO = true, HOME = true, SPACE = true,
+    PLAY = true, PAUSE = true, PLAYPAUSE = true, STOP = true,
+    NEXT = true, PREVIOUS = true, NEXTSONG = true, PREVIOUSSONG = true,
+    PAGEUP = true, PAGEDOWN = true, CHANNELUP = true, CHANNELDOWN = true,
+    VOLUMEUP = true, VOLUMEDOWN = true, MUTE = true,
+    RED = true, GREEN = true, YELLOW = true, BLUE = true,
+    NUMBER1 = true, NUMBER2 = true, NUMBER3 = true,
+    ["C-4"] = true, ["C-5"] = true, ["C-2"] = true, ["C-1"] = true,
+}
+
+-- -------------------------------------------------------------- /api/state
+
+local PROPS = {
+    "media-title", "time-pos", "duration", "volume", "pause",
+    "mute", "playlist-pos", "playlist-count", "idle-active",
+}
+
+local function media_state()
+    local cmds = {}
+    for i, p in ipairs(PROPS) do cmds[i] = { "get_property", p } end
+    local res, err = mpv(cmds, 700)
+    if not res then return nil, err end
+    local st = {}
+    for i, p in ipairs(PROPS) do
+        local r = res[i]
+        if r and r.error == "success" then st[p] = r.data end
+    end
+    if st["media-title"] == nil then return nil, "no title" end
+    return {
+        title = st["media-title"],
+        pos   = st["time-pos"] or 0,
+        dur   = st["duration"] or 0,
+        vol   = st["volume"] or 0,
+        pause = st["pause"] and true or false,
+        mute  = st["mute"] and true or false,
+        ppos  = st["playlist-pos"],
+        pcount = st["playlist-count"],
+    }
+end
+
+local function state()
+    local st = { ok = true }
+    local k = keybd({ cmd = "state" }, 1500)
+    if k and k.ok then
+        st.focus = k.focus
+        st.focus_why = k.focus_why
+        st.keys = k.keys
+        st.learn = k.learn
+        st.keybd_up = true
+    else
+        st.keybd_up = false
+    end
+    local m, merr = media_state()
+    if m then
+        st.music = m
+        -- keybd 的 focus 靠 800ms 内的探测缓存，偶尔回空；
+        -- 有 mpv 在播就能确定焦点是 music，这里兜个底给页面显示。
+        if not st.focus then st.focus = "music"; st.focus_inferred = true end
+    else
+        st.music_err = merr
+    end
+    reply(st)
+end
+
+-- ---------------------------------------------------------------- /api/key
+
+local MAX_REPEAT = 8
+
+local function do_key()
+    local b = body_json()
+    local name = tostring(b.name or "")
+    if not KEYS[name] then
+        return reply({ ok = false, error = "key not allowed: " .. name }, 400)
+    end
+    local count = math.floor(tonumber(b.count) or 1)
+    if count < 1 then count = 1 end
+    if count > MAX_REPEAT then count = MAX_REPEAT end
+    local last
+    for _ = 1, count do
+        last = keybd({ cmd = "key", name = name, value = 1 }, 2500)
+        if not last then break end
+    end
+    if not last then
+        return reply({ ok = false, error = "keybd 无应答（keybd 进程没在跑？）" }, 503)
+    end
+    reply({ ok = true, key = name, count = count, keybd = last })
+end
+
+-- -------------------------------------------------------------- /api/media
+
+-- 语义动作 → mpv 命令（白名单写死，页面不能发任意 IPC）
+local MEDIA = {
+    toggle = { { "cycle", "pause" } },
+    pause  = { { "set", "pause", true } },
+    resume = { { "set", "pause", false } },
+    next   = { { "playlist-next", "force" } },
+    prev   = { { "playlist-prev", "force" } },
+    mute   = { { "cycle", "mute" } },
+    stop   = { { "stop" } },
+}
+
+local function do_media()
+    local b = body_json()
+    local a = tostring(b.action or "")
+    local cmds = MEDIA[a]
+    if a == "volup" then cmds = { { "add", "volume", 5 } } end
+    if a == "voldn" then cmds = { { "add", "volume", -5 } } end
+    if a == "seek" then
+        local d = tonumber(b.delta) or 10
+        if d > 120 then d = 120 elseif d < -120 then d = -120 end
+        cmds = { { "seek", d, "relative" } }
+    end
+    if a == "volume" then
+        local v = tonumber(b.value) or 50
+        if v < 0 then v = 0 elseif v > 130 then v = 130 end
+        cmds = { { "set", "volume", v } }
+    end
+    if a == "sel" then
+        local dir = tostring(b.dir or "up")
+        if dir ~= "up" and dir ~= "down" and dir ~= "play" then
+            return reply({ ok = false, error = "dir 只认 up/down/play" }, 400)
+        end
+        cmds = { { "script-message", "music-select", dir } }
+    end
+    if not cmds then
+        return reply({ ok = false, error = "unknown action: " .. a }, 400)
+    end
+    local res, err = mpv(cmds, 800)
+    if not res then return reply({ ok = false, error = "mpv 无应答: " .. tostring(err) }, 503) end
+    local first = res[1] or {}
+    reply({ ok = first.error == "success", action = a, mpv = first })
+end
+
+-- --------------------------------------------------------------- /shot.png
+
+local MPV_SHOT = "/tmp/h5-shot.jpg"
+
+-- 外部 app（音乐/播放器占着 DRM）期间桌面不答 capture，
+-- 这时让占屏的 mpv 自己截一张图（mpv 的 screenshot-to-file，不打断播放）。
+local function mpv_shot()
+    os.remove(MPV_SHOT)
+    local res, err = mpv({ { "screenshot-to-file", MPV_SHOT, "window" } }, 2500)
+    local ok = res and res[1] and res[1].error == "success"
+    local f = ok and io.open(MPV_SHOT, "rb")
+    if not f then
+        ngx.status = 503
+        ngx.header["Content-Type"] = "application/json; charset=utf-8"
+        ngx.print(cjson.encode({
+            ok = false,
+            error = "抓不到屏（桌面没跑、mpv 也没在放）" .. (err and (" / " .. tostring(err)) or ""),
+        }))
+        return
+    end
+    local data = f:read("*a")
+    f:close()
+    ngx.header["Content-Type"] = "image/jpeg"
+    ngx.print(data)
+end
+
+local function shot()
+    ngx.header["Cache-Control"] = "no-store"
+    -- 先 ping：桌面在外部 app（mpv/播放器/阅读器）期间只答 ping/brief/state，
+    -- call app.capture 会被忽略，这里要区分「桌面没跑」和「被外部 app 占着」。
+    local pong = line_req(DESKTOP, { cmd = "ping" }, 800)
+    if not pong or not pong.ok then
+        return mpv_shot()
+    end
+    local r = line_req(DESKTOP, { cmd = "call", fn = "app.capture" }, 2500)
+    if not r or not r.ok then
+        ngx.status = 503
+        ngx.header["Content-Type"] = "application/json; charset=utf-8"
+        ngx.print(cjson.encode({
+            ok = false,
+            error = "外部 app 正在占用屏幕（音乐/播放器/阅读器），抓屏只在桌面可用",
+        }))
+        return
+    end
+    local f = io.open(SHOT, "rb")
+    if not f then
+        ngx.status = 503
+        ngx.header["Content-Type"] = "application/json; charset=utf-8"
+        ngx.print(cjson.encode({ ok = false, error = "截图文件不存在" }))
+        return
+    end
+    local data = f:read("*a")
+    f:close()
+    ngx.header["Content-Type"] = "image/png"
+    ngx.print(data)
+end
+
+-- --------------------------------------------------------------- dispatch
+
+function M.dispatch()
+    local uri = ngx.var.uri
+    if uri == "/api/state" then return state() end
+    if uri == "/api/key" then
+        if ngx.req.get_method() ~= "POST" then return reply({ ok = false, error = "use POST" }, 405) end
+        return do_key()
+    end
+    if uri == "/api/media" then
+        if ngx.req.get_method() ~= "POST" then return reply({ ok = false, error = "use POST" }, 405) end
+        return do_media()
+    end
+    return reply({ ok = false, error = "unknown api: " .. uri }, 404)
+end
+
+function M.shot() return shot() end
+
+return M
