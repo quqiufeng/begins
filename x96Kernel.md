@@ -8,7 +8,72 @@
 
 ---
 
-## 0. 源码从哪来 —— 缺文件从 tar 包补（先看这段）
+## 0. 源码从哪来 —— NAS 上的源码包（先看这段）
+
+### 0.0 树没了 / 换机器：从 NAS `x96max` 目录 cp 源码包 → 解压 → 走 §2 编译
+
+trim 源码树不长期压在本机（750M，且「解压 + trim-tools 裁剪」这套产物删了没法一键还原），
+所以**打好的 tar.zst 全部存在 NAS 的 `x96max` 目录**，要编译就从那里 cp 回来解压：
+
+| 项 | 值 |
+|---|---|
+| NAS 目录 | `dav://192.168.1.53:5005/sata11-18072858035/x96max`（同路径 http 也能拉，WebDAV 服务） |
+| 账号 | `18072858035` / `<WEBDAV_PASS>`（仓库 `.env` 里的 `WEBDAV_USER/WEBDAV_PASS`） |
+| **现行源码包** | `linux-7.2.12-x96-trim-clean-20261129.tar.zst` —— 110242255 B（106M）、47251 文件 + 22 软链，sha256 `7d114f5bb069e0855d7b7a49c4ed308eee989900118df42def1e236fc2a20dfd`，**包内前缀 `7.2.12-trim/`** |
+| 历史源码包 | `linux-7.2.12-trim-src-20261116.tar.zst` —— 95738573 B、47271 文件，sha256 `fc72a9419ae46074a18012ba3d94d1517b200d65d665b891c888c236732e59b1`，**包内前缀 `linux-7.2.12/`**（同一棵树的 11-16 快照，vdec 还差后面 11-24 那几次改动，见下表） |
+| 同目录其它 | `x96-trim-autoinstall.img.gz`（288M 整卡镜像）、`x96src-autoinstall-2026-11-15-1825.img.gz`（284M）、`Armbian_26.11.0…img`（2.5G）、`emmc-original-backup/`（原厂 eMMC 四件套）、`SHA256SUMS` |
+
+两份 tar.zst 都验证过：`tar -tf` 全量遍历无错，**编译产物残留 0 个**（`.o/.a/.cmd/.ko/.mod/.order/.symvers` 一个都没有），
+现行包解出来的文件/目录数与 `/x96-build/7.2.12-trim` 逐项对上（47251 文件 + 3167 目录 + 22 软链 = 50440 条目）。
+
+**完整流程**（空机器也照这个走）：
+
+```bash
+# 1) 从 NAS 取源码包（~1s，千兆局域网）；-u 用账号，别把密码写进 URL
+cd /x96-build   # 或任意有空间的目录，解压后 ~750M
+curl -u '18072858035:<WEBDAV_PASS>' -O \
+  'http://192.168.1.53:5005/sata11-18072858035/x96max/linux-7.2.12-x96-trim-clean-20261129.tar.zst'
+sha256sum linux-7.2.12-x96-trim-clean-20261129.tar.zst
+#   期望 7d114f5bb069e0855d7b7a49c4ed308eee989900118df42def1e236fc2a20dfd
+
+# 2) 解压。现行包自带 7.2.12-trim/ 前缀，直接解到 /x96-build 就对
+tar -I zstd -xf linux-7.2.12-x96-trim-clean-20261129.tar.zst -C /x96-build
+ls -d /x96-build/7.2.12-trim && test -f /x96-build/7.2.12-trim/Makefile && echo ok
+
+#    历史包前缀是 linux-7.2.12/，要落到同一个目录名得改名解压
+#    mkdir -p /x96-build/7.2.12-trim
+#    tar -I zstd -xf linux-7.2.12-trim-src-20261116.tar.zst -C /x96-build/7.2.12-trim --strip-components=1
+
+# 3) 编译（全程不用再碰源码包；先确认 §1 那张路径表里的 config 在）
+cd /home/quqiufeng/kernel
+./x96max/build-kernel.sh --trim          # 全量约 100s～；增量只看改了几个文件
+md5sum /x96-build/kbuild-trim/arch/arm64/boot/Image
+```
+
+`x96max/lib/mode.sh` 认源码树时按 `src-trim → src-clean → 7.2.12-trim → 7.2.12-src` 顺序找，
+`7.2.12-trim` 就在列表里，所以解出来的目录名不用改；**唯一硬约束是目录里得有 `Makefile`**。
+要放别处：`X96_KSRC=/path/to/tree ./x96max/build-kernel.sh --trim`。
+
+⚠️ 压缩包不含 `kbuild-trim/.config`（.config 属构建树，不进源码包）——配 config 从
+`x96max/kernel/config-7.2.12-x96-trim` 拿，脚本会自己 `cp` 进 `$OUT/.config`，见 §1/§2.3。
+
+### 0.0.1 两个包差在哪（别拿旧包当现行）
+
+`diff -rq` 只比 vdec 目录，11-16 包 vs 现役树：
+
+| 文件 | 差异 |
+|---|---|
+| `codec_h264.c` | 11-24 的 clamp 改动不在旧包里 |
+| `codec_hevc.c` | 旧包 md5 `87556a96…`，现役 `89b11d3f…` |
+| `vdec.c` / `vdec.h` / `vdec_helpers.c` | 后续调试改动不在旧包里 |
+| `codec_h264.c.bak-1124`、`…-with-clamp` | 旧包没有（备份文件是后加的） |
+
+现役包 `-clean-20261129` **与 `/x96-build/7.2.12-trim` 逐字节一致**（vdec 目录 `diff -rq` 零输出，
+连 `.bak-1124` 两份备份都在）。所以：**要复现盒子现在跑的内核 → 只用 `-clean-20261129`**。
+
+### 0.1 缺单个文件 / 想看上游原版 → 用本机全量包
+
+仍需要「未被改过的上游原版」时（对比、补缺、看原始实现），历史全量包还在本机：
 
 trim 过的源码树 `/x96-build/7.2.12-trim` 是被 `trim-tools` 裁出来的：
 **原始 101078 个条目 → 留下 47322 个文件 / 752M**。裁剪清单之外的目录整段不在，
@@ -52,7 +117,7 @@ mkdir -p /x96-build/7.2.12-full && tar xf /opt/linux/src/linux-7.2.12.tar.xz \
     -C /x96-build/7.2.12-full --strip-components=1
 ```
 
-### ⚠️ 这个 tar 包**救不了**改过的驱动
+### ⚠️ `/opt` 那个包是**上游原版**，救不了改过的驱动
 
 实测把上游原版 vdec 目录解出来跟现役树对比（`diff -rq`，2026-11-16）：
 
@@ -64,9 +129,10 @@ mkdir -p /x96-build/7.2.12-full && tar xf /opt/linux/src/linux-7.2.12.tar.xz \
 
 也就是说 **25 个文件里 16 个和上游不一样**。结论：
 
-- **补缺 / 对比 / 看原版长什么样 → 用 tar 包**
-- **复原「盒子上现在跑的那份」→ 只能用仓库 `meson-vdec/`（§3.5）**，tar 包给不了
-- 反过来也要小心：`cp -a` 从 tar 覆盖进树，会一次性把 14 个文件 + 2 个新增全冲掉，
+- **补缺 / 对比 / 看原版长什么样 → 用 `/opt/linux/src/linux-7.2.12.tar.xz`**
+- **复原「盒子上现在跑的那份」→ 用 NAS 上的 `-clean-20261129` 包（§0.0）**，
+  它连 `codec_hevc.c` 和 `.bak-1124` 备份都带着；`/opt` 的包给不了，仓库 `meson-vdec/`（§3.5）也行
+- 反过来也要小心：`cp -a` 从 `/opt` 的包覆盖进树，会一次性把 14 个文件 + 2 个新增全冲掉，
   驱动直接编不出来（`Makefile` 里引用的 `codec_hevc.o` 没源文件了）
 
 ---
@@ -86,7 +152,8 @@ mkdir -p /x96-build/7.2.12-full && tar xf /opt/linux/src/linux-7.2.12.tar.xz \
 | 编译脚本 | `x96max/build-kernel.sh` | 封装版，支持 `--trim` / `--mode` / `-n` |
 | 路径统一源 | `x96max/lib/mode.sh` | 被 source，决定 KSRC/OUT/CFG/KNAME，保证 full/trim 不串味 |
 | 交叉编译前缀 | `aarch64-linux-gnu-` | |
-| 源码包（全量树用） | `/opt/linux/src/linux-7.2.12.tar.xz` | full 模式按需解压 |
+| 源码包（全量树用 / 上游原版） | `/opt/linux/src/linux-7.2.12.tar.xz` | full 模式按需解压 |
+| **源码包（trim 现役树，NAS）** | `/sata11-18072858035/x96max/linux-7.2.12-x96-trim-clean-20261129.tar.zst` | 106M，前缀 `7.2.12-trim/`，**树没了就从这个 cp 回来解压**，见 §0.0 |
 | 构建日志 | `/x96-build/logs/build-nc-142544.log` 等 | 每次编译一份 |
 | netconsole 日志 | `/x96-build/logs/netconsole.log` | 92636 B / 1164 行 |
 | **盒子 /boot** | `/boot/zImage`、`/boot/uEnv.txt`、`/boot/dtb/` | 启动三件套 |
@@ -508,6 +575,13 @@ ssh root@192.168.1.121 '
 ## 8. 速查：一次完整迭代
 
 ```bash
+# 0) 只在这一步需要 NAS —— /x96-build/7.2.12-trim 不在了才做（§0.0）
+cd /x96-build
+curl -u '18072858035:<WEBDAV_PASS>' -O \
+  'http://192.168.1.53:5005/sata11-18072858035/x96max/linux-7.2.12-x96-trim-clean-20261129.tar.zst'
+tar -I zstd -xf linux-7.2.12-x96-trim-clean-20261129.tar.zst -C /x96-build   # → 7.2.12-trim/
+#    树还在就跳过，直接改代码
+
 # 改代码（例：vdec 探针）
 vi /x96-build/7.2.12-trim/drivers/staging/media/meson/vdec/codec_hevc.c
 
