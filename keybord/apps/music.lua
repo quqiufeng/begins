@@ -36,6 +36,11 @@ M.map = {
 	VOLUMEUP = "volup", VOLUMEDOWN = "voldn", MUTE = "mute",
 	C4 = "volup", C5 = "voldn", C2 = "mute",
 	["C-4"] = "volup", ["C-5"] = "voldn", ["C-2"] = "mute",
+	-- 上排 ⌂ 键（KEY_1 + Ctrl = C-1）：和视频播放器 keybord/keys/player.lua 一样借作
+	-- 播放/暂停，否则音乐里按它只会得到「该 app 无此键」。
+	["C-1"] = "toggle", C1 = "toggle",
+	-- ☰ 菜单键（KEY_3 + Ctrl = C-3）：音乐没有菜单层，借作歌词开关（最容易想按的一个）
+	["C-3"] = "lyric", C3 = "lyric",
 	-- 歌词开关（pl-osd.lua 的 music-lyric）
 	GREEN = "lyric", SUBTITLE = "lyric", AUDIO = "lyric",
 	-- 状态 / 退出
