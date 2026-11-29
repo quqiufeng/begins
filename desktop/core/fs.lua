@@ -286,6 +286,9 @@ M.app_items = app_items
 
 function M:scan(dir, keep)
 	dir = dir or self.dir
+	-- NAS 路径可能从外部带着 %XX 进来（app.goto、粘的 dav:// 地址、旧状态），
+	-- 这里归一成原文：标题栏、面包屑、语义 state 才都是中文。
+	if dav.is_dav(dir) then dir = dav.norm(dir) end
 	-- 首页不读盘：只有 app 图标，别人（NAS/本机）在图标后面
 	if M.is_home(self.cfg, dir) then
 		local prev = keep
