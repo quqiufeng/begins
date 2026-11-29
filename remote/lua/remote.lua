@@ -385,6 +385,57 @@ local function player_shot()
     return true
 end
 
+-- 终端（lite TUI）期间：桌面被 suspend、没有 mpv、也没有播放器，
+-- 但 TUI 跑在 VT1 上由 fbterm 直接 mmap /dev/fb0 画字 —— 画面就在 fb0 第一页里。
+-- 所以第四条回退是直接 dd 一屏 fb0 再压 jpg，不经过任何 IPC。
+local FB0 = "/dev/fb0"
+local FBRAW = "/tmp/h5-fb.raw"
+
+local function read_line(path)
+    local f = io.open(path, "r")
+    if not f then return nil end
+    local v = f:read("*l")
+    f:close()
+    return v
+end
+
+local function fb_shot()
+    local mode = read_line("/sys/class/graphics/fb0/modes") -- U:2560x1440p-0
+    local w, h = (mode or ""):match("(%d+)x(%d+)")
+    local stride = tonumber(read_line("/sys/class/graphics/fb0/stride") or "")
+    local bpp = tonumber(read_line("/sys/class/graphics/fb0/bits_per_pixel") or "") or 32
+    if not (w and h and stride and stride > 0) then return false, "没有 fb0 的 mode/stride" end
+    w, h = tonumber(w), tonumber(h)
+    local bypp = math.floor(bpp / 8)
+    -- stride 小于一行像素说明估错了，退回 w*bypp，宁可不贴边也别把图拧歪
+    if stride < w * bypp then stride = w * bypp end
+    local pixfmt = (bpp == 16) and "rgb565le" or "bgra"
+
+    os.remove(FBRAW)
+    local p = io.popen(string.format("dd if=%s of=%s bs=%d count=%d 2>&1", FB0, FBRAW, stride, h))
+    local dlog = p:read("*a")
+    p:close()
+
+    os.remove(MPV_SHOT)
+    local cmd = string.format(
+        "%s -hide_banner -loglevel error -y -f rawvideo -pix_fmt %s -s %dx%d -i %s" ..
+        " -frames:v 1 -q:v 4 -f mjpeg %s",
+        FFMPEG, pixfmt, w, h, FBRAW, MPV_SHOT)
+    local q = io.popen(cmd .. " 2>&1")
+    local log = q:read("*a")
+    q:close()
+    local f = io.open(MPV_SHOT, "rb")
+    if not f then
+        return false, "读 fb0 失败: " .. (dlog .. " " .. log):gsub("%s+", " ")
+    end
+    local data = f:read("*a")
+    f:close()
+    if #data < 512 then return false, "fb0 是黑的（" .. #data .. " 字节）" end
+    ngx.header["Content-Type"] = "image/jpeg"
+    ngx.print(data)
+    return true
+end
+
 local function shot()
     ngx.header["Cache-Control"] = "no-store"
     -- 先 ping：桌面在外部 app（mpv/播放器/阅读器）期间只答 ping/brief/state，
@@ -395,13 +446,17 @@ local function shot()
         if ok1 then return end
         local ok2, e2 = player_shot()
         if ok2 then return end
+        -- 最后一条：终端（lite TUI）跑在 VT1 上，只有 fb0 里有画面
+        local ok3, e3 = fb_shot()
+        if ok3 then return end
         ngx.status = 503
         ngx.header["Content-Type"] = "application/json; charset=utf-8"
         ngx.print(cjson.encode({
             ok = false,
-            -- 三个原因分开写，别把 mpv 的错算到桌面上（以前就串了）
+            -- 原因分开写，别把 mpv 的错算到桌面上（以前就串了）
             error = "抓不到屏：桌面没应答（" .. tostring(perr) .. "）；mpv 没在放（" ..
-                tostring(e1) .. "）；播放器没跑（" .. tostring(e2) .. "）",
+                tostring(e1) .. "）；播放器没跑（" .. tostring(e2) ..
+                "）；fb0 取不到（" .. tostring(e3) .. "）",
         }))
         return
     end
@@ -412,6 +467,7 @@ local function shot()
         if ok1 then return end
         local ok2 = player_shot()
         if ok2 then return end
+        if fb_shot() then return end
         ngx.status = 503
         ngx.header["Content-Type"] = "application/json; charset=utf-8"
         ngx.print(cjson.encode({
