@@ -33,16 +33,17 @@ if ssh "root@$HOST" "test -f $DST/conf/bridge.policy"; then
 else
 	b64put "$HERE/bridge.policy" "$DST/conf/bridge.policy"
 fi
-B64=$(base64 -w0 "$HERE/site.conf")
-ssh "root@$HOST" "echo $B64 | base64 -d > $OR/conf/site-remote.conf"
-echo "  $OR/conf/site-remote.conf"
-B64=$(base64 -w0 "$HERE/setup-site.conf")
-ssh "root@$HOST" "echo $B64 | base64 -d > $OR/conf/site-setup.conf"
-echo "  $OR/conf/site-setup.conf"
+# openresty 的 conf 目录：仓库 remote/conf/ 就是盒子上那三个文件的快照，
+# 文件名与盒上一一对应（site-remote.conf / site-setup.conf / nginx.conf）。
+b64put "$HERE/conf/site-remote.conf" "$OR/conf/site-remote.conf"
+b64put "$HERE/conf/site-setup.conf" "$OR/conf/site-setup.conf"
+# nginx.conf 快照先传到 .repo 边上，远程按 SYNC_NGINXCONF 决定 cp 还是留着对比
+b64put "$HERE/conf/nginx.conf" "$OR/conf/nginx.conf.repo"
 
 ssh "root@$HOST" '
 set -e
 CONF='"$OR"'/conf/nginx.conf
+SYNC='"${SYNC_NGINXCONF:-0}"'
 cp -n "$CONF" "$CONF.orig" 2>/dev/null || true
 
 # 1) worker 以 root 跑（要连 root-only 的 unix socket）
@@ -65,7 +66,18 @@ if ! grep -q "site-setup.conf" "$CONF"; then
 	sed -i "0,/^http[[:space:]]*{/s||http {\n    include site-setup.conf;|" "$CONF"
 fi
 
-# 4) 8080 以前是自建 unit（lite setup --port 8080）常驻，现在由 openresty 接管。
+# 4) nginx.conf 本身：仓库 remote/conf/nginx.conf 是盒子现役配置的快照
+#    （相对 openresty 原版只差 user root; / lua_package_path / 两行 include）。
+#    默认不动它——盒子上可能有现场改动；SYNC_NGINXCONF=1 才用仓库快照覆盖（先备份）。
+if [ "$SYNC" = 1 ]; then
+	cp -f "$CONF" "$CONF.bak.$(date +%s)" 2>/dev/null || true
+	cp -f "$CONF.repo" "$CONF"
+	echo "  nginx.conf 已按仓库快照覆盖（备份 $CONF.bak.*）"
+else
+	echo "  nginx.conf 保持盒子现状（按仓库快照覆盖：SYNC_NGINXCONF=1 ./install.sh）"
+fi
+
+# 5) 8080 以前是自建 unit（lite setup --port 8080）常驻，现在由 openresty 接管。
 #    先停掉再 reload，否则端口冲突 nginx 起不来；unit 文件留一份到 /root/ 备查。
 if [ -f /etc/systemd/system/lite-setup.service ]; then
 	systemctl disable --now lite-setup.service 2>/dev/null || true

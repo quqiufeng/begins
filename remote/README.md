@@ -71,7 +71,7 @@ OpenResty 进程里的两层 Lua**：
 | `GET /api/<backend>/<只读>` | `state list ping brief digest apps`，参数走 query |
 
 配置页自己的 `= /api/state`、`= /api/key`、`= /api/models`、`= /api/health` 在
-`setup-site.conf` 里是**精确匹配**，优先于 `/api/` 前缀，语义没变（`/api/state`
+`conf/site-setup.conf` 里是**精确匹配**，优先于 `/api/` 前缀，语义没变（`/api/state`
 仍是配置页状态，快照在 `/api/box`）。
 
 ```sh
@@ -240,10 +240,12 @@ HOST=192.168.1.121 ./install.sh     # 装到 121
 2. 传 Lua：`lua/remote.lua`（8081 页面）、`lua/setup.lua`（8080 配置页）、
    `lua/qr.lua`（二维码）、`lua/bridge.lua` + `lua/api.lua`（控制面）
 3. 传 `bridge.policy` 到 `$DST/conf/`——**已存在则保留不覆盖**，现场调过的禁发名单不会被装机冲掉
-4. 传 `site.conf` / `setup-site.conf` 到 `$OR/conf/`
+4. 传 `conf/site-remote.conf` / `conf/site-setup.conf` 到 `$OR/conf/`（文件名与盒上一致）
 5. 首次把 `$OR/conf/nginx.conf` 备份成 `nginx.conf.orig`
 6. worker 改 `user root;`（要连 root-only 的 unix socket，见下）
-7. `http{}` 里补 `lua_package_path "/opt/remote/lua/?.lua;;";`、`include site-remote.conf;`、`include site-setup.conf;`（各只加一次）
+7. `http{}` 里补 `lua_package_path "/opt/remote/lua/?.lua;;";`、`include site-remote.conf;`、`include site-setup.conf;`（各只加一次；本次装完已幂等，直接照着仓库快照长这样）
+   同时把 `conf/nginx.conf` 快照传成 `$OR/conf/nginx.conf.repo`。**默认不覆盖**盒子现役 `nginx.conf`，
+   要按仓库快照覆盖：`SYNC_NGINXCONF=1 ./install.sh`（先备份成 `nginx.conf.bak.<时间戳>`）
 8. 旧 `lite-setup.service` 若在：停用、备份 `/root/lite-setup.service.bak`、删 unit（否则 8080 端口冲突）
 9. `nginx -t` → `systemctl enable openresty` → `reload-or-restart` → 回显 `active` / `enabled` / 8081 监听
 
@@ -260,13 +262,14 @@ HOST=192.168.1.121 ./install.sh     # 装到 121
 | `/opt/remote/lua/qr.lua` | 二维码生成 | `remote/lua/qr.lua` |
 | `/opt/remote/conf/bridge.policy` | 全局禁发名单（现场可调） | `remote/bridge.policy` |
 | `/opt/remote/conf/bridge.token` | 非回环请求的 Bearer token（可选，手工建） | — |
-| `/usr/local/openresty/nginx/conf/site-remote.conf` | 8081 站点 | `remote/site.conf` |
-| `/usr/local/openresty/nginx/conf/site-setup.conf` | 8080 站点 | `remote/setup-site.conf` |
-| `/usr/local/openresty/nginx/conf/nginx.conf` | 主配置，被改过 3 处 | install.sh 现改 |
+| `/usr/local/openresty/nginx/conf/site-remote.conf` | 8081 站点 | `remote/conf/site-remote.conf` |
+| `/usr/local/openresty/nginx/conf/site-setup.conf` | 8080 站点 | `remote/conf/site-setup.conf` |
+| `/usr/local/openresty/nginx/conf/nginx.conf` | 主配置，被改过 3 处 | `remote/conf/nginx.conf`（快照，`SYNC_NGINXCONF=1` 才覆盖） |
 | `/usr/local/openresty/nginx/conf/nginx.conf.orig` | 改前原样备份 | install.sh 首次 |
+| `/usr/local/openresty/nginx/conf/nginx.conf.repo` | 仓库快照落点，供 diff | `remote/conf/nginx.conf` |
 | `/usr/lib/systemd/system/openresty.service` | 开机自启 unit | apt 包 |
-| `/var/log/openresty-remote-access.log` | 访问日志 | site.conf |
-| `/var/log/openresty-remote-error.log` | 错误日志（排错先看这个） | site.conf |
+| `/var/log/openresty-remote-access.log` | 访问日志 | conf/site-remote.conf |
+| `/var/log/openresty-remote-error.log` | 错误日志（排错先看这个） | conf/site-remote.conf |
 
 `nginx.conf` 里被加的部分（都在 `http{}` 顶部）：
 
@@ -331,7 +334,7 @@ curl -s 127.0.0.1:8081/shot.png -o /tmp/shot.png
 
 | 文件（仓库） | 装到盒子 |
 | --- | --- |
-| `remote/setup-site.conf` | `/usr/local/openresty/nginx/conf/site-setup.conf` |
+| `remote/conf/site-setup.conf` | `/usr/local/openresty/nginx/conf/site-setup.conf` |
 | `remote/www/setup.html` | `/opt/remote/www/setup.html`（从 lite 的 `core/setup.lua` PAGE 提取，含 `@@XX@@` 占位） |
 | `remote/lua/setup.lua` | `/opt/remote/lua/setup.lua`（`content_by_lua_file`） |
 

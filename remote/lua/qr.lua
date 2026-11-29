@@ -1,6 +1,6 @@
 -- remote/lua/qr.lua — GET /qr_code：现场出二维码 PNG（白色静区 + 黑模块）
 --
--- 装到 /opt/remote/lua/qr.lua，由 site-setup.conf 的 `location = /qr_code`
+-- 装到 /opt/remote/lua/qr.lua，由 conf/site-setup.conf 的 `location = /qr_code`
 -- 用 content_by_lua_file 调用。逻辑是 desktop/tools/gen_qr.lua 的同一套：
 -- LuaJIT FFI 调 libqrencode.so.4 编矩阵、libz 压 IDAT，进程内拼 PNG 头，
 -- 不 fork、不落盘、不 shell 出去问 `ip`。
