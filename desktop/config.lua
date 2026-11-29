@@ -30,6 +30,12 @@ local self_dir = (debug.getinfo(1, "S").source:match("^@(.*)/") or ".")
 M.assets_dir = env("DESKTOP_ASSETS", self_dir .. "/assets")
 M.icons_dir = env("DESKTOP_ICONS", M.assets_dir .. "/icons")
 
+-- 「遥控」格子的二维码：现取自本机 openresty（8081 的 /qr.png），
+-- 缓存文件只是给 SDL2_image 一个能读的路径，每次点开都重新取。
+-- 走 127.0.0.1 而不是盒子自己的 LAN IP：不依赖域名解析，也不受 mihomo 代理影响。
+M.remote_qr_url = env("DESKTOP_REMOTE_QR_URL", "http://127.0.0.1:8081/qr.png")
+M.remote_qr_path = env("DESKTOP_REMOTE_QR_PATH", "/tmp/desktop-qr-remote.png")
+
 -- ---------- NAS（WebDAV）----------
 -- 桌面开机就显示 NAS 上的文件，所以默认目录 = NAS。
 -- 路径是虚拟的：dav:/<远端绝对路径>，由 core/dav.lua 用 curl 走 PROPFIND。
@@ -247,6 +253,12 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 				.. "--window-size=1280,720 --start-maximized"),
 		})
 	end
+	-- 手机遥控（H5）：扫一下就是 8081 那个遥控页。
+	-- 二维码**不在本地预生成**：点开时桌面用 libcurl 现取
+	-- http://127.0.0.1:8081/qr.png（见 core/httpget.lua），nginx 那边的 qr.lua
+	-- 按本机 IP + 当前端口出图，DHCP 换 IP / 改端口都不用重新生成文件。
+	-- 图标借「更新Key」那张 qr.png：两个格子都是扫码，靠下面的名字区分。
+	add_app({ name = "遥控", kind = "qr_remote", icon = "qr", last = true })
 	-- 二维码（书架最后一格）：扫一下就是 8080 那把「更新 API Key」页
 	-- （lite setup --host 0.0.0.0 --port 8080，见 lite-setup.service）。
 	-- 图标是 assets/icons/qr.png，由 tools/gen-qr.sh 按本机 IP 生成：

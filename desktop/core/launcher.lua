@@ -361,8 +361,10 @@ function M:open(fs, preview, item)
 		return "into"
 	end
 	-- 二维码：书架上的图标只有几十像素，手机对不上焦，交回 main 画全屏
-	-- （任意键关掉，见 main.lua 的 qr_on / draw_qr）
-	if kind == "qr" then return "qr" end
+	-- （任意键关掉，见 main.lua 的 qr_on / draw_qr）。
+	-- qr = 本地预生成的 qr.png；qr_remote = 现从 openresty 8081 /qr.png 取图，
+	-- 两种都只是「把 kind 原样交回去」，取图/画图归 main。
+	if kind == "qr" or kind == "qr_remote" then return kind end
 	-- 直出 app：没有文件参数，起进程后等它退出，桌面自动回来（run 里已 suspend）
 	if item.app then
 		if not item.cmd or item.cmd == "" then
