@@ -1,0 +1,17 @@
+# /opt/remote/conf/bridge.policy —— H5 遥控器的全局安全闸策略
+#
+# 只在本文件被 bridge.lua 加载时读一次（每个 worker 加载模块时是它的那一份），
+# 所以改完必须让 openresty 重载 worker 才生效：
+#
+#   systemctl reload openresty          # 或 /usr/local/openresty/nginx/sbin/nginx -s reload
+#
+# 语法：一行一个 key = value，# 之后是注释。未知 key 忽略。
+#
+#   allow_keys = POWER,SLEEP   从默认禁发集合里放开这几个键
+#   deny_keys  = POWER,SLEEP   整个替换默认禁发集合（默认：POWER SLEEP QUIT EXIT RESET）
+#
+# 默认（本文件不存在或为空）：POWER / SLEEP / QUIT / EXIT / RESET 一律 403，
+# call app.quit|app.shutdown|app.reboot 与 click nav.quit|view.quit|app.quit 同样 403。
+# 这样不管请求走 desktop/key 还是 keybd/key，都关不掉机器。
+
+# allow_keys =
