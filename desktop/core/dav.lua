@@ -93,6 +93,19 @@ end
 
 M.enc, M.unenc = enc, unenc
 
+-- 外部来的路径可能还带着 %XX（app.goto 传进来的、从 dav:// 地址里粘出来的、
+-- 旧版留下的）。统一解回原文，标题栏和语义 state 才显示「硅谷」而不是
+-- %E7%A1%85%E8%B0%B7；发请求时 enc() 会重新编回去。
+-- 只解合法的 %XX，孤立的 '%'（文件名里真有 "100%"）原样留着。
+function M.norm(path)
+	local s = tostring(path)
+
+	if not s:find("%%%x%x") then return s end
+	return (s:gsub("%%(%x%x)", function(h)
+		return string.char(tonumber(h, 16))
+	end))
+end
+
 -- RFC1123（Sun, 15 Nov 2026 10:00:14 GMT）→ epoch
 local MON = { Jan = 1, Feb = 2, Mar = 3, Apr = 4, May = 5, Jun = 6,
 	Jul = 7, Aug = 8, Sep = 9, Oct = 10, Nov = 11, Dec = 12 }
