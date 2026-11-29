@@ -49,9 +49,11 @@ if ! grep -q "site-remote.conf" "$CONF"; then
 fi
 
 '"$OR"'/sbin/nginx -t
+systemctl enable openresty >/dev/null 2>&1 || true
 systemctl reload-or-restart openresty
 sleep 1
 systemctl is-active openresty
+systemctl is-enabled openresty
 ss -ltnp | grep 8081 || true
 '
 echo "→ http://$HOST:8081/"
