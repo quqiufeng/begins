@@ -18,6 +18,24 @@ local KEYBD   = "/tmp/keybd.sock"
 local MPV     = "/tmp/m.sock"
 local DESKTOP = "/tmp/desktop-automation.sock"
 local SHOT    = "/tmp/desktop-shot.png"
+local PLAYER  = "/tmp/play.sock"          -- v4l2hevc 播放器（独占 DRM master）
+local GRAB    = "/root/grabplane-aarch64" -- 读当前上屏平面
+local PLANE   = "/tmp/plane.raw"
+local FFMPEG  = "/opt/ffmpeg-hw/ffmpeg"   -- 盒上这个带 mjpeg 编码器
+
+-- grabplane 的输出像素格式两台盒子不一样：123(x98h) 是 BGRX、121(x96src) 是 RGBA
+local PIXFMT
+local function pixfmt()
+    if PIXFMT then return PIXFMT end
+    PIXFMT = "bgr0"
+    local f = io.open("/etc/hostname")
+    if f then
+        local h = f:read("*l") or ""
+        f:close()
+        if h:find("x96") then PIXFMT = "rgba" end
+    end
+    return PIXFMT
+end
 
 local M = {}
 
@@ -31,10 +49,21 @@ local function line_req(path, tbl, timeout)
     if not ok then return nil, "connect: " .. tostring(err) end
     local ok2, err2 = s:send(cjson.encode(tbl) .. "\n")
     if not ok2 then s:close(); return nil, "send: " .. tostring(err2) end
-    local line, err3 = s:receive("*l")
+    -- 桌面自动化（automation.lua）回一行 JSON 就关连接，**末尾不带换行**；
+    -- 这时候 receive("*l") 返回 nil，"closed"，真正的应答在第三个返回值 partial 里。
+    -- 早先只认第一返回值 → ping 明明通了却判成「桌面没起」。
+    local line, err3, partial = s:receive("*l")
     s:close()
-    if not line then return nil, "recv: " .. tostring(err3 or "closed") end
-    return cjson.decode(line)
+    if not line then
+        if partial and partial ~= "" then
+            line = partial
+        else
+            return nil, "recv: " .. tostring(err3 or "closed")
+        end
+    end
+    local ok4, v = pcall(cjson.decode, line)
+    if not ok4 or type(v) ~= "table" then return nil, "bad reply: " .. line end
+    return v
 end
 
 -- mpv IPC 支持流水线：一个连接发 N 条命令，按 request_id 收 N 行
@@ -93,7 +122,7 @@ local KEYS = {
     VOLUMEUP = true, VOLUMEDOWN = true, MUTE = true,
     RED = true, GREEN = true, YELLOW = true, BLUE = true,
     NUMBER1 = true, NUMBER2 = true, NUMBER3 = true,
-    ["C-4"] = true, ["C-5"] = true, ["C-2"] = true, ["C-1"] = true,
+    ["C-1"] = true, ["C-2"] = true, ["C-3"] = true, ["C-4"] = true, ["C-5"] = true,
 }
 
 -- -------------------------------------------------------------- /api/state
@@ -230,31 +259,79 @@ local function mpv_shot()
     local res, err = mpv({ { "screenshot-to-file", MPV_SHOT, "window" } }, 2500)
     local ok = res and res[1] and res[1].error == "success"
     local f = ok and io.open(MPV_SHOT, "rb")
-    if not f then
-        ngx.status = 503
-        ngx.header["Content-Type"] = "application/json; charset=utf-8"
-        ngx.print(cjson.encode({
-            ok = false,
-            error = "抓不到屏（桌面没跑、mpv 也没在放）" .. (err and (" / " .. tostring(err)) or ""),
-        }))
-        return
-    end
+    if not f then return false, tostring(err or "mpv 没在放") end
     local data = f:read("*a")
     f:close()
     ngx.header["Content-Type"] = "image/jpeg"
     ngx.print(data)
+    return true
+end
+
+-- 播放器（v4l2hevc 独占 DRM master）占屏时，桌面连 SDL 都起不来
+-- （kmsdrm not available），它本身也没有截图命令，
+-- 就直接读上屏平面（grabplane → bgr0 raw）再压成 jpg。
+local function player_shot()
+    local s = ngx.socket.tcp()
+    s:settimeout(800)
+    if not s:connect("unix:" .. PLAYER) then
+        s:close()
+        return false, "播放器没在跑"
+    end
+    s:send("status\n")
+    local line = s:receive("*l")
+    s:close()
+    if not line or not cjson.decode(line) then return false, "播放器没应答" end
+
+    local p = io.popen(GRAB .. " 2>&1")
+    local info = p:read("*a")
+    p:close()
+    local w, h = info:match("fb (%d+)x(%d+)")
+    if not w then return false, "抓平面失败: " .. info:gsub("%s+", " ") end
+
+    os.remove(MPV_SHOT)
+    local cmd = string.format(
+        "%s -hide_banner -loglevel error -y -f rawvideo -pix_fmt %s -s %sx%s -i %s" ..
+        " -vf scale=iw/2:ih/2 -q:v 4 -f mjpeg %s",
+        FFMPEG, pixfmt(), w, h, PLANE, MPV_SHOT)
+    local q = io.popen(cmd .. " 2>&1")
+    local log = q:read("*a")
+    q:close()
+    local f = io.open(MPV_SHOT, "rb")
+    if not f then return false, "转 jpg 失败: " .. log:gsub("%s+", " ") end
+    local data = f:read("*a")
+    f:close()
+    ngx.header["Content-Type"] = "image/jpeg"
+    ngx.print(data)
+    return true
 end
 
 local function shot()
     ngx.header["Cache-Control"] = "no-store"
     -- 先 ping：桌面在外部 app（mpv/播放器/阅读器）期间只答 ping/brief/state，
     -- call app.capture 会被忽略，这里要区分「桌面没跑」和「被外部 app 占着」。
-    local pong = line_req(DESKTOP, { cmd = "ping" }, 800)
+    local pong, perr = line_req(DESKTOP, { cmd = "ping" }, 800)
     if not pong or not pong.ok then
-        return mpv_shot()
+        local ok1, e1 = mpv_shot()
+        if ok1 then return end
+        local ok2, e2 = player_shot()
+        if ok2 then return end
+        ngx.status = 503
+        ngx.header["Content-Type"] = "application/json; charset=utf-8"
+        ngx.print(cjson.encode({
+            ok = false,
+            -- 三个原因分开写，别把 mpv 的错算到桌面上（以前就串了）
+            error = "抓不到屏：桌面没应答（" .. tostring(perr) .. "）；mpv 没在放（" ..
+                tostring(e1) .. "）；播放器没跑（" .. tostring(e2) .. "）",
+        }))
+        return
     end
     local r = line_req(DESKTOP, { cmd = "call", fn = "app.capture" }, 2500)
     if not r or not r.ok then
+        -- 桌面活着但被外部 app 占着（音乐/播放器/阅读器），照样两条回退
+        local ok1 = mpv_shot()
+        if ok1 then return end
+        local ok2 = player_shot()
+        if ok2 then return end
         ngx.status = 503
         ngx.header["Content-Type"] = "application/json; charset=utf-8"
         ngx.print(cjson.encode({

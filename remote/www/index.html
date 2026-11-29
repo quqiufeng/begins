@@ -47,6 +47,12 @@
   .bar>i{display:block;height:100%;width:0;border-radius:99px;
          background:linear-gradient(90deg,var(--acc2),var(--acc));transition:width .3s}
 
+  /* 上排 5 键（对应实体遥控器 Ctrl+1..5） */
+  .fnrow{display:grid;grid-template-columns:repeat(5,1fr);gap:6px}
+  .fnrow .k{height:56px;flex-direction:column;gap:2px;font-size:18px;line-height:1}
+  .fnrow .k b{font-weight:400}
+  .fnrow .k i{font-style:normal;font-size:11px;color:var(--dim);font-weight:500}
+
   /* 遥控盘 */
   .pad{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
   .pad .k{height:64px;font-size:20px}
@@ -103,43 +109,30 @@
     <div class="bar"><i id="prog"></i></div>
   </div>
 
-  <!-- 遥控盘 -->
+  <!-- 上排 5 键：和实体遥控器一样（Ctrl+1..5） -->
+  <div class="fnrow">
+    <div class="k fn" data-key="C-1"><b>⌂</b><i>首页</i></div>
+    <div class="k fn" data-key="C-2"><b>🔇</b><i>静音</i></div>
+    <div class="k fn" data-key="C-3"><b>☰</b><i>菜单</i></div>
+    <div class="k fn" data-key="C-4"><b>🔊</b><i>音量+</i></div>
+    <div class="k fn" data-key="C-5"><b>🔈</b><i>音量−</i></div>
+  </div>
+
+  <!-- 方向盘：方向 + OK + 返回（实体遥控器同位置） -->
   <div class="pad">
-    <div class="k ghost" data-key="MENU">菜单</div>
+    <span></span>
     <div class="k" data-key="UP">▲</div>
-    <div class="k ghost" data-key="INFO">信息</div>
+    <span></span>
 
     <div class="k" data-key="LEFT">◀</div>
-    <div class="k ok" data-key="OK">OK</div>
+    <div class="k ok" data-key="ENTER">OK</div>
     <div class="k" data-key="RIGHT">▶</div>
 
-    <div class="k back" data-key="BACK">返回</div>
+    <span></span>
     <div class="k" data-key="DOWN">▼</div>
-    <div class="k ghost" data-key="HOME">首页</div>
-  </div>
+    <span></span>
 
-  <!-- 翻页 / 选歌 -->
-  <div class="row">
-    <div class="k" data-key="PAGEUP">上一页</div>
-    <div class="k" data-key="CHANNELUP">选集 −</div>
-    <div class="k" data-key="CHANNELDOWN">选集 +</div>
-    <div class="k" data-key="PAGEDOWN">下一页</div>
-  </div>
-
-  <!-- 播放 -->
-  <div class="card">
-    <div class="row four" style="margin-bottom:8px">
-      <div class="k" data-media="prev">⏮</div>
-      <div class="k" data-media="toggle" id="btnPlay">▶ 播放</div>
-      <div class="k" data-media="next">⏭</div>
-      <div class="k" data-media="mute">🔇 静音</div>
-    </div>
-    <div class="row four">
-      <div class="k" data-media="volup">音量 +</div>
-      <div class="k" data-media="voldn">音量 −</div>
-      <div class="k" data-media="seek" data-delta="-10">« 10s</div>
-      <div class="k" data-media="seek" data-delta="10">10s »</div>
-    </div>
+    <div class="k back" data-key="ESC" style="grid-column:1/4">↩ 返回</div>
   </div>
 
   <!-- 屏幕 -->
@@ -148,7 +141,7 @@
     <div class="k ghost" id="btnLive">自动刷新：关</div>
   </div>
   <img class="shot" id="shot" alt="屏幕">
-  <div class="hint" id="hint">长按方向键 / 音量键可连发</div>
+  <div class="hint" id="hint">长按方向键 / 音量键可连发（和实体遥控器一致）</div>
 </div>
 <div id="toast"></div>
 
@@ -179,8 +172,7 @@ async function sendKey(name, count) {
 }
 
 /* 长按连发：按下 350ms 后开始，每 180ms 一个（键名合法才连发） */
-const REPEATABLE = new Set(['UP','DOWN','LEFT','RIGHT','VOLUMEUP','VOLUMEDOWN',
-  'CHANNELUP','CHANNELDOWN','PAGEUP','PAGEDOWN','NEXT','PREVIOUS']);
+const REPEATABLE = new Set(['UP','DOWN','LEFT','RIGHT','C-4','C-5']);
 function bindHold(el) {
   const key = el.dataset.key;
   if (!key) return;
@@ -233,12 +225,10 @@ async function loadState() {
     $('#tdur').textContent = fmt(m.dur);
     const p = m.dur > 0 ? Math.min(100, m.pos / m.dur * 100) : 0;
     $('#prog').style.width = p + '%';
-    $('#btnPlay').textContent = m.pause ? '▶ 播放' : '⏸ 暂停';
   } else {
     $('#title').textContent = '没有在播的曲目';
     $('#pcount').textContent = '';
     $('#prog').style.width = '0%';
-    $('#btnPlay').textContent = '▶ 播放';
   }
 }
 
@@ -265,7 +255,7 @@ async function grabShot() {
 $('#btnShot').addEventListener('click', async () => {
   $('#hint').textContent = '抓屏中…';
   await grabShot();
-  $('#hint').textContent = '长按方向键 / 音量键可连发';
+  $('#hint').textContent = '长按方向键 / 音量键可连发（和实体遥控器一致）';
 });
 $('#btnLive').addEventListener('click', () => {
   if (liveTimer) {
@@ -279,18 +269,6 @@ $('#btnLive').addEventListener('click', () => {
 
 /* ---------- 绑定 ---------- */
 document.querySelectorAll('[data-key]').forEach(bindHold);
-document.querySelectorAll('[data-media]').forEach(el => {
-  el.addEventListener('pointerdown', e => {
-    e.preventDefault();
-    el.classList.add('hit');
-    const d = el.dataset.delta;
-    media(el.dataset.media, d ? {delta: Number(d)} : undefined);
-  });
-  const up = () => el.classList.remove('hit');
-  el.addEventListener('pointerup', up);
-  el.addEventListener('pointercancel', up);
-  el.addEventListener('pointerleave', up);
-});
 // 空格键在电脑上也可用
 document.addEventListener('keydown', e => {
   const m = {ArrowUp:'UP',ArrowDown:'DOWN',ArrowLeft:'LEFT',ArrowRight:'RIGHT',
