@@ -172,3 +172,30 @@ systemctl --no-block start desktop
 （`3840x2160@60`），所以 `same_mode()` 能把 `3840x2160@24` 判成不一致并修正过来；
 只写 `3840x2160` 会让它以为已经对了，桌面就长期停在模式表首项 @24（滑动发涩）。
 修正成功后脚本会 `rm -f /run/display-adapt.tried`，跳过逻辑不会粘住；但要手动重试先删这个文件。
+
+## 音乐 app 的三个文件（2026-11-29 补脚本）
+
+`/root/music.sh`、`/root/pl-osd.lua`、`/root/gen-music-playlist.lua` 一直是手工 scp 的，
+仓库里**没有任何安装脚本覆盖它们**。2026-11-29 就丢过一次 `pl-osd.lua`，症状误导性很强：
+
+- 音乐照常播、频谱照常动（mpv 本体没问题），
+- 但**播放列表 OSD、选歌光标、歌词全没了**（`music.sh` 的 `--script=/root/pl-osd.lua`
+  指向不存在的文件，mpv 只打一行 warning 就继续跑）。
+
+现在一条命令可复现：
+
+```sh
+desktop/deploy/install-music.sh              # 三个都推
+ONLY=pl-osd desktop/deploy/install-music.sh  # 只补丢的那个（music|pl-osd|gen）
+HOST=192.168.1.121 desktop/deploy/install-music.sh
+```
+
+脚本会先把盒子上的旧文件留成 `<文件>.bak`，推完用盒上的 luajit（123 是
+`/opt/reader/bin/luajit`，**不在 PATH**）过 `loadfile` 语法检查、`sh -n` 查 `music.sh`。
+回滚：`ssh root@x98h 'mv /root/pl-osd.lua.bak /root/pl-osd.lua'`。
+
+| 仓库文件 | 盒子落点 | 权限 |
+| --- | --- | --- |
+| `desktop/deploy/music.sh` | `/root/music.sh` | 755 |
+| `desktop/deploy/pl-osd.lua` | `/root/pl-osd.lua` | 644 |
+| `desktop/tools/gen-music-playlist.lua` | `/root/gen-music-playlist.lua` | 755 |
