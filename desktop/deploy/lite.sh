@@ -53,7 +53,7 @@ fi
 # 内核没实现 KDFONTOP，setfont 直接 "Function not implemented"（rc=71），
 # 点阵换不了，8x16 在 2560 宽上有 320 列，小得没法看。
 LITE_FONT=${LITE_FONT:-TsangerJinKai02}
-LITE_FONT_SIZE=${LITE_FONT_SIZE:-18}
+LITE_FONT_SIZE=${LITE_FONT_SIZE:-22}
 if ! command -v fbterm >/dev/null 2>&1; then
 	say "提示：没装 fbterm，退回内核点阵字体（中文会缺字）"
 fi
