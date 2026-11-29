@@ -21,10 +21,15 @@ b64put() { # b64put 本地文件 远端路径
 }
 
 b64put "$HERE/www/index.html" "$DST/www/index.html"
+b64put "$HERE/www/setup.html" "$DST/www/setup.html"
 b64put "$HERE/lua/remote.lua" "$DST/lua/remote.lua"
+b64put "$HERE/lua/setup.lua" "$DST/lua/setup.lua"
 B64=$(base64 -w0 "$HERE/site.conf")
 ssh "root@$HOST" "echo $B64 | base64 -d > $OR/conf/site-remote.conf"
 echo "  $OR/conf/site-remote.conf"
+B64=$(base64 -w0 "$HERE/setup-site.conf")
+ssh "root@$HOST" "echo $B64 | base64 -d > $OR/conf/site-setup.conf"
+echo "  $OR/conf/site-setup.conf"
 
 ssh "root@$HOST" '
 set -e
@@ -46,6 +51,19 @@ fi
 # 3) http{} 里 include 站点（只加一次）
 if ! grep -q "site-remote.conf" "$CONF"; then
 	sed -i "0,/^http[[:space:]]*{/s||http {\n    include site-remote.conf;|" "$CONF"
+fi
+if ! grep -q "site-setup.conf" "$CONF"; then
+	sed -i "0,/^http[[:space:]]*{/s||http {\n    include site-setup.conf;|" "$CONF"
+fi
+
+# 4) 8080 以前是自建 unit（lite setup --port 8080）常驻，现在由 openresty 接管。
+#    先停掉再 reload，否则端口冲突 nginx 起不来；unit 文件留一份到 /root/ 备查。
+if [ -f /etc/systemd/system/lite-setup.service ]; then
+	systemctl disable --now lite-setup.service 2>/dev/null || true
+	cp -f /etc/systemd/system/lite-setup.service /root/lite-setup.service.bak 2>/dev/null || true
+	rm -f /etc/systemd/system/lite-setup.service
+	systemctl daemon-reload
+	echo "  lite-setup.service 已停用并移除（备份 /root/lite-setup.service.bak）"
 fi
 
 '"$OR"'/sbin/nginx -t
