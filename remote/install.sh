@@ -1,5 +1,5 @@
 #!/bin/sh
-# remote/install.sh — 把 H5 遥控器装到盒子（默认 123 x98h）
+# remote/install.sh — 把盒子控制面（8080 配置/api + 8081 遥控页）装到盒子（默认 123 x98h）
 #
 #   ./install.sh            部署 + reload openresty
 #   HOST=192.168.1.121 ./install.sh
@@ -12,7 +12,7 @@ OR="${OR:-/usr/local/openresty/nginx}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 
 echo "→ $HOST:$DST"
-ssh "root@$HOST" "mkdir -p $DST/www $DST/lua"
+ssh "root@$HOST" "mkdir -p $DST/www $DST/lua $DST/conf"
 
 b64put() { # b64put 本地文件 远端路径
 	B64=$(base64 -w0 "$1")
@@ -24,6 +24,15 @@ b64put "$HERE/www/index.html" "$DST/www/index.html"
 b64put "$HERE/www/setup.html" "$DST/www/setup.html"
 b64put "$HERE/lua/remote.lua" "$DST/lua/remote.lua"
 b64put "$HERE/lua/setup.lua" "$DST/lua/setup.lua"
+b64put "$HERE/lua/qr.lua" "$DST/lua/qr.lua"
+b64put "$HERE/lua/bridge.lua" "$DST/lua/bridge.lua"
+b64put "$HERE/lua/api.lua" "$DST/lua/api.lua"
+# 策略文件是现场可调的（改完 reload 生效），已存在就不覆盖，只补默认
+if ssh "root@$HOST" "test -f $DST/conf/bridge.policy"; then
+	echo "  $DST/conf/bridge.policy 已存在，保留"
+else
+	b64put "$HERE/bridge.policy" "$DST/conf/bridge.policy"
+fi
 B64=$(base64 -w0 "$HERE/site.conf")
 ssh "root@$HOST" "echo $B64 | base64 -d > $OR/conf/site-remote.conf"
 echo "  $OR/conf/site-remote.conf"

@@ -1,21 +1,158 @@
-# H5 遥控器（盒子 8081）
+# 盒子控制面：OpenResty + Lua，一条 HTTP 打通全盒自动化口
 
-给盒子加一个手机能开的遥控页面：方向键 / OK / 返回 / 音量 / 歌单上下选 /
-播放暂停切歌快进 / 看屏幕（截图）/ 实时状态。
+盒子上原来每个 app 各有一个「一行 JSON / unix socket」的自动化口（桌面、keybd、
+mpv、阅读器、播放器），散在 `/tmp/*.sock`，谁也记不住协议。现在收敛成**一个
+OpenResty 进程里的两层 Lua**：
 
-打开 `http://192.168.1.123:8081/`（121 换成 `192.168.1.121`）。
+```
+        手机浏览器             agent / lite / shell 脚本
+        http://<ip>:8081/      curl 127.0.0.1:8080/api/…
+              │                        │
+              │   8081 页面站点         │   8080 /api/ 控制面
+              └───────────┬────────────┘
+                          ▼
+                 nginx worker（user root）
+                          │
+              ┌───────────┴────────────┐
+              │  remote.lua            │  页面/截图，白名单键名
+              │  api.lua → bridge.lua  │  后端注册表 + 策略闸
+              └───────────┬────────────┘
+                          ▼  unix socket（root 0600）
+   desktop-automation.sock  keybd.sock  m.sock  play.sock  native-reader-…
+     桌面/图标/截图          遥控键     mpv     播放器      阅读器
+```
 
-实现是一个 OpenResty 站点 + 一段白名单 Lua：页面**发不出任意命令**，只能发
-`KEYS` 表里列出的键名和写死的 mpv 动作。
+关键点：
+
+- **外部只学一种协议**：HTTP + JSON。socket 路径、每家的命令表、谁在线，全由
+  `bridge.lua` 的后端注册表兜住；不用知道 mpv 是 JSON IPC、keybd 是行协议。
+- **能力只放一层**：`bridge.lua` 是最外层的全局禁发闸（`POWER`/`QUIT`/`app.quit`
+  这类永不放行，靠 `bridge.policy` 才开），各 backend 自己的白名单仍在，闸只放宽不越权。
+- **不是常驻守护**：没有自建 unit 轮询、没有后台进程。请求进来才 connect、跑完就关，
+  socket 不在就回 `online:false`。停掉 openresty 盒子行为与从前完全一样。
+- **配置只在一个文件里**：`/opt/remote/conf/bridge.policy` 管禁发名单，改完 reload
+  生效（`lua_code_cache on` 保证「reload 才生效」不被热读破坏）。
+
+8081 那个手机遥控页只是这套控制面的**一个客户端**（见第 4 节），能力是它的子集。
 
 ---
 
-## 1. 依赖：OpenResty
+## 1. 控制面统一桥 bridge.lua（8080 `/api/`）
+
+`remote/lua/bridge.lua` 把盒子上所有「一行 JSON / unix socket」的自动化口登记成
+一张表，`remote/lua/api.lua` 再把它翻成 HTTP。目的：**外部（agent / 脚本 / 手机）
+不用知道每个 app 的 socket 在哪、协议长什么样，一个 HTTP 口就能接管整台盒子。**
+
+| 文件（仓库） | 装到盒子 | 作用 |
+| --- | --- | --- |
+| `remote/lua/bridge.lua` | `/opt/remote/lua/bridge.lua` | 后端注册表 + 连接/调用/快照，`require "bridge"` |
+| `remote/lua/api.lua` | `/opt/remote/lua/api.lua` | `/api/` 的 `content_by_lua_file` 入口 |
+
+### 1.1 已登记的后端
+
+| backend | socket | 能发 |
+| --- | --- | --- |
+| `desktop` | `/tmp/desktop-automation.sock` | `ping list state brief digest click key call`（`app.capture` / `app.goto` / `app.rescan` / `app.size` / `app.key`） |
+| `keybd` | `/tmp/keybd.sock` | `state apps key focus reload rescan`（与真遥控等价） |
+| `mpv` | `/tmp/m.sock` | mpv JSON IPC：`get_property` `set_property` `script-message` `playlist-next/prev` `seek` `loadfile` `screenshot` |
+| `reader` | `/tmp/native-reader-automation.sock` | `ping state page click call list` |
+| `player` | `/tmp/play.sock` | `ping state pause resume seek` |
+
+离线不算错：socket 不在就 `online:false` + `error`，其它后端照答。
+
+### 1.2 HTTP 口
+
+| 接口 | 说明 |
+| --- | --- |
+| `GET /api/box` | 全盒子快照：各后端存活、keybd 焦点、`now_playing{media_title,playlist_pos,pause,time_pos,duration,volume}` |
+| `GET /api/backends` | 后端清单（名字/协议/socket/在线/命令表，`?probe=1` 连 `list` 一起取） |
+| `POST /api/<backend>` | body `{"cmd":"…", …}` |
+| `POST /api/<backend>/<cmd>` | body 就是该命令的参数（JSON 或 `-d k=v` 表单） |
+| `GET /api/<backend>/<只读>` | `state list ping brief digest apps`，参数走 query |
+
+配置页自己的 `= /api/state`、`= /api/key`、`= /api/models`、`= /api/health` 在
+`setup-site.conf` 里是**精确匹配**，优先于 `/api/` 前缀，语义没变（`/api/state`
+仍是配置页状态，快照在 `/api/box`）。
+
+```sh
+curl -s 127.0.0.1:8080/api/box
+curl -s -X POST 127.0.0.1:8080/api/keybd/key   -d '{"name":"RIGHT"}'
+curl -s -X POST 127.0.0.1:8080/api/desktop     -d '{"cmd":"click","id":"select.音乐"}'
+curl -s -X POST 127.0.0.1:8080/api/desktop/call -d '{"fn":"app.capture","args":{"path":"/tmp/a.png"}}'
+curl -s -X POST 127.0.0.1:8080/api/mpv -d '{"cmds":[{"cmd":"set_property","name":"volume","value":60}]}'
+curl -s -X POST 127.0.0.1:8080/api/mpv/get_property?name=volume
+```
+
+### 1.3 授权
+
+`/opt/remote/conf/bridge.token` 存在时（`BRIDGE_TOKEN_FILE` 可改），非回环请求必须带
+`Authorization: Bearer <token>` 或 `?token=`；回环（127.0.0.1 / ::1）免 token，
+盒子上的 agent、lite、shell 脚本直接 `curl 127.0.0.1:8080` 就行。文件不存在 = 不校验。
+
+### 1.4 加新 app
+
+新 app 提供一个 unix socket（照 `desktop/core/automation.lua` 的一行 JSON 协议最省事），
+然后在 `bridge.lua` 末尾补一行 register，HTTP 立刻可用，nginx/`api.lua` 都不用动：
+
+```lua
+def("photo", {
+    sock  = "/tmp/photo-automation.sock",
+    proto = "line",                 -- line | mpv
+    desc  = "相册：list/state/click/call",
+    cmds  = { "list", "state", "click", "call" },
+    caps  = { click = { "^nav%.[a-z]+$", "^select%." },
+              calls = { "^photo%." } },
+})
+```
+
+`caps` 只是第二道闸：真正的裁决仍在进程内（`automation.lua` 的 `CAPS`），
+桥不新增能力面。
+
+### 1.5 全局禁发闸 bridge.policy（改完 reload 生效）
+
+`bridge.lua` 里有一层「任何 backend 之前」的全局闸，放在最外层是因为同一个动作换个
+接口就能绕过：`desktop/key` 挡 `POWER`，`keybd/key` 却直接透传等于白挡。
+
+默认禁发（不存在策略文件时）：
+
+| 类型 | 内容 |
+| --- | --- |
+| key | `POWER` `SLEEP` `QUIT` `EXIT` `RESET` |
+| call | `app.quit` `app.shutdown` `app.reboot` |
+| click | `nav.quit` `view.quit` `app.quit` |
+
+放开靠 `/opt/remote/conf/bridge.policy`（源文件 `remote/bridge.policy`，install.sh 只在缺失时补默认，不覆盖现场改动）：
+
+```
+allow_keys = POWER,SLEEP     # 从默认禁发集合里放开这几个
+deny_keys  = POWER,SLEEP     # 整个替换默认禁发集合
+```
+
+**策略只在模块加载时读一次，改完必须 reload 才能生效**（这是有意的：不给热加载口子，
+免得改配置文件就等于运行时改权限）：
+
+```
+systemctl reload openresty        # 或 /usr/local/openresty/nginx/sbin/nginx -s reload
+```
+
+实测（123）：默认 `QUIT` → `capability denied`；写入 `allow_keys = QUIT` 不 reload 仍是
+denied，reload 后同一请求放行到 keybd（`{"ok":false,"error":"unknown key: QUIT"}`，
+是 keybd 自己的拒绝，说明闸已让路）；`desktop/key QUIT` 依旧 denied，因为 desktop
+backend 自己 `caps` 里没有这个键——全局闸只放宽，不越过各 backend 的白名单。
+
+环境变量 `BRIDGE_ALLOW_KEYS` 仍认，但它是 master 进程环境，改它要 restart 而非 reload。
+
+两个 server 块都显式写着 `lua_code_cache on;`（8080 配置页、8081 遥控页）。不依赖默认值：
+`off` 会让每个请求重新编译 Lua 并重新 `require` 模块，既慢，又会把 `bridge.policy`
+变成「每请求热读」——那套「改完必须 reload」的语义就白设了。所以 `off` 只能是临时调试，
+调完必须改回 `on` 再 reload。
+
+## 2. 依赖：OpenResty
 
 只要 OpenResty 本身（自带 nginx + LuaJIT + `ngx.socket` + `lua-cjson`），
 不需要 opm / luarocks / 任何第三方 lua 模块。
 
-### 1.1 盒子跑的是什么
+### 2.1 盒子跑的是什么
 
 | | 123 = `x98h` | 121 = `x96src` |
 | --- | --- | --- |
@@ -25,7 +162,7 @@
 
 `/usr/local/openresty/bin/openresty -v` → `openresty/1.31.9.1`。
 
-### 1.2 官方 apt 源装（aarch64 + Debian 12/13）
+### 2.2 官方 apt 源装（aarch64 + Debian 12/13）
 
 ⚠️ **官方仓库没有 trixie**，最高只到 `bookworm`。盒子是 trixie，所以 codename
 要**显式写 `bookworm`**（装出来包名才有 `~bookworm1` 后缀），ABI 兼容，实测正常跑。
@@ -66,7 +203,7 @@ apt-get -y install --no-install-recommends openresty
 > `dpkg -l openresty` 仍有包记录、`apt-cache policy` 只剩 dpkg status。
 > 想收版本更新就按上面把源加回去。
 
-### 1.3 开机自启
+### 2.3 开机自启
 
 `apt-get install openresty` 会装好 unit 并**默认 enable**：
 
@@ -87,7 +224,7 @@ unit 是 `Type=forking`，pidfile `/usr/local/openresty/nginx/logs/nginx.pid`，
 
 ---
 
-## 2. 装/更新遥控器
+## 3. 装/更新控制系统
 
 ```sh
 cd ~/kernel/remote
@@ -97,43 +234,60 @@ HOST=192.168.1.121 ./install.sh     # 装到 121
 
 幂等：文件覆盖、`nginx.conf` 只补一次。可覆盖的变量：`HOST` `DST`(=/opt/remote) `OR`(=/usr/local/openresty/nginx)。
 
-脚本做的事：
+脚本做的事（一次装齐两个站点 + 控制面）：
 
-1. 传 `www/index.html`、`lua/remote.lua` 到 `$DST`，传 `site.conf` 到 `$OR/conf/site-remote.conf`
-2. 首次把 `$OR/conf/nginx.conf` 备份成 `nginx.conf.orig`
-3. worker 改 `user root;`（要连 root-only 的 unix socket，见下）
-4. `http{}` 里补 `lua_package_path "/opt/remote/lua/?.lua;;";` 和 `include site-remote.conf;`（各只加一次）
-5. `nginx -t` → `systemctl enable openresty` → `reload-or-restart` → 回显 `active` / `enabled` / 8081 监听
+1. 传页面 `www/index.html`、`www/setup.html`
+2. 传 Lua：`lua/remote.lua`（8081 页面）、`lua/setup.lua`（8080 配置页）、
+   `lua/qr.lua`（二维码）、`lua/bridge.lua` + `lua/api.lua`（控制面）
+3. 传 `bridge.policy` 到 `$DST/conf/`——**已存在则保留不覆盖**，现场调过的禁发名单不会被装机冲掉
+4. 传 `site.conf` / `setup-site.conf` 到 `$OR/conf/`
+5. 首次把 `$OR/conf/nginx.conf` 备份成 `nginx.conf.orig`
+6. worker 改 `user root;`（要连 root-only 的 unix socket，见下）
+7. `http{}` 里补 `lua_package_path "/opt/remote/lua/?.lua;;";`、`include site-remote.conf;`、`include site-setup.conf;`（各只加一次）
+8. 旧 `lite-setup.service` 若在：停用、备份 `/root/lite-setup.service.bak`、删 unit（否则 8080 端口冲突）
+9. `nginx -t` → `systemctl enable openresty` → `reload-or-restart` → 回显 `active` / `enabled` / 8081 监听
 
-### 配置文件目录（盒子）
+### 3.1 配置文件目录（盒子）
 
 | 路径 | 作用 | 来源 |
 | --- | --- | --- |
-| `/opt/remote/www/index.html` | 页面 | `remote/www/index.html` |
-| `/opt/remote/lua/remote.lua` | API 实现（状态/按键/媒体/截图） | `remote/lua/remote.lua` |
+| `/opt/remote/www/index.html` | 8081 遥控页 | `remote/www/index.html` |
+| `/opt/remote/www/setup.html` | 8080 配置页 | `remote/www/setup.html` |
+| `/opt/remote/lua/remote.lua` | 8081 接口（状态/按键/媒体/截图） | `remote/lua/remote.lua` |
+| `/opt/remote/lua/setup.lua` | 8080 配置页接口 | `remote/lua/setup.lua` |
+| `/opt/remote/lua/bridge.lua` | **控制面后端注册表 + 策略闸** | `remote/lua/bridge.lua` |
+| `/opt/remote/lua/api.lua` | **`/api/` 入口**（把 bridge 翻成 HTTP） | `remote/lua/api.lua` |
+| `/opt/remote/lua/qr.lua` | 二维码生成 | `remote/lua/qr.lua` |
+| `/opt/remote/conf/bridge.policy` | 全局禁发名单（现场可调） | `remote/bridge.policy` |
+| `/opt/remote/conf/bridge.token` | 非回环请求的 Bearer token（可选，手工建） | — |
 | `/usr/local/openresty/nginx/conf/site-remote.conf` | 8081 站点 | `remote/site.conf` |
+| `/usr/local/openresty/nginx/conf/site-setup.conf` | 8080 站点 | `remote/setup-site.conf` |
 | `/usr/local/openresty/nginx/conf/nginx.conf` | 主配置，被改过 3 处 | install.sh 现改 |
 | `/usr/local/openresty/nginx/conf/nginx.conf.orig` | 改前原样备份 | install.sh 首次 |
 | `/usr/lib/systemd/system/openresty.service` | 开机自启 unit | apt 包 |
 | `/var/log/openresty-remote-access.log` | 访问日志 | site.conf |
 | `/var/log/openresty-remote-error.log` | 错误日志（排错先看这个） | site.conf |
 
-`nginx.conf` 里被加的三行（都在 `http{}` 顶部）：
+`nginx.conf` 里被加的部分（都在 `http{}` 顶部）：
 
 ```nginx
 user root;
 http {
     lua_package_path "/opt/remote/lua/?.lua;;";
     include site-remote.conf;
+    include site-setup.conf;
 ```
 
-**为什么 worker 跑 root**：`remote.lua` 要连的 socket 都是 root 的——
+**为什么 worker 跑 root**：两个站点的 Lua 要连的 socket 都是 root 的——
 `/tmp/keybd.sock`（键）、`/tmp/m.sock`（mpv）、`/tmp/desktop-automation.sock`（桌面），
 `nobody` 一律 `permission denied`。盒子是单用户设备，这个代价可接受。
 
 ---
 
-## 3. 接口（全白名单）
+## 4. 8081 页面接口（白名单）
+
+手机页走的是 `remote.lua`，跟第 1 节的 `/api/` 连的是同一批 socket，只是把能力收敛成
+固定几个动作（键名表 + 写死的 mpv 语义），页面**发不出任意命令**。
 
 | 接口 | 作用 |
 | --- | --- |
@@ -156,17 +310,21 @@ curl -s 127.0.0.1:8081/shot.png -o /tmp/shot.png
 
 ---
 
-## 4. 已知边界
+## 5. 已知边界
 
 - 桌面被外部 app（音乐 / 播放器 / 阅读器）占着时它不答 `app.capture`：
   音乐、播放器有 mpv 兜底截图；**阅读器占屏时截不到**，`/shot.png` 回 503 并说明。
 - keybd 焦点靠 400ms 内的探测缓存，偶尔回空；页面侧在 mpv 有曲目时兜底显示 `music`。
 - 端口 8081 是写死的（`listen 8081 default_server`），和 8080（配置页）/ 8765（lite serve）错开。
 - 只监听全地址、无鉴权，仅限内网。要外网必须自己套 TLS + 认证。
+- `/api/` 的鉴权只有一个可选的 `bridge.token`（回环免 token）。手机 / 跨网段访问
+  建议只在 8081 页面上玩，别把 8080 暴露出去。
+- 控制面只做「转发 + 闸」，不替 app 状态兜底：桌面睡着时 `app.capture` 会超时，
+  该后端记 `online:false`，不会假报成功。
 
 ---
 
-## 5. 8080 配置页（原来的 lite-setup.service 已撤）
+## 6. 8080 配置页（原来的 lite-setup.service 已撤）
 
 8080 以前是自建 unit `lite-setup.service`（`lite setup --host 0.0.0.0 --port 8080`）
 常驻一个 luajit 进程；现在由同一个 OpenResty 直接吃 8080，页面和接口语义不变：
@@ -204,3 +362,5 @@ rm -f /etc/systemd/system/lite-setup.service && systemctl daemon-reload
 回滚：把 `/root/lite-setup.service.bak` 拷回 `/etc/systemd/system/` 并
 `systemctl enable --now lite-setup.service`（同时从 `nginx.conf` 去掉
 `include site-setup.conf;`，否则 8080 端口冲突）。
+
+---
