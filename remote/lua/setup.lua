@@ -127,7 +127,7 @@ local function validate_key(key)
     return key
 end
 
--- 打 DeepSeek：走 nginx 的 /_ds/（见 remote/setup-site.conf）。
+-- 打 DeepSeek：走 nginx 的 /_ds/（见 remote/conf/site-setup.conf）。
 local function ds_get(path, key)
     ngx.req.set_header("X-Ds-Auth", "Bearer " .. key)
     local res = ngx.location.capture("/_ds" .. path)
@@ -319,7 +319,7 @@ local function handle_models()
     return json(200, { ok = true, models = list })
 end
 
--- nginx 的 content handler 入口（setup-site.conf 里 content_by_lua_file 指过来）
+-- nginx 的 content handler 入口（conf/site-setup.conf 里 content_by_lua_file 指过来）
 local uri = ngx.var.uri
 
 if uri == "/api/state" then
