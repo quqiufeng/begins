@@ -73,6 +73,7 @@ export HW_DEC MEDIA_DEV
 # xrun（默认 8192/2048 = 170/42ms，实测一片下来几十次）。16k/4k≈340/85ms 稳得多。
 AUDIO_BUF=${AUDIO_BUF:-16384}
 AUDIO_PERIOD=${AUDIO_PERIOD:-4096}
+AUDIO_VOL=${AUDIO_VOL:-30}            # 起播默认软件音量(aout 线性增益 0..200,100=单位增益)
 # 增益：这块板的 ALSA 主音量写不了（TDMOUT_B Lane 已是 100%，SPDIF 那路
 # 0% 是给别的输出路径的），声音大小只能在 PCM 上做。实测片源峰值只剩
 # -6.5..-18dBFS、对白 mean -28..-40dB，电视得开到 60 才够响 —— 相当于
@@ -222,6 +223,36 @@ EOF
 
 die() { echo "play.sh: $*" >&2; exit 1; }
 say() { echo "play.sh: $*"; }
+
+# ── 记住「这部片所在的目录」──────────────────────────────────
+# 桌面是 play.sh 用 systemctl stop/start 停起的新进程，它只会从 DESKTOP_START
+# （默认首页虚拟根）开始 —— 播完回来就「退出直接回主页」。所以起播前把目录
+# 写进 /run/desktop-start，/opt/desktop/run.sh 读它当起始目录。
+# 格式与 desktop 的虚拟路径一致：本地路径原样，NAS 用 dav:/<远端路径>。
+note_start_dir() {
+	_p=${1:-}
+	_d=
+	case "$_p" in
+	dav://*)
+		_r=${_p#dav://}	# host:port/远端/路径
+		_r=${_r#*/}	# 远端/路径
+		_d=${_r%/*}
+		[ "$_d" = "$_r" ] && _d=
+		[ -n "$_d" ] || return 0
+		printf 'dav:/%s\n' "$_d" > /run/desktop-start 2>/dev/null || return 0
+		;;
+	/*)
+		_d=${_p%/*}
+		printf '%s\n' "${_d:-/}" > /run/desktop-start 2>/dev/null || return 0
+		;;
+	*)
+		return 0
+		;;
+	esac
+	chmod 644 /run/desktop-start 2>/dev/null
+	say "退出后桌面回到：$(cat /run/desktop-start 2>/dev/null)"
+	return 0
+}
 # 调用留痕：seek 是整链重开，出问题时要能看清「谁、带什么参数、起了几次」
 [ -n "${PLAY_TRACE:-}" ] && echo "$(date +%T.%N | cut -c1-12) pid=$$ ppid=$PPID args=$*" >>"$PLAY_TRACE"
 
@@ -535,6 +566,26 @@ do_play() {
 	fi
 	export RAWMODE VSCALE
 
+	# ── GPU 填充率：2560x1440 屏上 GL 整屏渲染只有 ~15fps ────────────────
+	# 实测 1080p 源（960 帧/40s）：GL 渲染 2560x1440 → 63s（15.2fps，慢 1.6×，
+	# 画面追不上音频 ⇒ 观感就是音画不同步）；渲染 1920x1080 + DPU 1.33x 放大
+	# → 42s（22.8fps，≈实时）。所以屏宽 >=2560 而片源 <=1920 时只让 GL 画源
+	# 尺寸，放大交给 DPU（DPUSCALE 是整数倍缩小因子，2 = 半宽再放大）。
+	SCREEN_W=$(awk "NR==1{split(\$0,a,\"x\"); print a[1]}" /sys/class/drm/card0-HDMI-A-1/modes 2>/dev/null)
+	case "$SCREEN_W" in ""|*[!0-9]*) SCREEN_W=0 ;; esac
+	# 2026-11-27：**H616/DE33 的 plane 根本不能缩放**，自动放大这条路必须关掉。
+	# 内核 drivers/gpu/drm/sun4i/sun50i_planes.c 里 sun50i_h616_planes_quirks
+	# 的 .scaler_mask = 0（原注释：All planes support scaling, but driver needs
+	# improvements），于是 plane 的 min/max_scale 都是 DRM_PLANE_NO_SCALING = 0；
+	# 只要 src 尺寸 != dst 尺寸，drm_rect_calc_hscale/vscale 就返回 -ERANGE，
+	# atomic commit 帧帧失败 —— play.log 里就是「atomic commit 失败: Numerical
+	# result out of range」，声画两条链都在跑，屏幕一帧不上：**只有声音没有画面**。
+	# 所以 DPU 放大在 DE33 上不存在，只能 GL 整屏 2560x1440（约 15fps）。
+	# 手动 DPUSCALE=n 仍尊重（明知会 ERANGE 还想试的人），默认不设 = 0。
+	if [ -n "${DPUSCALE:-}" ] && [ "${DPUSCALE}" != 0 ]; then
+		say "警告：DPUSCALE=${DPUSCALE} 在 DE33 上会被内核拒（scaler_mask=0，-ERANGE），整片可能黑屏"
+	fi
+
 	# ── 降频播放（4K 片源）────────────────────────────────────────────
 	# cedrus 这条 4K HEVC 10bit 路径实测只有 ~11 fps（VE 600MHz 顶格，
 	# 1080p 33 fps、像素量正好 3 倍），而片源要 23.98 —— 按原速喂必然
@@ -696,7 +747,7 @@ do_play() {
 	[ "$VC" = h264 ] && CODEC=h264
 	export CODEC
 	if [ -n "$AFIFO_USE" ]; then export AUDIO_FIFO="$AFIFO_USE"; else unset AUDIO_FIFO; fi
-	export AUDIO_BUF AUDIO_PERIOD
+	export AUDIO_BUF AUDIO_PERIOD AUDIO_VOL
 
 	# 声卡没加载就等于彻底没声音：axg-sound-card 是 =m，开机没人 modprobe，
 	# 播放器只会打一行 "AUDIO: 声卡打不开" 然后只放画面（2026-11-19 重启后
@@ -709,17 +760,51 @@ do_play() {
 		done
 		[ -n "$(ls /proc/asound/card*/id 2>/dev/null)" ] || say "警告：声卡没起来，只放画面"
 		# 挑出声的那张卡，别按 index 写死：card 号随驱动加载顺序变。
-		# 2026-11-27 x98h：HDMI 卡抢了 card0、H616 模拟 codec 挪到 card1，
-		# aout 写死的 pcmC0D0p 于是把声音全灌给没接通的 HDMI —— 起播即无声。
-		if [ -z "${AUDIO_DEV:-}" ]; then
-			for _f in /proc/asound/card*/id; do
+		# 2026-11-27 x98h：这次 H616 模拟 codec 拿到 card0、HDMI 拿到 card1，
+		# 上次顺序反过来。所以判据既不能是卡号，也不能是「避开 HDMI」——
+		# 这台盒子接的是 HDMI 屏，模拟 Line Out 上没接东西，只有 ELD 里报出
+		# monitor_name 才说明 HDMI 真接通了，优先选它；没接通才退回别的卡。
+		# USB 小尾巴（DAC/耳放/声卡）优先：USB 音频设备在 /proc/asound/cardN/
+		# 下有个 usbid，板载 codec 和 HDMI 都没有这个文件，所以它既不会认错卡号
+		# （卡号随驱动加载顺序变），也不会把 HDMI 误当成 USB。
+		# 插上就默认走它；想回 HDMI 给 AUDIO_DEV=/dev/snd/pcmC<n>D0p 显式指定，
+		# 或 AUDIO_PREFER_USB=0 临时关掉这一层。
+		if [ -z "${AUDIO_DEV:-}" ] && [ "${AUDIO_PREFER_USB:-1}" != 0 ]; then
+			for _f in /proc/asound/card*/usbid; do
 				[ -e "$_f" ] || continue
-				_cid=$(cat "$_f" 2>/dev/null)
-				case "$_cid" in HDMI|hdmi*) continue ;; esac
-				_n=$(printf '%s' "$_f" | sed 's#.*/card##; s#/id##')
-				if [ -e "/dev/snd/pcmC${_n}D0p" ]; then
-					AUDIO_DEV="/dev/snd/pcmC${_n}D0p"; AUDIO_DEV_ID="$_cid"; break
-				fi
+				_n=$(printf '%s' "$_f" | sed 's#.*/card##; s#/usbid##')
+				[ -e "/dev/snd/pcmC${_n}D0p" ] || continue
+				AUDIO_DEV="/dev/snd/pcmC${_n}D0p"
+				AUDIO_DEV_ID="$(cat "/proc/asound/card${_n}/id" 2>/dev/null) USB $(cat "$_f" 2>/dev/null)"
+				# USB 小尾巴的 UAC 硬件音量出厂是压着的（LC2100 43/63 = -20dB）：
+				# 播放器软件音量拧到 200% 也才 +6dB，抵不过 -20dB，听着就是"声音小"
+				# 而且声音发闷（低频被抬不起来）。起播前推到 0dB（=100%）+ 解静音。
+				# 每台 USB 声卡都可能有自己的控件名，失败直接放过，别影响起播。
+				for _c in 'PCM' 'PCM Playback' 'Speaker' 'Master'; do
+					amixer -c "$_n" sset "$_c" 100% unmute >/dev/null 2>&1 && break
+				done
+				break
+			done
+		fi
+
+		if [ -z "${AUDIO_DEV:-}" ]; then
+			for _p in hdmi other; do
+				for _f in /proc/asound/card*/id; do
+					[ -e "$_f" ] || continue
+					_cid=$(cat "$_f" 2>/dev/null)
+					_n=$(printf '%s' "$_f" | sed 's#.*/card##; s#/id##')
+					case "$_p:$_cid" in
+					hdmi:HDMI*|hdmi:hdmi*) ;;
+					hdmi:*) continue ;;
+					other:HDMI*|other:hdmi*) continue ;;
+					esac
+					if [ "$_p" = hdmi ] && ! grep -q monitor_name "/proc/asound/card${_n}/eld#0" 2>/dev/null; then
+						continue
+					fi
+					if [ -e "/dev/snd/pcmC${_n}D0p" ]; then
+						AUDIO_DEV="/dev/snd/pcmC${_n}D0p"; AUDIO_DEV_ID="$_cid"; break 2
+					fi
+				done
 			done
 		fi
 		if [ -n "${AUDIO_DEV:-}" ]; then
@@ -1302,6 +1387,7 @@ SRC=$1
 SS=${2:-0}
 DUR=${3:-0}
 
+note_start_dir "$SRC"
 do_play "$SRC" || exit 1
 [ "$DRYRUN" = 1 ] && exit 0     # -n 只看解析结果，没有进程要等
 
