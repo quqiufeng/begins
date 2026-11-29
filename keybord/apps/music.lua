@@ -3,6 +3,7 @@
 -- 控制口是 mpv 的 JSON IPC：/tmp/m.sock，一行一个 JSON 请求，一行 JSON 应答。
 --   {"command":["script-message","music-select","up"]}    歌单光标上移（pl-osd.lua 处理）
 --   {"command":["script-message","music-select","play"]}  播光标那首（光标已在当前曲 = 播放/暂停）
+--   {"command":["script-message","music-lyric","toggle"]}  歌词显示开关（GREEN/SUBTITLE）
 --   {"command":["cycle","pause"]}       播放/暂停
 --   {"command":["playlist-next","force"]} 下一首（force=队列末尾也切）
 --   {"command":["add","volume",5]}      音量 ±
@@ -35,6 +36,8 @@ M.map = {
 	VOLUMEUP = "volup", VOLUMEDOWN = "voldn", MUTE = "mute",
 	C4 = "volup", C5 = "voldn", C2 = "mute",
 	["C-4"] = "volup", ["C-5"] = "voldn", ["C-2"] = "mute",
+	-- 歌词开关（pl-osd.lua 的 music-lyric）
+	GREEN = "lyric", SUBTITLE = "lyric", AUDIO = "lyric",
 	-- 状态 / 退出
 	INFO = "status", BLUE = "status",
 	BACK = "quit", ESC = "quit", EXIT = "quit", STOP = "quit", STOPCD = "quit",
@@ -52,6 +55,7 @@ local CMD = {
 	mute = '{"command":["cycle","mute"]}',
 	quit = '{"command":["quit"]}',
 	status = '{"command":["get_property","media-title"]}',
+	lyric = '{"command":["script-message","music-lyric","toggle"]}',
 }
 
 -- 长按连发：切歌/音量可以重复，开关类不行
