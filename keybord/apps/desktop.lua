@@ -46,17 +46,45 @@ function M.repeatable(action)
 		or action == "nav.left" or action == "nav.right"
 end
 
+-- 桌面自动化口每回一条要 ~400ms（它自己按帧 poll，QHD 下帧慢），
+-- ping+brief 两个来回就是 ~800ms。keybd 是单线程：这 800ms 卡在主循环里，
+-- 期间进来的按键只能排队 → 遥控器"没反应"/慢。detect 只是选焦点，
+-- 1s 的陈旧度无所谓，这里做模块级缓存（0 次 socket 请求 = 0 次代价）。
+local CACHE_MS = 1000
+local cache = { t = -1e9, ok = false, det = "" }
+
 function M.detect(env)
+	local now
+
+	if env.now_ms then now = env.now_ms()
+	else
+		local f = io.open("/proc/uptime")
+
+		now = f and tonumber(f:read("*a"):match("([%d%.]+)")) * 1000 or 0
+		if f then f:close() end
+	end
+	if now - cache.t < CACHE_MS then return cache.ok, cache.det end
+
 	local r, err = env.sock.json_req(M.socket, '{"cmd":"ping"}', 500)
 
-	if not r or r.ok ~= true then return false, "no reply: " .. tostring(err) end
+	if not r or r.ok ~= true then
+		cache.t, cache.ok, cache.det = now, false, "no reply: " .. tostring(err)
+		return false, cache.det
+	end
 	-- brief 是扁平应答：盒子上没装 cjson，sock.lua 的极简解码解不出嵌套 state
 	local b = env.sock.json_req(M.socket, '{"cmd":"brief"}', 2500)
 
-	if not b then return true, "up (brief timeout)" end
-	if b.preview then return true, ("preview %s"):format(tostring(b.sel)) end
-	return true, ("dir %s %s(%s/%s)"):format(tostring(b.dir),
-		tostring(b.sel), tostring(b.selected), tostring(b.count))
+	local det = "up (brief timeout)"
+
+	if b then
+		if b.preview then det = ("preview %s"):format(tostring(b.sel))
+		else
+			det = ("dir %s %s(%s/%s)"):format(tostring(b.dir),
+				tostring(b.sel), tostring(b.selected), tostring(b.count))
+		end
+	end
+	cache.t, cache.ok, cache.det = now, true, det
+	return true, det
 end
 
 local function call(env, id)

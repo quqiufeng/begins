@@ -142,6 +142,33 @@ function M.read(fd, ms)
 	return table.concat(out)
 end
 
+-- 读到第一个换行就返回（客户端写完不 half-close 时，M.read 会一直等到超时）
+-- ms 是总预算，内部按 50ms 分段等，避免请求本身快却白等满 400ms
+function M.readline(fd, ms)
+	ms = ms or 400
+	local out, waited = {}, 0
+	local buf = ffi.new("char[8192]")
+
+	while waited < ms do
+		local step = ms - waited
+
+		if step > 50 then step = 50 end
+		if not M.wait(fd, step) then
+			waited = waited + step
+		else
+			local n = C.read(fd, buf, 8192)
+
+			if n <= 0 then break end
+			local s = ffi.string(buf, n)
+
+			out[#out + 1] = s
+			waited = waited + step
+			if s:find("\n", 1, true) then break end
+		end
+	end
+	return table.concat(out)
+end
+
 -- 一次性请求：连上 → 写 req(+换行) → 读回 → 关
 -- 返回 ok, 回复文本 | ok, nil, 错误
 function M.req(path, req, ms, half_close)
