@@ -76,6 +76,24 @@
   .row.five{grid-template-columns:repeat(5,1fr)}
   .row .k{height:52px;font-size:14px}
 
+  /* 指令输入 */
+  .cmdrow{display:flex;gap:8px}
+  .cmdrow input{
+    flex:1;min-width:0;background:#0c1218;border:1px solid var(--line);border-radius:12px;
+    color:var(--txt);padding:0 12px;height:52px;
+    font:15px/1 ui-monospace,SFMono-Regular,Menlo,monospace;
+  }
+  .cmdrow input:focus{outline:none;border-color:var(--acc2);box-shadow:0 0 0 1px var(--acc2) inset}
+  .cmdrow .k{width:72px;flex:0 0 auto;height:52px;
+    background:linear-gradient(180deg,#1d4f3c,#153a2d);border-color:#2b7d5f;color:#b9f5da}
+  .hist{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+  .hist b{
+    font-weight:500;font-size:12px;padding:4px 9px;border-radius:999px;cursor:pointer;
+    background:#1d2a36;color:var(--acc2);border:1px solid #274257;
+    max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  }
+  .hist b:active{background:#274257}
+
   /* 截图 */
   .shot{width:100%;border-radius:12px;border:1px solid var(--line);display:none;background:#000}
   .shot.on{display:block;cursor:zoom-in}
@@ -133,6 +151,15 @@
     <span></span>
 
     <div class="k back" data-key="ESC" style="grid-column:1/4">↩ 返回</div>
+  </div>
+
+  <!-- 指令：敲进 lite（走 TIOCSTI 注入 tty1，等于本地打字） -->
+  <div class="card">
+    <div class="cmdrow">
+      <input id="cmd" type="text" placeholder="给 lite 发指令…" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="send">
+      <div class="k" id="btnSend">发送</div>
+    </div>
+    <div class="hist" id="hist"></div>
   </div>
 
   <!-- 屏幕 -->
@@ -281,10 +308,48 @@ $('#btnLive').addEventListener('click', () => {
   }
 });
 
+/* ---------- 给 lite 发指令 ---------- */
+const HIST_KEY = 'lite.cmd.hist';
+const getHist = () => { try { return JSON.parse(localStorage.getItem(HIST_KEY) || '[]'); } catch (e) { return []; } };
+const setHist = a => { try { localStorage.setItem(HIST_KEY, JSON.stringify(a.slice(0, 6))); } catch (e) {} };
+
+function renderHist() {
+  const box = $('#hist');
+  box.textContent = '';
+  getHist().forEach(txt => {
+    const b = document.createElement('b');
+    b.textContent = txt;
+    b.addEventListener('click', () => { $('#cmd').value = txt; $('#cmd').focus(); });
+    box.appendChild(b);
+  });
+}
+
+async function sendCmd() {
+  const inp = $('#cmd');
+  const text = inp.value.trim();
+  if (!text) return;
+  const j = await api('/api/send', {text, enter: true});
+  if (!j.ok) { toast(j.error || '发送失败', true); return; }
+  const h = getHist().filter(x => x !== text);
+  h.unshift(text);
+  setHist(h);
+  renderHist();
+  inp.value = '';
+  toast(j.foreground === false ? ('已送入 ' + j.tty + '（当前前台是 ' + j.active + '）')
+                              : ('已发送 ' + j.sent + ' 字节'));
+}
+
+$('#btnSend').addEventListener('click', sendCmd);
+$('#cmd').addEventListener('keydown', e => {
+  if (e.key === 'Enter') { e.preventDefault(); sendCmd(); }
+});
+renderHist();
+
 /* ---------- 绑定 ---------- */
 document.querySelectorAll('[data-key]').forEach(bindHold);
 // 空格键在电脑上也可用
 document.addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT') return;   // 别在输入框里打字时发键
   const m = {ArrowUp:'UP',ArrowDown:'DOWN',ArrowLeft:'LEFT',ArrowRight:'RIGHT',
              Enter:'OK',Escape:'BACK',' ':'SPACE'};
   if (m[e.key]) { e.preventDefault(); sendKey(m[e.key]); }

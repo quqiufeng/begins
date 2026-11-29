@@ -10,6 +10,7 @@
 --   GET  /api/state                聚合 keybd.focus + mpv 播放状态
 --   POST /api/key   {name,count}   发键（走 keybd，跟真遥控等价）
 --   POST /api/media {action,delta} 播放器语义动作（后端翻译成白名单 mpv 命令）
+--   POST /api/send  {text,enter}   把一行字敲进 lite（TIOCSTI 注入它的 tty）
 --   GET  /shot.png                 按需截屏（app.capture → /tmp/desktop-shot.png）
 
 local cjson = require "cjson.safe"
@@ -203,6 +204,85 @@ local function do_key()
     reply({ ok = true, key = name, count = count, keybd = last })
 end
 
+-- --------------------------------------------------------------- /api/send
+--
+-- 往 VT 上的 lite 敲字：lite 在 tty1（fbterm 的 pty 上游），外部没法直接写它的
+-- stdin（那是 fbterm 的 ptmx 对端，不在我们手里）。能用的只有 TIOCSTI——把字符
+-- 塞进 tty 的输入队列，fbterm 读出来再转发给 lite，等价于本地敲键盘。
+--
+-- 代价是这个 ioctl 被内核当成「安全后门」，6.2 之后要 legacy_tiocsti=1 且调用者
+-- 有 CAP_SYS_ADMIN（nginx worker 是 root，盒子上 legacy_tiocsti 已开）。
+-- 发不出去就明确报原因，别静默成功。
+
+local TIOCSTI = 0x5412                     -- asm-generic（aarch64/x86 同值）
+
+local function sh(line)
+    local p = io.popen(line .. " 2>/dev/null")
+    if not p then return "" end
+    local out = p:read("*a") or ""
+    p:close()
+    return out
+end
+
+-- 找 lite 所在的 tty：fbterm 的 stdin 就是它。没有 fbterm 就没有可注入的目标。
+local function lite_tty()
+    local pid = (sh("pgrep -x fbterm"):match("%d+"))
+    if not pid then return nil, "fbterm 没在跑（lite 没起在 VT 上？）" end
+    local tty = sh("readlink /proc/" .. pid .. "/fd/0"):gsub("%s+$", "")
+    if not tty:match("^/dev/tty%d+$") then
+        return nil, "fbterm(" .. pid .. ") 的 stdin 不是 tty：" .. tty
+    end
+    return tty, nil, pid
+end
+
+local function do_send()
+    local b = body_json()
+    local text = tostring(b.text or "")
+    if text == "" then return reply({ ok = false, error = "text 为空" }, 400) end
+    if #text > 300 then return reply({ ok = false, error = "太长（>300 字节）" }, 400) end
+    -- 换行/控制字符一律拒绝：注入是靠逐字节敲进队列，行内不许夹带
+    if text:find("[%c]") then
+        return reply({ ok = false, error = "text 里有控制字符（换行请用 enter 参数）" }, 400)
+    end
+    local tty, err = lite_tty()
+    if not tty then return reply({ ok = false, error = err }, 409) end
+
+    local ffi = require "ffi"
+    local ok_ffi = pcall(ffi.cdef, [[
+        int open(const char *pathname, int flags, ...);
+        int close(int fd);
+        int ioctl(int fd, unsigned long request, ...);
+    ]])
+    if not ok_ffi then return reply({ ok = false, error = "ffi.cdef 失败" }, 500) end
+
+    local O_WRONLY, O_NOCTTY = 1, 0x100
+    local fd = ffi.C.open(tty, O_WRONLY + O_NOCTTY)
+    if fd < 0 then
+        return reply({ ok = false, error = "打不开 " .. tty .. "（worker 不是 root？）" }, 500)
+    end
+    local payload = text .. ((b.enter == false) and "" or "\r")
+    -- 注意：TIOCSTI 的第三个参数是**指针**（内核 get_user(ch, p)），不是字符值。
+    -- 早先直接 cast("char", byte) → get_user 从那个小地址取字节 → EFAULT，误报成内核没开 legacy_tiocsti。
+    local one = ffi.new("char[1]")
+    local sent, cerr = 0, nil
+    for i = 1, #payload do
+        one[0] = payload:byte(i)
+        local r = ffi.C.ioctl(fd, TIOCSTI, one)
+        if r < 0 then
+            cerr = "TIOCSTI 失败 errno=" .. tostring(ffi.errno())
+                   .. "（EPERM=没权限，EFAULT=参数错）"
+            break
+        end
+        sent = sent + 1
+    end
+    ffi.C.close(fd)
+    if cerr then return reply({ ok = false, error = cerr, tty = tty, sent = sent }, 500) end
+    -- 前台 VT 是不是 lite 那个：不在前台时字符照样进队列、照样执行，只是看不见
+    local active = sh("cat /sys/class/tty/tty0/active"):gsub("%s+$", "")   -- 形如 tty1
+    reply({ ok = true, tty = tty, sent = sent,
+            foreground = (("/dev/" .. active) == tty), active = active })
+end
+
 -- -------------------------------------------------------------- /api/media
 
 -- 语义动作 → mpv 命令（白名单写死，页面不能发任意 IPC）
@@ -365,6 +445,10 @@ function M.dispatch()
     if uri == "/api/media" then
         if ngx.req.get_method() ~= "POST" then return reply({ ok = false, error = "use POST" }, 405) end
         return do_media()
+    end
+    if uri == "/api/send" then
+        if ngx.req.get_method() ~= "POST" then return reply({ ok = false, error = "use POST" }, 405) end
+        return do_send()
     end
     return reply({ ok = false, error = "unknown api: " .. uri }, 404)
 end
