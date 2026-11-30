@@ -18,8 +18,13 @@ VIM=${VIEW_VIM:-/usr/bin/vim}
 VTCON=${VTCON_BIND:-/sys/class/vtconsole/vtcon1/bind}
 LOG=${VIEW_LOG:-/tmp/view.log}
 VT=${VIEW_VT:-1}
-FONT=${VIEW_FONT:-Noto Sans Mono CJK SC}
-FONT_SIZE=${VIEW_FONT_SIZE:-20}
+PIDF=${VIEW_PIDF:-/tmp/view.pid}
+FONT=${VIEW_FONT:-}
+FONT_SIZE=${VIEW_FONT_SIZE:-16}
+# 字体名不传 → 用 ~/.fbtermrc 的 font-names(mono)；字号默认 16（VIEW_FONT_SIZE 可覆盖）
+FARGS=""
+[ -n "$FONT" ] && FARGS="$FARGS -n $FONT"
+[ -n "$FONT_SIZE" ] && FARGS="$FARGS -s $FONT_SIZE"
 
 say() {
 	echo "[view.sh $(date +%H:%M:%S)] $*" | tee -a "$LOG" >&2
@@ -39,8 +44,37 @@ keybd_off() {
 }
 keybd_on() { [ "$kb" = yes ] && systemctl start keybd && say "keybd 已恢复"; return 0; }
 
+# ---- 单实例：VT1 上一次只许有一个 view ------------------------------------
+# fbterm 直接 mmap /dev/fb0 画字，退出时不清屏。桌面上连点两个脚本（或者旧
+# 的还开着又点新文件），两个 fbterm 就各画各的叠在一帧上 —— 用户看到的就是
+# 「字体重影、行字对不上、很丑」。所以新 view 先把旧的那份收掉再上屏。
+kill_tree() {
+	local c
+	for c in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$c"; done
+	kill -TERM "$1" 2>/dev/null
+	return 0
+}
+
+old=$(cat "$PIDF" 2>/dev/null)
+# 先把自己写进 pid 文件，再去收旧的：旧进程的 cleanup 看到文件里不是它自己，
+# 就知道「已经被接手了」，不会把 keybd / fbcon 抢回去。
+echo $$ >"$PIDF"
+if [ -n "${old:-}" ] && [ "$old" != "$$" ] && [ -d "/proc/$old" ]; then
+	say "先收掉上一个 view（pid $old）"
+	kill_tree "$old"
+	i=0
+	while [ -d "/proc/$old" ] && [ "$i" -lt 15 ]; do sleep 0.2; i=$((i + 1)); done
+	[ -d "/proc/$old" ] && { kill_tree "$old"; sleep 0.3; }
+fi
+
 cleanup() {
 	local rc=$?
+	# 已经有人接手（新 view 改写了 pid 文件）：屏幕和键盘交给它，别乱动
+	if [ -s "$PIDF" ] && [ "$(cat "$PIDF" 2>/dev/null)" != "$$" ]; then
+		say "已被新 view 接手，cleanup 不动键盘/屏幕"
+		exit $rc
+	fi
+	rm -f "$PIDF"
 	if [ -w "$VTCON" ] && [ "$(cat "$VTCON" 2>/dev/null)" != 0 ]; then
 		echo 0 > "$VTCON" 2>/dev/null && say "fbcon 已解绑（交还给桌面）"
 	fi
@@ -49,24 +83,22 @@ cleanup() {
 }
 trap cleanup INT TERM HUP QUIT EXIT
 
-# ---- vim 的配置：只读、无交换文件、ESC 当「返回」 ------------------------
-RC=$(mktemp /tmp/view-rc.XXXXXX) || exit 1
-cat >"$RC" <<'VIMRC'
-set nocompatible
-set nomore noswapfile nobackup nowritebackup noundofile viminfo=
-set ttimeout ttimeoutlen=30 esckeys
-" 遥控器没有 Esc 长按：孤立 ESC 要立刻生效，别等它当序列前缀
-set number ruler showcmd laststatus=2 scrolloff=3
-set hlsearch incsearch ignorecase smartcase
-set tabstop=4 softtabstop=4 shiftwidth=4 expandtab
-set backspace=indent,eol,start
-set mouse=
-set t_Co=256
-syntax on
-filetype on
-" 「返回」= ESC = 退出（本页只读，不保存）
-nnoremap <Esc> :qa!<CR>
-VIMRC
+# ---- vim 的配置：直接用盒上自己的 ~/.vimrc ------------------------------
+# 这里刻意不生成临时 rc、也不传 -u/-u NONE。~/.vimrc 是攒了很久的一整套
+# （Vundle 插件、oceandeep 配色、cindent、编码、NERDTree/Taglist 键位），
+# 用 -u 把它顶掉等于让 vim 退回出厂态：白底浅高亮，fbterm 黑屏上几乎看不清。
+# 只补三条遥控器/只读必须的，其余一律交给 ~/.vimrc：
+#   ttimeout ttimeoutlen=30  遥控器没有 Esc 长按，孤立 ESC 要立刻生效，
+#                            否则 vim 会把它当序列前缀傻等 1 秒
+#   nomore                   长输出别用 "Press ENTER" 拦住（遥控器没有回车的语义）
+#   <Esc> :qa!               只读页上「返回」= 退出，不写盘
+VIMOPTS="-R -n"
+# fbterm 会把子进程 TERM 改回 linux，而 linux terminfo 只有 8 色（t_Co=8），
+# oceandeep 会被降级成灰扑扑的 8 色。所以内层 sh 里先 export TERM=fbterm
+# 再起 vim（fbterm 的 terminfo 是 256 色），配色才和 ssh 里看到的一致。
+#
+# 下面这些引号是故意留给内层 sh 二次解析的，别"顺手"去掉
+VIMCMDS="-c \"set ttimeout ttimeoutlen=30 nomore\" -c \"nnoremap <Esc> :qa!<CR>\""
 unset VIMINIT
 
 # ---- 桌面已 suspend，fbcon 还绑在 0 上；绑回去 tty 才有画面 --------------
@@ -85,14 +117,14 @@ fi
 say "VT$VT 上只读打开 $FILE（ESC = 退出）"
 export TERM=fbterm
 cd /root 2>/dev/null || cd /
-RUN='echo "[view.sh $(date +%H:%M:%S)] vim rc=$?"; rm -f '"$RC"
+RUN='echo "[view.sh $(date +%H:%M:%S)] vim rc=$?"'
 if command -v fbterm >/dev/null 2>&1; then
 	# fbterm 自己 mmap /dev/fb0 画字，走 fontconfig 渲染 ttf：中文才有字形
 	openvt -c "$VT" -w -f -- \
-		fbterm -n "$FONT" -s "$FONT_SIZE" -- \
-		sh -c "\"$VIM\" -R -n -u '$RC' \"\$1\"; $RUN" sh "$FILE" >>"$LOG" 2>&1
+		fbterm $FARGS -- \
+		sh -c "export TERM=fbterm; \"$VIM\" $VIMOPTS $VIMCMDS \"\$1\"; $RUN" sh "$FILE" >>"$LOG" 2>&1
 else
 	openvt -c "$VT" -w -f -- \
-		sh -c "\"$VIM\" -R -n -u '$RC' \"\$1\"; $RUN" sh "$FILE" >>"$LOG" 2>&1
+		sh -c "export TERM=fbterm; \"$VIM\" $VIMOPTS $VIMCMDS \"\$1\"; $RUN" sh "$FILE" >>"$LOG" 2>&1
 fi
 say "openvt 返回 rc=$?"
