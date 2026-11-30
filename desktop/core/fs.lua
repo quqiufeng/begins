@@ -246,7 +246,9 @@ local function app_items(cfg)
 		out[#out + 1] = {
 			name = a.name, path = "app://" .. tostring(a.kind) .. "/" .. tostring(i),
 			dir = false, kind = a.kind, ext = "", size = 0, mtime = 0,
-			app = true, cmd = a.cmd, goto = a.goto, last = a.last,
+			-- bg：term app（lite 终端）按「返回」挂后台而不是退出，这个字段必须
+			-- 带到条目上，launcher:open 是拿 item.bg 去决定 run() 的 bgable 的。
+			app = true, cmd = a.cmd, goto = a.goto, last = a.last, bg = a.bg,
 			-- icon：借用别的 kind 的图标（两个二维码格子都画 qr.png）
 			icon = a.icon,
 			meta = a.meta or "应用",
