@@ -75,3 +75,6 @@ meson-vdec/logs/
 # 桌面「更新Key」二维码：tools/gen-qr.sh 按本机 IP 生成，两台盒子各不相同，
 # 入库就等于把某一台的 IP 当成真相（部署到另一台会扫到别人的 8080）。
 desktop/assets/icons/qr.png
+
+# ctags 生成的索引（vim 里 <C-f> taglist 用）；每个目录各生成一份，绝不入库
+tags
