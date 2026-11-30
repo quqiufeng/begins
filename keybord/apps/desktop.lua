@@ -50,7 +50,7 @@ end
 -- ping+brief 两个来回就是 ~800ms。keybd 是单线程：这 800ms 卡在主循环里，
 -- 期间进来的按键只能排队 → 遥控器"没反应"/慢。detect 只是选焦点，
 -- 1s 的陈旧度无所谓，这里做模块级缓存（0 次 socket 请求 = 0 次代价）。
-local CACHE_MS = 1000
+local CACHE_MS = 2000
 local cache = { t = -1e9, ok = false, det = "" }
 
 function M.detect(env)
@@ -65,23 +65,22 @@ function M.detect(env)
 	end
 	if now - cache.t < CACHE_MS then return cache.ok, cache.det end
 
-	local r, err = env.sock.json_req(M.socket, '{"cmd":"ping"}', 500)
+	-- 只发 brief：它就是"人在不在 + 当前在哪"的完整答案，成功即 up。
+	-- 以前先 ping 再 brief，两次往返白等一次（state 冷启动那 150ms 就出在这）。
+	-- brief 是扁平应答：盒子上没装 cjson，sock.lua 的极简解码解不出嵌套 state。
+	local b, err = env.sock.json_req(M.socket, '{"cmd":"brief"}', 800)
 
-	if not r or r.ok ~= true then
+	if not b then
 		cache.t, cache.ok, cache.det = now, false, "no reply: " .. tostring(err)
 		return false, cache.det
 	end
-	-- brief 是扁平应答：盒子上没装 cjson，sock.lua 的极简解码解不出嵌套 state
-	local b = env.sock.json_req(M.socket, '{"cmd":"brief"}', 2500)
+	local det = "up (brief 无解析)"
 
-	local det = "up (brief timeout)"
-
-	if b then
-		if b.preview then det = ("preview %s"):format(tostring(b.sel))
-		else
-			det = ("dir %s %s(%s/%s)"):format(tostring(b.dir),
-				tostring(b.sel), tostring(b.selected), tostring(b.count))
-		end
+	if b.preview then
+		det = ("preview %s"):format(tostring(b.sel))
+	else
+		det = ("dir %s %s(%s/%s)"):format(tostring(b.dir),
+			tostring(b.sel), tostring(b.selected), tostring(b.count))
 	end
 	cache.t, cache.ok, cache.det = now, true, det
 	return true, det
