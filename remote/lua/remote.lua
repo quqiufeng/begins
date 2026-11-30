@@ -280,6 +280,67 @@ local function lite_tty()
              .. "［pgrep lite=" .. tostring(d1) .. " fbterm=" .. tostring(d2) .. "］", nil, nil
 end
 
+-- ------------------------------------------- 没人接就先把 lite 拉起来（/api/send）
+--
+-- 遥控「返回」把 lite 退掉之后，H5 再发指令原来只回 409「lite 没在跑」：
+-- 用户在手机上发一句，屏幕上什么都不发生，看上去就是"远程遥控坏了"。
+-- 这里不再要求用户先去桌面点图标——找不到可注入的 tty 就先把 lite 起回来，
+-- 等它真的在读 stdin 了再注入。
+--
+-- 为什么借桌面的手起，而不是自己 setsid /root/lite.sh：
+--   lite.sh 要 openvt 占 VT1、还要把 fbcon 绑回来（给 tty 撑字形）。桌面此刻
+--   仍握着 DRM master 在画自己那层界面，直接起就是两边抢主 plane —— 桌面一直
+--   压在上面，现象是"指令发出去了，屏幕上没反应"。走桌面的 app 通道
+--   （click open.lite）它会先 suspend 让出 master、绑 fbcon 再起 lite.sh，
+--   lite 退出后自己 resume，跟用户手点桌面上那个「lite」图标完全同一条路。
+pcall(ffi.cdef, [[
+struct lite_timespec { long tv_sec; long tv_nsec; };
+int nanosleep(const struct lite_timespec *req, struct lite_timespec *rem);
+]])
+
+local function nap(ms)
+    local ts = ffi.new("struct lite_timespec")
+    ts.tv_sec = math.floor(ms / 1000)
+    ts.tv_nsec = (ms % 1000) * 1000000
+    ffi.C.nanosleep(ts, nil)
+end
+
+local function launch_lite()
+    local pong = line_req(DESKTOP, { cmd = "ping" }, 1000)
+    if not pong or not pong.ok then
+        -- 桌面没在跑：没人和 lite.sh 抢 master，自己 detached 起就行
+        sh("setsid sh -c '/root/lite.sh' </dev/null >>/tmp/lite-tty.log 2>&1 &")
+        return "spawn"
+    end
+    local r = line_req(DESKTOP, { cmd = "click", id = "open.lite" }, 2000)
+    if r and r.ok then return "open.lite" end
+    -- 桌面停在某个目录/预览里，列表里就没有 lite 这一项：先回首页再点
+    local why = (r and r.error) or "no reply"
+    line_req(DESKTOP, { cmd = "call", fn = "app.goto", args = {} }, 3000)
+    nap(400)
+    r = line_req(DESKTOP, { cmd = "click", id = "open.lite" }, 2000)
+    if r and r.ok then return "open.lite(home)" end
+    return nil, ("open.lite 被拒（%s），回首页后重试：%s")
+        :format(why, tostring(r and r.error or "no reply"))
+end
+
+-- 等 lite 的 stdin 变成真 tty；起 pty + lua 初始化一共几秒，给足 25s
+local function wait_lite(ms)
+    local waited = 0
+    while true do
+        local tty, _, pid = lite_tty()
+        if tty then
+            -- 抓到 pid 到 TUI 真正开读之间还有一小段（fbterm 起 pty 那几百毫秒）
+            nap(700)
+            local tty2, _, pid2 = lite_tty()
+            return tty2 or tty, pid2 or pid
+        end
+        if waited >= ms then return nil end
+        nap(200)
+        waited = waited + 200
+    end
+end
+
 local function do_send()
     local b = body_json()
     local text = tostring(b.text or "")
@@ -290,7 +351,21 @@ local function do_send()
         return reply({ ok = false, error = "text 里有控制字符（换行请用 enter 参数）" }, 400)
     end
     local tty, err, lpid, via = lite_tty()
-    if not tty then return reply({ ok = false, error = err }, 409) end
+    local launched
+    if not tty then
+        -- 没人接收：先把 lite 起回来，再注入（见上面 launch_lite 的注释）
+        local why
+        launched, why = launch_lite()
+        if not launched then
+            return reply({ ok = false, error = "lite 没在跑，也起不来：" .. tostring(why) }, 502)
+        end
+        tty, lpid = wait_lite(25000)
+        if not tty then
+            return reply({ ok = false, launched = launched,
+                error = "已经让桌面起 lite（" .. launched .. "），但 25s 内没等到它的 tty" }, 504)
+        end
+        via = "lite(新起)"
+    end
 
     local O_WRONLY, O_NOCTTY = 1, 0x100
     local fd = ffi.C.open(tty, O_WRONLY + O_NOCTTY)
@@ -329,7 +404,7 @@ local function do_send()
         end
     end
     reply({ ok = true, tty = tty, via = via, lite_pid = lpid, sent = sent,
-            foreground = visible, active = active })
+            launched = launched, foreground = visible, active = active })
 end
 
 -- -------------------------------------------------------------- /api/media
