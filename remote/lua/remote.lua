@@ -216,6 +216,42 @@ end
 
 local TIOCSTI = 0x5412                     -- asm-generic（aarch64/x86 同值）
 
+local ffi = require "ffi"
+pcall(ffi.cdef, [[
+    int open(const char *pathname, int flags, ...);
+    int close(int fd);
+    int ioctl(int fd, unsigned long request, ...);
+    struct lite_ts { long tv_sec; long tv_nsec; };
+    int nanosleep(const struct lite_ts *req, void *rem);
+]])
+
+-- 睡 ms 毫秒（worker 里 sleep 一小会儿只为了让 ESC 的「孤立键」判定成立）
+local function msleep(ms)
+    local ts = ffi.new("struct lite_ts")
+    ts.tv_sec = math.floor(ms / 1000)
+    ts.tv_nsec = (ms % 1000) * 1000000
+    ffi.C.nanosleep(ts, nil)
+end
+
+-- 逐字节 TIOCSTI。第三参数是**指针**（内核 get_user(ch, p)），不是字符值：
+-- 早先直接 cast("char", byte) → get_user 从那个小地址取字节 → EFAULT，误报成内核没开 legacy_tiocsti。
+local function inject(fd, s, one)
+    local sent = 0
+    for i = 1, #s do
+        one[0] = s:byte(i)
+        if ffi.C.ioctl(fd, TIOCSTI, one) < 0 then
+            return nil, "TIOCSTI 失败 errno=" .. tostring(ffi.errno())
+                       .. "（EPERM=没权限，EFAULT=参数错）", sent
+        end
+        sent = sent + 1
+    end
+    return sent
+end
+
+-- ESC 与正文之间的间隔：lite 判定「孤立 ESC」要等 4×poll(15ms)≈60ms，
+-- 太早注入正文会被拼成 Alt+X 丢掉整条指令，所以留到 120ms。
+local ESC_GAP_MS = 120
+
 local function sh(line)
     local p = io.popen(line .. " 2>/dev/null")
     if not p then return "" end
@@ -247,39 +283,41 @@ local function do_send()
     local tty, err = lite_tty()
     if not tty then return reply({ ok = false, error = err }, 409) end
 
-    local ffi = require "ffi"
-    local ok_ffi = pcall(ffi.cdef, [[
-        int open(const char *pathname, int flags, ...);
-        int close(int fd);
-        int ioctl(int fd, unsigned long request, ...);
-    ]])
-    if not ok_ffi then return reply({ ok = false, error = "ffi.cdef 失败" }, 500) end
-
     local O_WRONLY, O_NOCTTY = 1, 0x100
     local fd = ffi.C.open(tty, O_WRONLY + O_NOCTTY)
     if fd < 0 then
         return reply({ ok = false, error = "打不开 " .. tty .. "（worker 不是 root？）" }, 500)
     end
-    local payload = text .. ((b.enter == false) and "" or "\r")
-    -- 注意：TIOCSTI 的第三个参数是**指针**（内核 get_user(ch, p)），不是字符值。
-    -- 早先直接 cast("char", byte) → get_user 从那个小地址取字节 → EFAULT，误报成内核没开 legacy_tiocsti。
+
     local one = ffi.new("char[1]")
-    local sent, cerr = 0, nil
-    for i = 1, #payload do
-        one[0] = payload:byte(i)
-        local r = ffi.C.ioctl(fd, TIOCSTI, one)
-        if r < 0 then
-            cerr = "TIOCSTI 失败 errno=" .. tostring(ffi.errno())
-                   .. "（EPERM=没权限，EFAULT=参数错）"
-            break
+
+    -- ① 先清浮层。lite 的 HELP / 列表 / 审批是盖在输入框上的全屏浮层：在浮层里
+    --    字符被它吃掉、回车也不提交，表现就是「指令发出去了、屏幕没反应」。
+    --    所以每次发正文前先敲一个 ESC 把它关掉；clear=false 可关掉这一步。
+    local cleared = false
+    if b.clear ~= false then
+        local n, ierr = inject(fd, "\27", one)
+        if n then
+            cleared = true
+            msleep(ESC_GAP_MS)     -- 等 lite 把孤立 ESC 判定完，否则会和正文拼成 Alt+X
+        elseif ierr then
+            ffi.C.close(fd)
+            return reply({ ok = false, error = "清浮层 ESC 注入失败：" .. ierr }, 500)
         end
-        sent = sent + 1
+    end
+
+    -- ② 正文 + 回车
+    local payload = text .. ((b.enter == false) and "" or "\r")
+    local sent, cerr, partial = inject(fd, payload, one)
+    if not sent then
+        ffi.C.close(fd)
+        return reply({ ok = false, error = cerr, tty = tty, sent = partial, cleared = cleared }, 500)
     end
     ffi.C.close(fd)
-    if cerr then return reply({ ok = false, error = cerr, tty = tty, sent = sent }, 500) end
+
     -- 前台 VT 是不是 lite 那个：不在前台时字符照样进队列、照样执行，只是看不见
     local active = sh("cat /sys/class/tty/tty0/active"):gsub("%s+$", "")   -- 形如 tty1
-    reply({ ok = true, tty = tty, sent = sent,
+    reply({ ok = true, tty = tty, sent = sent, cleared = cleared,
             foreground = (("/dev/" .. active) == tty), active = active })
 end
 
