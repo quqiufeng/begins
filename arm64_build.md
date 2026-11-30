@@ -297,6 +297,87 @@ assets/icons/native-reader.bmp                      ← 窗口/任务栏图标
 
 ---
 
+### 8.1 vim 配置部署（`.vim` + `.vimrc`）
+
+盒子上不编 vim，用的是发行版自带的（X98H 实机：`VIM - Vi IMproved 9.1`）。
+要交付的只有配置两件：仓库里的 `vim/`（= `~/.vim`）和 `vimrc`（= `~/.vimrc`）。
+名字要从「无点」改成「有点」，所以**传的时候就得决定落位**，不能整目录直接拖。
+
+前提：目标机有 `tar` 和 `vim`。不必有 `rsync`（盒子没有）。
+`zstd` 也可能没有（X98H 上就没有），打包一律用 `gzip`。
+
+#### ① 打包（宿主机，`~/kernel`）
+
+```bash
+cd ~/kernel
+BOX=root@192.168.1.123          # 当前盒子；早期文档里的 121 是另一台
+
+# 排除 .git 和 __pycache__：插件自带的 .git 有 15 个（32 MB），
+# 带过去既没用又会让 vim 的 rtp 扫到一堆无关 dir
+tar cf - --exclude=.git --exclude=__pycache__ vim | gzip -6 > /tmp/vim.tar.gz
+ls -l /tmp/vim.tar.gz
+```
+
+体积（实测）：源 `vim/` 11.4 MB（`du -sb`，磁盘占用 15 MB）→
+`tar.gz` **6.1 MB**（`tar.xz -9` 5.4 MB，省 0.7 MB 不值得多花打包时间）。
+
+#### ② 传 + 解压成 `.vim`（一条管道，不落中间文件）
+
+`--strip-components=1` 把包内顶层的 `vim/` 剥掉，直接铺进 `~/.vim`，
+所以不需要「解到 /tmp 再 mv」那一步：
+
+```bash
+tar cf - --exclude=.git --exclude=__pycache__ vim \
+  | ssh $BOX 'mkdir -p /root/.vim && tar xzf - -C /root/.vim --strip-components=1'
+```
+
+实测 1.9 s（内网千兆），落地 `15M /root/.vim`，`find -name .git | wc -l` = 0。
+
+重复部署直接覆盖；要干净重来就先 `rm -rf /root/.vim`（里面全是仓库里的东西，
+丢了 `git checkout` 就能拿回来，不做备份）。
+
+#### ③ `.vimrc` 改名字传（小文件）
+
+只有 3,236 B，走 base64 最省事，也避开 `scp`/`rsync` 依赖：
+
+```bash
+base64 -w0 vimrc | ssh $BOX 'base64 -d > /root/.vimrc'
+```
+
+要一起塞进上面的 tar 也行，但那得在包内先改名，反而多一步；
+**仓库里叫 `vimrc`，盒子上必须叫 `.vimrc`**，这一步不做 vim 读不到配置。
+
+#### ④ 验收（不看屏幕也能确认）
+
+```bash
+ssh $BOX 'wc -c /root/.vimrc; ls /root/.vim/bundle | wc -l; \
+  cd /root && vim -Es -c "call writefile([&rtp],\"/tmp/rtp.txt\")" -c q </dev/null; \
+  cat /tmp/rtp.txt'
+```
+
+判据三条：
+
+- `.vimrc` 字节数与仓库一致（当前 3,236 B，`md5sum` 也一致）；
+- `bundle` 下 **15** 个插件（Vundle 装了 solarized/oceandeep 配色、nerdtree、
+  fzf、ultisnips、supertab、taglist、neoformat…）；
+- `&rtp` 第一项是 `/root/.vim`，且 `vim -Es` 无报错输出（有插件报错会打在 stderr）。
+
+配色 `oceandeep` 在 `~/.vim/colors/oceandeep.vim`，跟着包一起到，
+不需要额外装主题；`vimrc` 里 `silent! colorscheme oceandeep` 找不到也不会崩，
+但**看不出来错了**，所以要么查 `:colo`，要么按上面 `ls colors/` 确认。
+
+#### 坑位
+
+| 现象 | 原因 | 处置 |
+|---|---|---|
+| 打包 32 MB+，解出来一堆插件带 `.git` | 复制 `~/.vim` 时没清嵌套仓库 | `--exclude=.git`；仓库里的 `vim/` 已无嵌套 `.git` |
+| 解出来是 `~/.vim/vim/`，插件全不生效 | 少 `--strip-components=1` | 加它，或解到 `/tmp` 再 `mv` |
+| 配置看着没生效 | 落成了 `~/vimrc` 而不是 `~/.vimrc` | 改名，见 ③ |
+| `tar: zstd: not found` | 盒子只有 gzip/xz | 用 `gzip`，别用 `zstd` 或 `tar --zstd` |
+| `set guifont` 无效 | 纯终端 vim 不认 `guifont`（那是 gvim 的） | 正常现象，字体靠终端/控制台设，盒子上没有 gvim |
+
+---
+
 ## 9. 在无桌面上跑起来
 
 ### 9.1 真上屏（kmsdrm）
@@ -498,5 +579,6 @@ ssh root@192.168.1.121 'cd /opt/reader && SDL_VIDEODRIVER=kmsdrm \
 | sysroot debs | `~/kernel/reader-test/sysroot-debs/`（12 个，4.4 MB） |
 | MuPDF 源码交叉（备选） | `~/kernel/mupdf-build/mupdf-1.24.10-source/build-cross.sh` |
 | 运行时启动封装 | `~/kernel/reader-test/box-launch.sh` |
+| vim 配置（部署见 §8.1） | `~/kernel/vim/`（→ `~/.vim`）+ `~/kernel/vimrc`（→ `~/.vimrc`） |
 | SDL2 KMS 冒烟测试 | `~/kernel/reader-test/sdltest.lua`（纯 FFI，不用编译） |
 | 端到端最小验证 | `~/kernel/reader-test/e2e.c`（MuPDF 渲染 + SDL 窗口） |
