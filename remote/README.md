@@ -15,6 +15,7 @@ OpenResty 进程里的两层 Lua**：
                           │
               ┌───────────┴────────────┐
               │  remote.lua            │  页面/截图，白名单键名
+              │  feed.lua              │  执行过程流（读会话文件，不连 socket）
               │  api.lua → bridge.lua  │  后端注册表 + 策略闸
               └───────────┬────────────┘
                           ▼  unix socket（root 0600）
@@ -32,6 +33,10 @@ OpenResty 进程里的两层 Lua**：
   socket 不在就回 `online:false`。停掉 openresty 盒子行为与从前完全一样。
 - **配置只在一个文件里**：`/opt/remote/conf/bridge.policy` 管禁发名单，改完 reload
   生效（`lua_code_cache on` 保证「reload 才生效」不被热读破坏）。
+
+- **页面能力随装机一起到位**：8081 的手机页不只是一个遥控器，还带「/api/feed」执行
+  过程流 / 回复卡 / 思考流 / 大图查看器（见 4.1）。这些不是额外服务，就是 `install.sh`
+  装下去的 `www/index.html` + `lua/feed.lua`，装了 openresty 站点就有了。
 
 8081 那个手机遥控页只是这套控制面的**一个客户端**（见第 4 节），能力是它的子集。
 
@@ -237,8 +242,13 @@ HOST=192.168.1.121 ./install.sh     # 装到 121
 脚本做的事（一次装齐两个站点 + 控制面）：
 
 1. 传页面 `www/index.html`、`www/setup.html`
-2. 传 Lua：`lua/remote.lua`（8081 页面）、`lua/setup.lua`（8080 配置页）、
-   `lua/qr.lua`（二维码）、`lua/bridge.lua` + `lua/api.lua`（控制面）
+2. 传 Lua：`lua/remote.lua`（8081 页面）、`lua/feed.lua`（8081 执行过程流）、
+   `lua/setup.lua`（8080 配置页）、`lua/qr.lua`（二维码）、
+   `lua/bridge.lua` + `lua/api.lua`（控制面）
+
+   传文件走 `base64 -w0 文件 | ssh … "base64 -d > 路径"`（stdin），**不要把 base64 塞进
+   ssh 参数**：字体 `tsanger.woff2` 一编码就超 `ARG_MAX`，装机在第 3 行就
+   `Argument list too long` 断掉。
 3. 传 `bridge.policy` 到 `$DST/conf/`——**已存在则保留不覆盖**，现场调过的禁发名单不会被装机冲掉
 4. 传 `conf/site-remote.conf` / `conf/site-setup.conf` 到 `$OR/conf/`（文件名与盒上一致）
 5. 首次把 `$OR/conf/nginx.conf` 备份成 `nginx.conf.orig`
@@ -256,6 +266,7 @@ HOST=192.168.1.121 ./install.sh     # 装到 121
 | `/opt/remote/www/index.html` | 8081 遥控页 | `remote/www/index.html` |
 | `/opt/remote/www/setup.html` | 8080 配置页 | `remote/www/setup.html` |
 | `/opt/remote/lua/remote.lua` | 8081 接口（状态/按键/媒体/截图） | `remote/lua/remote.lua` |
+| `/opt/remote/lua/feed.lua` | **8081 执行过程流**（读会话 JSONL 增量） | `remote/lua/feed.lua` |
 | `/opt/remote/lua/setup.lua` | 8080 配置页接口 | `remote/lua/setup.lua` |
 | `/opt/remote/lua/bridge.lua` | **控制面后端注册表 + 策略闸** | `remote/lua/bridge.lua` |
 | `/opt/remote/lua/api.lua` | **`/api/` 入口**（把 bridge 翻成 HTTP） | `remote/lua/api.lua` |
@@ -290,7 +301,9 @@ http {
 ## 4. 8081 页面接口（白名单）
 
 手机页走的是 `remote.lua`，跟第 1 节的 `/api/` 连的是同一批 socket，只是把能力收敛成
-固定几个动作（键名表 + 写死的 mpv 语义），页面**发不出任意命令**。
+固定几个动作（键名表 + 写死的 mpv 语义），页面**发不出任意命令**。唯一例外是
+`/api/feed`（见 4.1）：它不连任何 socket，只读 lite 的会话文件，所以和盒子上的
+app 在不在跑无关。
 
 | 接口 | 作用 |
 | --- | --- |
@@ -298,6 +311,7 @@ http {
 | `POST /api/key {name,count}` | 发一个遥控键（名字限定在 `KEYS` 表） |
 | `POST /api/media {action,delta,value,dir}` | 语义动作：`toggle` `pause` `resume` `next` `prev` `mute` `stop` `volup` `voldn` `volume` `seek` `sel` |
 | `GET /shot.png` | 当前屏：桌面在跑走 `app.capture`；mpv 占屏走 mpv 自己 `screenshot-to-file` |
+| `GET /api/feed?file=&off=&t_off=` | **执行过程流**：lite 这一轮都干了什么（见 4.1），返回 `{events,off,t_events,t_off}` |
 | `GET /healthz` | `ok` |
 
 `sel` 的 `dir` 只认 `up`/`down`/`play`，转成 `script-message music-select`，
@@ -310,6 +324,50 @@ curl -s 127.0.0.1:8081/api/state | head -c 400
 curl -s -XPOST 127.0.0.1:8081/api/media -d '{"action":"toggle"}'
 curl -s 127.0.0.1:8081/shot.png -o /tmp/shot.png
 ```
+
+### 4.1 执行过程流 `/api/feed`（页面自带，装完 nginx 就有）
+
+手机页除了按键和截图，还能看见**这一轮 lite 到底干了什么**：你发的指令、它正在跑的
+每一步（带转圈/耗时/输出）、正式回答、以及模型的思考流。这块**不是单独的服务**——
+就是本次 `install.sh` 装下去的 `www/index.html` + `lua/feed.lua` 两个文件，跟着 8081
+站点一起起来：不加端口、不加常驻进程、不依赖 `lite serve`。路由也不用动
+`site-remote.conf`：还是 `location /api/` → `remote.lua` 的 dispatch，命中
+`/api/feed` 再 `require("feed").api(reply)`。
+
+数据来源是 lite 自己写的会话文件（运行中即时落盘）：
+
+| 文件 | 内容 | 谁写 |
+| --- | --- | --- |
+| `~/.local/share/lite/sessions/<id>.jsonl` | 每行一条 `user` / `assistant(tool_calls)` / `tool` | lite 主循环 |
+| `~/.local/share/lite/sessions/<id>.think.jsonl` | 每行 `{t="r",s=片段}` / `{t="end"}` / `{t="turn",n=}` | lite 主循环 tee 的推理流 |
+
+目录可用 `LITE_SESSIONS` 覆盖。`feed.lua` 只做「从字节偏移往后读 + 翻译成事件」，
+所以**轮询幂等**：客户端把上一轮返回的 `off` / `t_off` / `file` 带回来即可，
+文件被换或截断（偏移越界）时服务端自动归零重读。
+
+| 事件 | 字段 | 含义 |
+| --- | --- | --- |
+| `user` | `m` | 用户下达的指令 |
+| `call` | `id` `name` `arg` | 正在执行的一步（还没有结果，页面据此转圈） |
+| `ret` | `id` `ok` `m` | 该步结果，前端按 `id` 对回上面的 `call`；点开看全量输出 |
+| `say` | `m` | 助手的正式回答（单独一张卡） |
+| `done` | — | 一轮结束 |
+| `think` / `think_end` | `m` | 推理片段 / 本轮思考收尾 |
+
+单次上限：256 KB / 200 条 / 单段正文 1500 字（`say` 放宽到 6000）；
+`more:true` 表示批次被上限截断，接着用返回的 `off` 再取。
+
+自测（盒子上，先取签名再增量）：
+
+```sh
+curl -s "127.0.0.1:8081/api/feed" | head -c 300          # 不带参 = 最新会话、从末尾起
+curl -s "127.0.0.1:8081/api/feed?file=<id>.jsonl&off=0&t_off=0" | head -c 300
+```
+
+> **坑：空表必须编成 `[]`。** OpenResty 的 `cjson` 把空 Lua 表编成 `{}`，页面那边
+> `events.forEach` 会直接 `TypeError`，而且它和同一次 tick 里的状态复位在一个循环里，
+> 一抛就把按键/进度刷新全带停。`feed.lua` 三个提前返回分支和正常返回都统一用
+> `cjson.empty_array`，前端另有 `Array.isArray` 兜底。
 
 ---
 
@@ -324,6 +382,11 @@ curl -s 127.0.0.1:8081/shot.png -o /tmp/shot.png
   建议只在 8081 页面上玩，别把 8080 暴露出去。
 - 控制面只做「转发 + 闸」，不替 app 状态兜底：桌面睡着时 `app.capture` 会超时，
   该后端记 `online:false`，不会假报成功。
+- `/api/feed` 只读 `$LITE_SESSIONS`（默认 `/root/.local/share/lite/sessions`），
+  所以 worker 必须是 root；目录里没有会话（lite 一次没跑过）时回空 `events`，不算错。
+- lite 重启会新建会话文件，`file` 得跟着换：不带 `file` 时每次取最新的那个，
+  页面每轮都用返回值覆盖，别把旧文件名写死在客户端里。
+- 思考流不是每轮都有（模型不吐推理流就没有 `<id>.think.jsonl`），`t_events` 空是常态。
 
 ---
 
