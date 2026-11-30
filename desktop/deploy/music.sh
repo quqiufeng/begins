@@ -61,26 +61,51 @@ if [ ! -s "$LIST" ]; then
 fi
 
 # ---- 2) 起 mpv：DRM 直出 + USB 出声 ----
-# 频谱：音频流 asplit 出视觉支路 → showfreqs 画 640x360 → 屏幕放大到 1440p
+# 频谱：音频流 asplit 出视觉支路 → showfreqs 画 640x360 → GPU 放大到 1440p
 #
-# 这里**不能**加 fps=6（曾经加过）：showfreqs 出来的视频支路一旦套上 fps 滤镜，
-# 音频 EOF 之后 fps 滤镜还在按固定帧率吐帧，视频支路的 EOF 永远不到 ——
-# mpv 认为这一首还没播完，playlist 就停在那里（表现：播完一首就不动了，
-# time-pos 甚至越过 duration 一直涨），--loop-playlist=inf 完全不起作用。
-# 去掉 fps 滤镜后视频支路随音频一起 EOF，mpv 正常进下一首。实测 25fps、CPU 无差别。
+# 这里**不能**加 fps=N 或 select=not(mod(n,N))（都试过）：showfreqs 出来的视频支路
+# 一旦套上这类滤镜，音频 EOF 之后支路还在吐帧，视频支路的 EOF 永远不到 ——
+# mpv 认为这一首还没播完，playlist 就停在那里（time-pos 越过 duration 一直涨，
+# 2026-11-30 实测 267s 的曲子涨到 287s 仍停在 pl=0），--loop-playlist=inf 不生效。
+# 不加滤镜时视频支路随音频一起 EOF，mpv 正常进下一首。
 LAVFI='[aid1]asplit[ao][vv];[vv]showfreqs=s=640x360:mode=bar:ascale=log:fscale=log,format=yuv420p[vo]'
+
+# --gpu-dumb-mode=yes：本机 panfrost(Mali-G31) 在 2560x1440 全屏下用默认 GPU 路径
+# 渲染时会 JOB_BUS_FAULT（dmesg: js fault / Unhandled Page fault in AS0），GPU 挂住后
+# lavfi 的 asplit 把音频一起拖慢（time-pos 只跑 0.3~0.7x，一首放完不动），严重时 vo 段错误。
+# dumb-mode 走最简合成路径，不加滤镜也不掉帧。2026-11-30 重启后干净实测 35 秒：
+#   dumb-mode + 640 频谱 + OSD 脚本 → 1.00x、drops=0、avsync 0、dmesg 无 js fault
+# 之前记的「dumb-mode + OSD 必崩」是 GPU 已经挂住之后测的，作废。
+GPU_FLAGS='--gpu-dumb-mode=yes'
+
+# 缩放滤镜：bilinear（频谱是电平条，放大到 1440p 看不出差别；lanczos 更耗 GPU）
+SCALE='bilinear'
 
 AUTH=""
 if [ -n "${WEBDAV_USER:-}" ]; then
 	AUTH="Authorization: Basic $(printf '%s:%s' "$WEBDAV_USER" "${WEBDAV_PASS:-}" | base64 -w0)"
 fi
 
-exec mpv --no-config --vo=gpu --gpu-context=drm --fs --osc=no \
+# mpv 偶发段错误（vo/panfrost）时自动重启，别让音乐直接断在那里；
+# 正常退出（桌面 IPC quit / 歌单放完 loop）退出码 0，不进重启分支。
+tries=0
+while :; do
+mpv --no-config --vo=gpu --gpu-context=drm $GPU_FLAGS --fs --osc=no \
+	--scale="$SCALE" \
 	--ao=alsa --audio-device="$DEV" --volume="$VOL" \
 	--http-header-fields="$AUTH" \
 	--lavfi-complex="$LAVFI" \
 	--osd-level=0 --osd-font="${OSD_FONT:-TsangerJinKai02}" \
 	--script=/root/pl-osd.lua \
 	--playlist="$LIST" --shuffle --loop-playlist=inf \
-	--cache=yes --cache-secs=60 \
+	--cache=yes --cache-secs=10 --demuxer-max-bytes=32MiB \
 	--input-ipc-server="$SOCK"
+	rc=$?
+	# 0=正常退出；143=SIGTERM（桌面/pkill 停音乐）；都不该重启
+	if [ "$rc" -eq 0 ] || [ "$rc" -eq 143 ]; then break; fi
+	tries=$((tries+1))
+	if [ "$tries" -ge 3 ]; then echo "music: mpv 连续崩溃 3 次，放弃" >&2; break; fi
+	echo "music: mpv 退出码 $rc，2 秒后重启（第 $tries 次）" >&2
+	sleep 2
+done
+exit "$rc"
