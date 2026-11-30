@@ -18,15 +18,8 @@ M.map = {
 
 function M.repeatable(action) return action == "noop" end
 
-local function running(pat)
-	local p = io.popen("pgrep -f '" .. pat .. "' 2>/dev/null")
-
-	if not p then return false end
-	local out = p:read("*a")
-
-	p:close()
-	return out ~= nil and out ~= ""
-end
+local proc = require("proc")
+local function running(pat) return proc.cmdline(pat) end
 
 function M.detect(env) return true, "fallback" end
 
