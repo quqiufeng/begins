@@ -177,6 +177,25 @@ if M.music_cmd == "" and M.music_script == "" then
 		"/usr/bin/cvlc", "/usr/bin/vlc", "/usr/bin/mpv",
 	}) or ""
 end
+-- 开发机上没有 /opt/reader：默认路径不存在时按顺序找本机构建，
+-- 让同一份代码在盒子和开发机都能直接开书。env 显式给了就不猜。
+-- （放在 app 列表前面：下面的「阅读器」图标要用解析后的路径）
+if env("DESKTOP_READER_CMD", "") == "" then
+	M.reader_cmd = first_existing({
+		"/opt/reader/build/native-reader",
+		env("HOME", "/root") .. "/Desktop/reader/build/native-reader",
+		env("HOME", "/root") .. "/kernel/reader/build/native-reader",
+	}) or M.reader_cmd
+end
+
+-- reader 用 READER_ROOT 找自己的 assets/fonts，默认取二进制所在的 build/..
+M.reader_root = env("DESKTOP_READER_ROOT", "")
+if M.reader_root == "" then
+	local bin = M.reader_cmd:match("^(.*)/build/[^/]+$")
+
+	M.reader_root = bin or "/opt/reader"
+end
+
 -- 直出 app：不是文件，是"空转启动"的外部程序。桌面把它们当虚拟条目插在
 -- 书架最前面（图标取 assets/icons/<kind>.png，缺图自动退回文字徽章）。
 -- 之所以按"能不能找到程序"决定是否出现，是为了让同一份代码在开发机上也能跑。
@@ -260,6 +279,18 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 				.. "--window-size=1280,720 --start-maximized"),
 		})
 	end
+	-- 阅读器：不带文件「空转启动」native-reader，进它自己的书架（目录浏览 +
+	-- 最近在读）。带文件开书还是走 core/launcher.lua 的 open_ebook（同一个
+	-- 二进制、同样的 cd + READER_ROOT，别在这儿另写一套）。
+	if exists(M.reader_cmd) then
+		add_app({
+			-- 图标用阅读器自己的（assets/icons/reader.png，取自
+			-- /opt/reader/assets/icons/native-reader.bmp），不用类别 ebook.png
+			name = "阅读器", kind = "ebook", meta = "看书", app = true, icon = "reader",
+			cmd = ("cd '%s' && READER_ROOT='%s' exec '%s'"):format(
+				M.reader_root, M.reader_root, M.reader_cmd),
+		})
+	end
 	-- 手机遥控（H5）：扫一下就是 8081 那个遥控页。
 	-- 二维码**不在本地预生成**：点开时桌面用 libcurl 现取
 	-- http://127.0.0.1:8081/qr.png（见 core/httpget.lua），nginx 那边的 qr.lua
@@ -286,24 +317,6 @@ M.allow_quit = env("DESKTOP_ALLOW_QUIT", "") ~= ""
 -- 播放器上屏看门狗：play.sh 自己打的 RENDER: <后端> (caps …) 是唯一可信判据
 M.play_log = env("DESKTOP_PLAY_LOG", "/tmp/play.log")
 M.play_onscreen_ms = tonumber(env("DESKTOP_PLAY_ONSCREEN_MS", "25000") or 25000)
-
--- 开发机上没有 /opt/reader：默认路径不存在时按顺序找本机构建，
--- 让同一份代码在盒子和开发机都能直接开书。env 显式给了就不猜。
-if env("DESKTOP_READER_CMD", "") == "" then
-	M.reader_cmd = first_existing({
-		"/opt/reader/build/native-reader",
-		env("HOME", "/root") .. "/Desktop/reader/build/native-reader",
-		env("HOME", "/root") .. "/kernel/reader/build/native-reader",
-	}) or M.reader_cmd
-end
-
--- reader 用 READER_ROOT 找自己的 assets/fonts，默认取二进制所在的 build/.. 
-M.reader_root = env("DESKTOP_READER_ROOT", "")
-if M.reader_root == "" then
-	local bin = M.reader_cmd:match("^(.*)/build/[^/]+$")
-
-	M.reader_root = bin or "/opt/reader"
-end
 
 -- 文件分类：扩展名 → 类别。
 -- md/markdown 归 ebook：阅读器自己解析（lua/ui/md.lua 排版，能出标题/表格/
