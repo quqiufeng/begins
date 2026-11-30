@@ -38,10 +38,14 @@ function M:layout(W, H)
 	self.aw = max(200, W - t.padding * 2)
 	self.ah = max(120, H - t.top_bar_h - t.bottom_bar_h - 16)
 
-	local min_w = 200
+	-- min_w 是「格子至少多宽」，列数由它反推。240 是按 2560 宽的大屏定的：
+	-- 首页 9 个应用刚好排成一行（cell_w ≈ 266），不用折到第二行；
+	-- 原来 200 只凑出 8 列（被上面的 clamp 卡住），第 9 个应用掉到第二行。
+	local min_w = 240
 	local cols = floor((self.aw + t.gap) / (min_w + t.gap))
 
-	cols = max(3, min(8, cols))
+	-- 上限 10 列：2560 宽的大屏首页 9 个应用 + 以后多一个也能一行放下
+	cols = max(3, min(10, cols))
 	self.cols = cols
 	self.cell_w = floor((self.aw - t.gap * (cols - 1)) / cols)
 	-- 卡片高度：图标区占 52%，下面要放两行文件名 + 右下角小字；
