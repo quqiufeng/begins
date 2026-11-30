@@ -4,7 +4,8 @@
 set -euo pipefail
 CFG=$(realpath "${1:?用法: clean-build.sh <config> [jobs]}")   # 必须绝对化：下面要 cd 进树里
 J=${2:-$(nproc)}
-TREE=$(realpath "${TREE:-$HOME/kernel/src/linux-7.2.12}")
+source "$(dirname "$(readlink -f "$0")")/../lib/kernel-src.sh"
+TREE=$(realpath "${TREE:-$(kernel_src_dir) || exit 2}")
 cd "$TREE"
 
 echo "== 清场（不依赖 make clean）=="

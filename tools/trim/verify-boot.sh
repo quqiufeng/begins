@@ -4,7 +4,8 @@
 # 两条硬规矩: ① QEMU 必须 -cpu max（内核按 -march=native 编译）
 #             ② init 里必须手动 mount devtmpfs，否则看不到 /dev/vda
 set -euo pipefail
-BZ=${1:-$HOME/kernel/src/linux-7.2.12/arch/x86/boot/bzImage}
+source "$(dirname "$(readlink -f "$0")")/../lib/kernel-src.sh"
+BZ=${1:-$(kernel_src_dir || exit 2)/arch/x86/boot/bzImage}
 IR=/tmp/trim-ir; IMG=/tmp/trim-disk.img; LOG=/tmp/trim-boot.log
 
 rm -rf "$IR"; mkdir -p "$IR"/{bin,lib,lib64,proc,sys,dev,mnt}
