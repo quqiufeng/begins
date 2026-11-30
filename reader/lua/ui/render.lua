@@ -274,6 +274,60 @@ function M:load_page(n, keep_scroll)
         return true
     end
 
+    if R.is_md then
+        local pg = R.pages and R.pages[n + 1]
+        if not pg then return false end
+        local theme = ctx.get_theme()
+        local margin = S(ctx.settings.margin)
+        local f_body = ctx.get_font_body()
+        local rows = {}
+        local function add_tex(t)
+            if t then v.line_texs[#v.line_texs + 1] = { tex = t } end
+            return t
+        end
+        for _, row in ipairs(pg.rows) do
+            local x = margin + (row.indent or 0)
+            local segs = {}
+            for _, sg in ipairs(row.segs) do
+                -- sg.dx：表格单元格的绝对列偏移（相对正文左边距）
+                if sg.dx then x = margin + sg.dx end
+                local col = sg.code and theme.muted or theme.text
+                local t = ttf.render_texture(ren, sg.font or f_body, sg.text,
+                    col[1], col[2], col[3], 255)
+                if t then
+                    add_tex(t)
+                    segs[#segs + 1] = { tex = t, w = sg.w, h = sg.h, x = x,
+                        y = row.y + math.max(0, math.floor((row.h - sg.h) / 2)) }
+                end
+                x = x + (sg.w or 0)
+            end
+            local bullet
+            if row.bullet then
+                local bw, bh = ttf.size(f_body, row.bullet)
+                local t = ttf.render_texture(ren, f_body, row.bullet,
+                    theme.muted[1], theme.muted[2], theme.muted[3], 255)
+                if t then
+                    add_tex(t)
+                    bullet = { tex = t, w = bw, h = bh,
+                        x = margin + (row.indent or 0) - bw - S(6),
+                        y = row.y + math.max(0, math.floor((row.h - bh) / 2)) }
+                end
+            end
+            rows[#rows + 1] = { segs = segs, bullet = bullet, rule = row.rule,
+                y = row.y, h = row.h, fence = row.fence }
+        end
+        v.md_rows = rows
+        v.tex_w, v.tex_h = W, H
+        v.images = {}
+        v.links = {}
+        R.page = n
+        v.sy = 0
+        v.refresh_text()
+        v.content_sig_value = self:content_sig()
+        print(string.format("[reader] md page %d/%d", R.page + 1, R.total))
+        return true
+    end
+
     if v.pending_layout and v.reflow then
         v.pending_layout = false
         local frac = R.total > 0 and (n / R.total) or 0

@@ -386,7 +386,9 @@ end
 
 R = require("ui.reader").new({
     v = v, rd = rd, ttf = ttf, ffi = ffi, S = S, settings = settings,
-    epub = epub, txtmod = txtmod, utf8_chars = utf8_chars,
+    epub = epub, txtmod = txtmod, mdmod = require("ui.md"),
+    font_regular = font_regular, font_bold = font_bold,
+    utf8_chars = utf8_chars,
     truncate_utf8 = truncate_utf8,
     get_w = function() return W end,
     get_h = function() return H end,
@@ -410,6 +412,8 @@ v.normalize_book_path = function(path) return R:normalize(path) end
 
 render = require("ui.render").new({
     v = v, rd = rd, sdl = sdl, ttf = ttf, ffi = ffi, ren = ren, S = S, settings = settings,
+    mdmod = require("ui.md"),
+    font_regular = font_regular, font_bold = font_bold,
     get_reader = function() return R end,
     get_w = function() return W end,
     get_h = function() return H end,
@@ -428,7 +432,8 @@ local function draw_page()
     v.content.draw({
         sdl = sdl, ffi = ffi, ren = ren, W = W, H = H, S = S,
         set_color = set_color,
-        is_txt = R.is_txt, settings = settings, theme = theme,
+        is_txt = R.is_txt, is_md = R.is_md, md_rows = v.md_rows,
+        settings = settings, theme = theme,
         line_texs = v.line_texs, tex = v.tex, tex_w = v.tex_w, tex_h = v.tex_h,
         v = v, page = R.page, total = R.total,
         txt_line_height = txt_line_height,

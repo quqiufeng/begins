@@ -33,6 +33,65 @@ function M.draw(c)
             r.x, r.y, r.w, r.h = S(settings.margin), card_top + S(24) + (i - 1) * line_h, t.w, t.h
             sdl.render_copy(ren, t.tex, nil, r)
         end
+    elseif c.is_md then
+        local rows = c.md_rows or {}
+        local card_x = math.max(S(24), S(settings.margin - 24))
+        local card_top = v.fs and S(24) or S(72)
+        local card = ffi.new("SDL_Rect")
+        card.x, card.y, card.w, card.h = card_x, card_top, W - 2 * card_x, H - card_top - S(64)
+        set_color(theme.card)
+        sdl.render_fill_rect(ren, card)
+        set_color(theme.line)
+        sdl.render_draw_rect(ren, card)
+
+        local function put(t, x, y)
+            local r = ffi.new("SDL_Rect")
+            r.x, r.y, r.w, r.h = math.floor(x), math.floor(y), t.w, t.h
+            sdl.render_copy(ren, t.tex, nil, r)
+        end
+        -- 代码块底色：连续 fence 行合成一整块，比卡片略深，和正文分开
+        local function mix(a, b, k)
+            return { math.floor(a[1] + (b[1] - a[1]) * k),
+                math.floor(a[2] + (b[2] - a[2]) * k),
+                math.floor(a[3] + (b[3] - a[3]) * k) }
+        end
+        local code_bg = mix(theme.card, theme.text, 0.07)
+        local pad = S(10)
+        local mx = S(settings.margin)
+        local i = 1
+        while i <= #rows do
+            if rows[i].fence then
+                local j = i
+                while j + 1 <= #rows and rows[j + 1].fence do j = j + 1 end
+                local bg = ffi.new("SDL_Rect")
+                bg.x = mx - pad
+                bg.y = math.floor(card_top + S(24) + rows[i].y) - pad
+                bg.w = W - 2 * mx + 2 * pad
+                bg.h = math.floor(rows[j].y + rows[j].h - rows[i].y) + 2 * pad
+                set_color(code_bg)
+                sdl.render_fill_rect(ren, bg)
+                i = j + 1
+            else
+                i = i + 1
+            end
+        end
+        for _, row in ipairs(rows) do
+            local ybase = card_top + S(24) + (row.y or 0)
+            for _, sg in ipairs(row.segs) do
+                put(sg, sg.x, ybase + (sg.y - (row.y or 0)))
+            end
+            if row.bullet then
+                put(row.bullet, row.bullet.x,
+                    ybase + (row.bullet.y - (row.y or 0)))
+            end
+            if row.rule then
+                local r = ffi.new("SDL_Rect")
+                r.x, r.y, r.w, r.h = S(settings.margin), math.floor(ybase + (row.h or 0) / 2),
+                    math.floor(row.rule_w or (W - 2 * S(settings.margin))), math.max(1, S(1))
+                set_color(theme.line)
+                sdl.render_fill_rect(ren, r)
+            end
+        end
     elseif tex then
         local clip = ffi.new("SDL_Rect")
         clip.x, clip.y, clip.w, clip.h = 0, top, W, avail_h
