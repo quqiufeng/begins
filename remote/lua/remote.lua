@@ -221,17 +221,7 @@ pcall(ffi.cdef, [[
     int open(const char *pathname, int flags, ...);
     int close(int fd);
     int ioctl(int fd, unsigned long request, ...);
-    struct lite_ts { long tv_sec; long tv_nsec; };
-    int nanosleep(const struct lite_ts *req, void *rem);
 ]])
-
--- 睡 ms 毫秒（worker 里 sleep 一小会儿只为了让 ESC 的「孤立键」判定成立）
-local function msleep(ms)
-    local ts = ffi.new("struct lite_ts")
-    ts.tv_sec = math.floor(ms / 1000)
-    ts.tv_nsec = (ms % 1000) * 1000000
-    ffi.C.nanosleep(ts, nil)
-end
 
 -- 逐字节 TIOCSTI。第三参数是**指针**（内核 get_user(ch, p)），不是字符值：
 -- 早先直接 cast("char", byte) → get_user 从那个小地址取字节 → EFAULT，误报成内核没开 legacy_tiocsti。
@@ -248,10 +238,6 @@ local function inject(fd, s, one)
     return sent
 end
 
--- ESC 与正文之间的间隔：lite 判定「孤立 ESC」要等 4×poll(15ms)≈60ms，
--- 太早注入正文会被拼成 Alt+X 丢掉整条指令，所以留到 120ms。
-local ESC_GAP_MS = 120
-
 local function sh(line)
     local p = io.popen(line .. " 2>/dev/null")
     if not p then return "" end
@@ -260,15 +246,38 @@ local function sh(line)
     return out
 end
 
--- 找 lite 所在的 tty：fbterm 的 stdin 就是它。没有 fbterm 就没有可注入的目标。
-local function lite_tty()
-    local pid = (sh("pgrep -x fbterm"):match("%d+"))
-    if not pid then return nil, "fbterm 没在跑（lite 没起在 VT 上？）" end
-    local tty = sh("readlink /proc/" .. pid .. "/fd/0"):gsub("%s+$", "")
-    if not tty:match("^/dev/tty%d+$") then
-        return nil, "fbterm(" .. pid .. ") 的 stdin 不是 tty：" .. tty
+-- 从一批 pid 里挑第一个 stdin 真是 tty 的（pts/N 或 ttyN）。
+-- pgrep -f 会匹配到 io.popen 自己的 sh（命令行里带着同样的串），
+-- 所以不能只取 match("%d+") 的第一个，必须按 fd/0 是不是 tty 过滤。
+local function pick_tty(pat)
+    local raw = sh("pgrep -f '" .. pat .. "'")
+    local diag = { (raw:gsub("%s+$", ""):gsub("\n", ",")) }
+    for pid in raw:gmatch("%d+") do
+        local tty = sh("readlink /proc/" .. pid .. "/fd/0"):gsub("%s+$", "")
+        diag[#diag + 1] = pid .. "=" .. tty
+        if tty:match("^/dev/pts/%d+$") or tty:match("^/dev/tty%d+$") then
+            return pid, tty, table.concat(diag, " | ")
+        end
     end
-    return tty, nil, pid
+    return nil, nil, table.concat(diag, " | ")
+end
+
+-- 找可注入的目标 tty。
+--
+-- ① 首选 lite 自己的 stdin：fbterm 里跑就是 /dev/pts/N，直跑就是 /dev/ttyN。
+--    注入 pts 的 slave 侧，字符直接进 lite 的输入队列——不再依赖 fbterm 帮忙转发，
+--    少一环就少一个静默丢字符的地方。
+-- ② 退回 fbterm 的 stdin（lite 刚起、还没 exec 到 luajit 的窗口期）。
+-- ③ 两个都没有 → lite 压根不在跑，注入只会堆在没人读的队列里，必须报错而不是
+--    假 ok（早先就是这样：curl 回 ok:true，但队列没人读，lv 屏幕上什么都没发生）。
+local function lite_tty()
+    local pid, tty, d1 = pick_tty("lua/main.lua")
+    if pid then return tty, nil, pid, "lite", d1 end
+    local pid2, tty2, d2 = pick_tty("fbterm")
+    if pid2 then return tty2, nil, pid2, "fbterm", d2 end
+    return nil, "lite 没在跑（VT 上既没有 lua/main.lua 也没有 fbterm），"
+             .. "字符会堆进没人读的队列，所以没发——先把 lite 打开再发"
+             .. "［pgrep lite=" .. tostring(d1) .. " fbterm=" .. tostring(d2) .. "］", nil, nil
 end
 
 local function do_send()
@@ -280,7 +289,7 @@ local function do_send()
     if text:find("[%c]") then
         return reply({ ok = false, error = "text 里有控制字符（换行请用 enter 参数）" }, 400)
     end
-    local tty, err = lite_tty()
+    local tty, err, lpid, via = lite_tty()
     if not tty then return reply({ ok = false, error = err }, 409) end
 
     local O_WRONLY, O_NOCTTY = 1, 0x100
@@ -291,34 +300,36 @@ local function do_send()
 
     local one = ffi.new("char[1]")
 
-    -- ① 先清浮层。lite 的 HELP / 列表 / 审批是盖在输入框上的全屏浮层：在浮层里
-    --    字符被它吃掉、回车也不提交，表现就是「指令发出去了、屏幕没反应」。
-    --    所以每次发正文前先敲一个 ESC 把它关掉；clear=false 可关掉这一步。
-    local cleared = false
-    if b.clear ~= false then
-        local n, ierr = inject(fd, "\27", one)
-        if n then
-            cleared = true
-            msleep(ESC_GAP_MS)     -- 等 lite 把孤立 ESC 判定完，否则会和正文拼成 Alt+X
-        elseif ierr then
-            ffi.C.close(fd)
-            return reply({ ok = false, error = "清浮层 ESC 注入失败：" .. ierr }, 500)
-        end
-    end
-
-    -- ② 正文 + 回车
+    -- 只发正文 + 回车。这里**不许**夹带 ESC：lite 在电视端是 LITE_ESC_QUIT=1
+    -- 起的，空闲（输入框空、没有在跑的进程）时 ESC 就是退出键，先来一个 ESC
+    -- 等于每发一条指令就替用户按一次遥控「返回」，lite 直接退掉、字符堆进没人
+    -- 读的队列，屏幕上看什么都没发生。
     local payload = text .. ((b.enter == false) and "" or "\r")
     local sent, cerr, partial = inject(fd, payload, one)
     if not sent then
         ffi.C.close(fd)
-        return reply({ ok = false, error = cerr, tty = tty, sent = partial, cleared = cleared }, 500)
+        return reply({ ok = false, error = cerr, tty = tty, sent = partial }, 500)
     end
     ffi.C.close(fd)
 
-    -- 前台 VT 是不是 lite 那个：不在前台时字符照样进队列、照样执行，只是看不见
+    -- 注入是「进了队列就算成功」，但看不见 ≠ 没执行。这里尽量给一个准的可见性提示：
+    --   ttyN  → 直接比 active VT
+    --   pts/N → fbterm 在跑、且它所在的 VT 就是 active，才算看得见
     local active = sh("cat /sys/class/tty/tty0/active"):gsub("%s+$", "")   -- 形如 tty1
-    reply({ ok = true, tty = tty, sent = sent, cleared = cleared,
-            foreground = (("/dev/" .. active) == tty), active = active })
+    local visible
+    if tty:match("^/dev/tty%d+$") then
+        visible = (("/dev/" .. active) == tty)
+    else
+        local fpid = sh("pgrep -x fbterm"):match("%d+")
+        if fpid then
+            local vt = sh("readlink /proc/" .. fpid .. "/fd/0"):gsub("%s+$", "")
+            visible = (vt == "/dev/" .. active)
+        else
+            visible = false
+        end
+    end
+    reply({ ok = true, tty = tty, via = via, lite_pid = lpid, sent = sent,
+            foreground = visible, active = active })
 end
 
 -- -------------------------------------------------------------- /api/media
