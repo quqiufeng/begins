@@ -305,10 +305,12 @@ if M.reader_root == "" then
 	M.reader_root = bin or "/opt/reader"
 end
 
--- 文件分类：扩展名 → 类别。reader 支持 epub/pdf/txt/md/cbz/fb2/mobi…
+-- 文件分类：扩展名 → 类别。
+-- reader 的原生 detect 只认 pdf/epub/mobi/azw3/txt/chm/cbz/cbr（md 它不认，
+-- mupdf 也没有 md handler），所以 md/markdown 归 text 走 vim，不进阅读器。
 local KIND = {
 	ebook = {
-		epub = true, pdf = true, txt = true, md = true, markdown = true,
+		epub = true, pdf = true, txt = true,
 		mobi = true, azw = true, azw3 = true, fb2 = true, cbz = true,
 		cbr = true, chm = true, djvu = true, xps = true, ofd = true,
 	},
@@ -325,9 +327,10 @@ local KIND = {
 		jpg = true, jpeg = true, png = true, bmp = true, gif = true,
 		webp = true, tif = true, tiff = true,
 	},
-	-- 脚本 / 源码 / 配置：交给 vim 看（只读，不是编辑器入口）。
-	-- 注意别加 txt/md：那是 ebook，归阅读器。
+	-- 脚本 / 源码 / 配置 / markdown：交给 vim 看（只读，不是编辑器入口）。
+	-- 注意别加 txt：那是 ebook，归阅读器。
 	text = {
+		md = true, markdown = true, mdown = true,
 		sh = true, bash = true, zsh = true, py = true, lua = true,
 		c = true, h = true, cc = true, cpp = true, hpp = true, js = true,
 		ts = true, json = true, go = true, rs = true, java = true,
