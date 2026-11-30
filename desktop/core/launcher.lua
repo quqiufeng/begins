@@ -95,11 +95,17 @@ end
 
 -- 收掉正在独占屏幕的外部 app（播放中按「返回」= 退出播放）。
 -- 只在 M:run 的等待期内有意义：pid 不在就返回 false，让调用方照常回 busy。
+-- 例外：opts.bg 起的 term app（lite 终端）按「返回」不是退出 —— 见 M:detach。
 function M:stop()
 	local pid = self.pid
 
 	if not pid or self.stopped or not alive(pid) then return false end
 	self.stopped = true
+	if self.bgable then
+		-- 放后台：进程（和它上面的会话/正在跑的任务）留着，只把显示器还给桌面。
+		self.detached = true
+		return true
+	end
 	-- 进程组整组收：play.sh 的 trap 会跑 do_stop（放回 fbcon、清 state），
 	-- 真卡死了 group_kill 自己会升级到 SIGKILL。
 	group_kill(pid)
@@ -111,39 +117,102 @@ function M:busy()
 	return self.pid ~= nil
 end
 
+-- 后台里那些还活着的 term app（按「返回」挂上去的），只记最近一个：
+-- 桌面上一次只显示一个 app，多开是另一件事。
+function M:bg_alive()
+	local b = self.bg
+
+	if not b or not b.pid then return nil end
+	if not alive(b.pid) then self.bg = nil; return nil end
+	return b
+end
+
+-- term app（lite 终端）的键盘闸门：它在 VT1 上跑，键盘得落回 tty 才敲得进去。
+-- keybd 常驻并且在 evdev 上做了 EVIOCGRAB，不停掉它 tty 一个键都收不到；
+-- 回桌面这一侧必须再起回来 —— 而 lite.sh 的 trap 只在它自己退出时才跑，
+-- 「放后台」这条路它不会退出，所以起 keybd 是桌面自己的责任。
+local TERM_VT = tonumber(os.getenv("TERM_VT") or "") or 1
+local VTCON = os.getenv("VTCON_BIND") or "/sys/class/vtconsole/vtcon1/bind"
+
+local function term_gate(desktop)
+	local cmd = desktop
+		and "systemctl start --no-block keybd >/dev/null 2>&1"
+		or "systemctl stop keybd >/dev/null 2>&1"
+
+	os.execute(cmd)
+end
+
+-- tty1 要有字形得让 fbcon 绑回来（lite.sh 起新实例时做的是同一件事，
+-- 那边注释解释了为什么不给 openvt 传 -s）。
+local function fbcon_bind()
+	local f = io.open(VTCON, "w")
+
+	if not f then return false end
+	f:write("1")
+	f:close()
+	return true
+end
+
 -- opts.watch = { log, pat = 上屏判据, fail = 失败判据, ms = 宽限毫秒 }
+-- opts.bg    = true → 按「返回」不是退出，是把这个 app 挂到后台继续跑（term app）
 -- 给了 watch 就边等边看：日志出现 fail 立刻收掉，宽限期内没出现 pat 也收掉。
 function M:run(label, cmd, opts)
 	local cfg, screen = self.cfg, self.screen
 
 	opts = opts or {}
-	self.chrome:toast("启动 " .. label .. " …（退出后自动回桌面）", 4)
-	if screen.ren then screen.sdl.present(screen.ren) end
-	-- 让出 master 的空档（suspend 到子进程上屏之间）里，fbcon 会立刻把
-	-- 命令行推上主 plane：读文件开头说的「闪回命令行」。先解绑再放手。
-	fbcon.hold()
-	screen:suspend()
+	self.bgable = opts.bg and true or nil
+	local prev = self.bgable and self:bg_alive() or nil
+	local pid, watch
+
+	if prev then
+		-- 上次按「返回」把它挂后台了，还活着：别再起第二个。
+		-- VT1 上已经有 lite 在占 console，新实例的 openvt 必然失败（rc=8），
+		-- 而且它自己的退出码会被 openvt 的 rc 顶掉 —— 只把显示器交回去。
+		pid = prev.pid
+		self.chrome:toast(("切回 %s …（返回 = 放后台继续跑）"):format(label), 3)
+		if screen.ren then screen.sdl.present(screen.ren) end
+		-- bg app（lite 终端）期间绝不能停 keybd：遥控器上「返回」正是靠 keybd
+		-- 打到自动化口才有的。停了它，用户就再也回不到桌面（实测卡在 VT1）。
+		if not self.bgable then term_gate(false) end
+		screen:suspend()
+		fbcon_bind()
+		os.execute(("chvt %d >/dev/null 2>&1"):format(TERM_VT))
+	else
+		self.chrome:toast(self.bgable
+			and ("启动 " .. label .. " …（返回 = 放后台继续跑）")
+			or ("启动 " .. label .. " …（退出后自动回桌面）"), 4)
+		if screen.ren then screen.sdl.present(screen.ren) end
+		-- 让出 master 的空档（suspend 到子进程上屏之间）里，fbcon 会立刻把
+		-- 命令行推上主 plane：读文件开头说的「闪回命令行」。先解绑再放手。
+		fbcon.hold()
+		screen:suspend()
+	end
 
 	local rcfile = cfg.launch_log .. ".rc"
-	local watch = opts.watch
+	watch = opts.watch
 	-- 起播前的日志基线：这条日志是复用的（play.sh 未必清空），
 	-- 上一次的 FAIL/RENDER 行不能算这一次的，所以先记下旧内容，扫描时剥掉。
 	local baseline = watch and watch.log and scan_log(watch.log) or ""
-	-- rcfile 里落退出码：setsid 之后 shell 不再是我们等的那个子进程
-	os.remove(rcfile)
-	local full = ("setsid sh -c %s </dev/null >>%s 2>&1 & echo $!"):format(
-		shq(cmd .. "; echo $? >" .. shq(rcfile)), shq(cfg.launch_log))
-	local h = io.popen(full)
-	local pid = h and tonumber(h:read("*l") or "") or nil
-
-	if h then h:close() end
-
 	local err, killed, why
 
-	-- 外部 app 跑着的时候，"返回"只有一个含义：收掉它回桌面。
+	if not pid then
+		-- rcfile 里落退出码：setsid 之后 shell 不再是我们等的那个子进程
+		os.remove(rcfile)
+		-- bg app 期间遥控器「返回」还得能打到桌面（keybd 不许停），
+		-- deploy/lite.sh 认这个变量：置位就不停 keybd，键盘不再交还 tty。
+		local env = self.bgable and "LITE_KEEP_KEYBD=1 " or ""
+		local full = ("setsid sh -c %s </dev/null >>%s 2>&1 & echo $!"):format(
+			shq(env .. cmd .. "; echo $? >" .. shq(rcfile)), shq(cfg.launch_log))
+		local h = io.popen(full)
+
+		pid = h and tonumber(h:read("*l") or "") or nil
+		if h then h:close() end
+	end
+
+	-- 外部 app 跑着的时候，"返回"只有一个含义：收掉它回桌面（bg app 是挂后台）。
 	-- 遥控器（keybd/自动化口）在 pump 里调 M:stop()，这里置 stopped，
 	-- 等待循环随即结束，退出码/看门狗都不再当错误报。
-	self.pid, self.stopped = pid, nil
+	self.pid, self.stopped, self.detached = pid, nil, nil
 
 	local t0 = os.time()
 
@@ -156,6 +225,8 @@ function M:run(label, cmd, opts)
 			-- ping 一次。这里不伺候它，accept 队列一满，所有按键判定都会掉到兜底
 			-- shell 上——表现就是"播放中按键全没反应"。所以边等边 pump 自动化口。
 			if self.pump then pcall(self.pump) end
+			-- 按了「返回」要挂后台：进程还活着是预期的，别在这儿干等它退出。
+			if self.detached then break end
 			if not onscreen then
 				local s = scan_log(watch.log)
 
@@ -188,20 +259,35 @@ function M:run(label, cmd, opts)
 		err = ("无法启动：%s"):format(cmd)
 	end
 
+	local detached = self.detached
+
+	if detached then
+		-- 放后台：先解绑 fbcon（否则 master 空档里它把 tty1 推上主 plane），
+		-- resume 拿回显示器后再把 keybd 起回来，遥控器才继续能按键。
+		fbcon.hold()
+	end
 	local ok, rerr = screen:resume()
+	if detached then term_gate(true) end
 	-- resume 成功时桌面已拿回 master，rebind 不会真扫出命令行；
 	-- resume 失败也必须 rebind，否则命令行一直黑着。
 	fbcon.release()
 	local stopped = self.stopped
 
-	self.pid, self.stopped = nil, nil
+	self.pid, self.stopped, self.detached = nil, nil, nil
+	-- 后台句柄：活着才算（挂上去之后它自己退出 = 下次开新实例）
+	if detached and pid and alive(pid) then
+		self.bg = { pid = pid, label = label, cmd = cmd, ts = os.time() }
+	else
+		self.bg = nil
+	end
 	do
 		local lf = io.open(cfg.launch_log, "a")
 
 		if lf then
 			lf:write(("[%s] %s pid=%s %s %.0fs\n"):format(
 				os.date("%H:%M:%S"), label, tostring(pid),
-				stopped and "stopped:user"
+				detached and "detached:bg"
+					or stopped and "stopped:user"
 					or killed and ("killed:" .. tostring(why or "no-onscreen"))
 					or "exit",
 				os.time() - t0))
@@ -210,8 +296,8 @@ function M:run(label, cmd, opts)
 	end
 
 	if not ok then return false, "恢复桌面失败：" .. tostring(rerr) end
-	-- 用户按「返回」主动收掉的：算正常退出，别报成启动失败/退出码非 0
-	if stopped then return true end
+	-- 用户按「返回」主动收掉（或挂后台）的：算正常退出，别报成启动失败/退出码非 0
+	if detached or stopped then return true end
 	if err then return false, err end
 	if killed then
 		if why then
@@ -366,11 +452,12 @@ function M:open(fs, preview, item)
 	-- 两种都只是「把 kind 原样交回去」，取图/画图归 main。
 	if kind == "qr" or kind == "qr_remote" then return kind end
 	-- 直出 app：没有文件参数，起进程后等它退出，桌面自动回来（run 里已 suspend）
+	-- item.bg = true 的（lite 终端）：按「返回」挂后台继续跑，再点图标切回去
 	if item.app then
 		if not item.cmd or item.cmd == "" then
 			return nil, "没配置启动命令：" .. tostring(item.name)
 		end
-		return self:run(item.name, item.cmd) and "opened", nil
+		return self:run(item.name, item.cmd, { bg = item.bg }) and "opened", nil
 	end
 
 	if kind == "ebook" then

@@ -195,6 +195,9 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 		add_app({
 			name = "lite", kind = "term", meta = "终端",
 			app = true,
+			-- bg = true：按「返回」不是退出，是把 lite 挂到后台继续跑（VT1 上的
+			-- 会话、正在跑的任务都留着），再点这个图标切回去。见 core/launcher.lua。
+			bg = true,
 			cmd = env("DESKTOP_TERM_APP_CMD", "/root/lite.sh"),
 		})
 	end
