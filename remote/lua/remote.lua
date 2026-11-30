@@ -11,6 +11,7 @@
 --   POST /api/key   {name,count}   发键（走 keybd，跟真遥控等价）
 --   POST /api/media {action,delta} 播放器语义动作（后端翻译成白名单 mpv 命令）
 --   POST /api/send  {text,enter}   把一行字敲进 lite（TIOCSTI 注入它的 tty）
+--   GET  /api/feed  ?file=&off=    执行过程增量（lite 会话 JSONL → 事件流）
 --   GET  /shot.png                 按需截屏（app.capture → /tmp/desktop-shot.png）
 
 local cjson = require "cjson.safe"
@@ -403,8 +404,12 @@ local function do_send()
             visible = false
         end
     end
+    -- 执行过程要从「这条指令之后」开始拉：此刻最新会话的末尾位置就是游标
+    local okf, feed = pcall(require, "feed")
+    local cur = okf and feed.cursor() or { file = "", off = 0 }
     reply({ ok = true, tty = tty, via = via, lite_pid = lpid, sent = sent,
-            launched = launched, foreground = visible, active = active })
+            launched = launched, foreground = visible, active = active,
+            feed = cur })
 end
 
 -- -------------------------------------------------------------- /api/media
@@ -625,6 +630,10 @@ function M.dispatch()
     if uri == "/api/media" then
         if ngx.req.get_method() ~= "POST" then return reply({ ok = false, error = "use POST" }, 405) end
         return do_media()
+    end
+    if uri == "/api/feed" then
+        -- 只读：把 lite 的会话 JSONL 从 off 往后读成增量事件（见 feed.lua）
+        return require("feed").api(reply)
     end
     if uri == "/api/send" then
         if ngx.req.get_method() ~= "POST" then return reply({ ok = false, error = "use POST" }, 405) end

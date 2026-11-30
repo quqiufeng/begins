@@ -15,8 +15,8 @@ echo "→ $HOST:$DST"
 ssh "root@$HOST" "mkdir -p $DST/www/fonts $DST/lua $DST/conf"
 
 b64put() { # b64put 本地文件 远端路径
-	B64=$(base64 -w0 "$1")
-	ssh "root@$HOST" "echo $B64 | base64 -d > '$2'"
+	# 走 stdin 而不是 argv：字体之类的文件 base64 后能超 ARG_MAX（Argument list too long）
+	base64 -w0 "$1" | ssh "root@$HOST" "base64 -d > '$2'"
 	echo "  $2  $(ssh root@$HOST "md5sum '$2' | cut -d' ' -f1")"
 }
 
@@ -28,6 +28,7 @@ b64put "$HERE/lua/setup.lua" "$DST/lua/setup.lua"
 b64put "$HERE/lua/qr.lua" "$DST/lua/qr.lua"
 b64put "$HERE/lua/bridge.lua" "$DST/lua/bridge.lua"
 b64put "$HERE/lua/api.lua" "$DST/lua/api.lua"
+b64put "$HERE/lua/feed.lua" "$DST/lua/feed.lua"
 # 策略文件是现场可调的（改完 reload 生效），已存在就不覆盖，只补默认
 if ssh "root@$HOST" "test -f $DST/conf/bridge.policy"; then
 	echo "  $DST/conf/bridge.policy 已存在，保留"

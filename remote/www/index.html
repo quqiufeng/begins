@@ -98,10 +98,87 @@
   }
   .hist b:active{background:#274257}
 
+  /* 执行过程（lite 会话 JSONL 增量）：手机上只看「在做什么」+ 结果首行，
+     点一行展开完整输出。空的时候整块收起来，不占屏幕。 */
+  #runCard{display:none;padding:0;overflow:hidden}
+  #runCard.on{display:block}
+  .runhead{display:flex;align-items:center;gap:8px;padding:10px 12px;
+           border-bottom:1px solid var(--line);font-size:13px;color:var(--dim)}
+  .runhead .st{color:var(--acc2);font-weight:600}
+  .runhead .st.run{color:var(--acc)}
+  .runhead .st.bad{color:#ff8b8f}
+  .runhead .tm{margin-left:auto;font-variant-numeric:tabular-nums}
+  .runhead .cl{padding:2px 8px;border-radius:999px;border:1px solid #2f4256;
+               background:#1e2b38;color:var(--dim);font-size:12px}
+  #steps{max-height:46vh;overflow:auto;-webkit-overflow-scrolling:touch;
+         padding:6px 10px 10px;display:flex;flex-direction:column;gap:6px}
+  #steps .e{font-size:13px;line-height:1.4;border-radius:10px;padding:6px 9px;
+            background:#0e151c;border:1px solid #1d2833}
+  #steps .e.u{color:var(--dim);border-style:dashed}
+  #steps .e.s{background:#12281f;border-color:#1f4d3b;color:#b9f5da;white-space:pre-wrap;
+              word-break:break-word}
+  /* 回复：lite 说的话单独一块，跟「执行过程」分开——工具行是过程，
+     这句才是结果。长回复整段保留，可滚动、点一下复制。 */
+  #replyCard{display:none;padding:0;overflow:hidden}
+  #replyCard.on{display:block}
+  #replyCard .runhead .st{color:#b9f5da}
+  #replyBody{max-height:60vh;overflow:auto;-webkit-overflow-scrolling:touch;
+             padding:10px 12px 12px;font-size:14px;line-height:1.62;
+             color:#e2eef7;white-space:pre-wrap;word-break:break-word}
+  #replyBody b{color:#fff}
+  #replyBody pre{margin:8px 0;padding:9px 10px;border-radius:8px;overflow:auto;
+                 background:#0a1016;border:1px solid #1d2833;
+                 font-family:ui-monospace,Menlo,monospace;font-size:12.5px;
+                 line-height:1.5;white-space:pre}
+  #replyBody code{background:#0a1016;border:1px solid #1d2833;border-radius:5px;
+                  padding:1px 4px;font-family:ui-monospace,Menlo,monospace;font-size:12.5px}
+  #replyBody pre code{background:none;border:0;padding:0}
+  /* 思考：模型的 reasoned 过程，暗一档、引号缩进，和正文/工具行区分开 */
+  #steps .e.th{background:#0a1016;border-style:dashed;color:#8ea2b6;font-style:italic;
+               white-space:pre-wrap;word-break:break-word;font-size:12.5px}
+  #steps .e.th .lb{font-style:normal;color:var(--dim);font-size:11px;margin-right:4px}
+  /* 一行 = flex 行；展开的 <pre> 用 flex-basis:100% 换到下一行整宽（不用再套一层 div） */
+  #steps .e.c{display:flex;flex-wrap:wrap;gap:6px;align-items:baseline;
+              font-family:ui-monospace,Menlo,monospace;
+              font-size:12px;color:#cfe0f0;word-break:break-all}
+  #steps .e.c pre{flex:1 0 100%}
+  #steps .e.c .nm{color:var(--acc2);flex:0 0 auto}
+  #steps .e.c .ar{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0}
+  #steps .e.c .rs{flex:0 0 auto;color:var(--dim);font-variant-numeric:tabular-nums}
+  #steps .e.c.ok .rs{color:var(--acc)}
+  #steps .e.c.err .rs{color:#ff8b8f}
+  #steps .spin{width:9px;height:9px;border-radius:50%;flex:0 0 auto;
+               border:2px solid #2f4256;border-top-color:var(--acc);
+               animation:sp .7s linear infinite}
+  @keyframes sp{to{transform:rotate(360deg)}}
+  #steps pre{margin:6px 0 0;padding:6px 8px;border-radius:8px;background:#080d12;
+             border:1px solid #1d2833;color:#9fb2c4;font-size:11.5px;line-height:1.35;
+             max-height:96px;overflow:auto;white-space:pre-wrap;word-break:break-word;
+             display:none}
+  #steps .e.open pre{display:block}
+  #steps .e.c{cursor:pointer}
+  #steps .none{font-size:12px;color:var(--dim);text-align:center;padding:6px 0}
+
   /* 截图 */
   .shot{width:100%;border-radius:12px;border:1px solid var(--line);display:none;background:#000}
   .shot.on{display:block;cursor:zoom-in}
   .hint{font-size:12px;color:var(--dim);text-align:center;padding:2px}
+
+  /* 大图查看器：页内全屏放大，不用 window.open/新标签页
+     （iOS Safari、微信内置浏览器里 blob: 新标签常白屏或被拦） */
+  #viewer{position:fixed;inset:0;z-index:20;display:none;background:#000}
+  #viewer.on{display:block}
+  /* 用 margin:auto 居中而不是 flex-center：1:1 放大后方图能正常滚到左边/上边，不会被裁掉 */
+  #vwrap{position:absolute;inset:0;overflow:auto;-webkit-overflow-scrolling:touch;
+         overscroll-behavior:contain}
+  #vimg{display:block;margin:auto;max-width:100%;max-height:100%;width:auto;height:auto;cursor:zoom-in}
+  #vimg.one{max-width:none;max-height:none;cursor:zoom-out}
+  #vbar{position:absolute;left:0;right:0;top:0;z-index:2;display:flex;align-items:center;gap:8px;
+        padding:8px 10px;padding-top:calc(8px + env(safe-area-inset-top));
+        background:linear-gradient(#000d,#0000);font-size:13px;color:#cfe0f0}
+  #vbar .sp{margin-left:auto}
+  #vbar a,#vbar b{padding:7px 13px;border-radius:999px;border:1px solid #2f4256;
+        background:#1e2b38cc;color:#dbe7f3;text-decoration:none;font-weight:500;cursor:pointer}
 
   /* toast */
   #toast{position:fixed;left:50%;bottom:calc(22px + env(safe-area-inset-bottom));
@@ -166,15 +243,45 @@
     <div class="hist" id="hist"></div>
   </div>
 
+  <!-- 执行过程：/api/send 之后按字节偏移轮询 /api/feed，逐步长出 lite 在干什么 -->
+  <div class="card" id="runCard">
+    <div class="runhead">
+      <span class="st" id="runState">已发送</span>
+      <span class="tm" id="runTime">0.0s</span>
+      <span class="cl" id="runClear">清空</span>
+    </div>
+    <div id="steps"><div class="none">等 lite 接单…</div></div>
+  </div>
+
+  <!-- 回复：lite 最后说的那段话（来自会话 JSONL 的 assistant 正文） -->
+  <div class="card" id="replyCard">
+    <div class="runhead">
+      <span class="st" id="replyState">回复</span>
+      <span class="tm" id="replyTime"></span>
+      <span class="cl" id="replyCopy">复制</span>
+    </div>
+    <div id="replyBody"></div>
+  </div>
+
   <!-- 屏幕 -->
   <div class="row" style="grid-template-columns:repeat(2,1fr)">
     <div class="k" id="btnShot">📺 看屏幕</div>
     <div class="k ghost" id="btnLive">自动刷新：关</div>
   </div>
-  <img class="shot" id="shot" alt="屏幕" title="点图片在新标签页看大图">
-  <div class="hint" id="hint">长按方向键 / 音量键可连发（和实体遥控器一致）</div>
+  <img class="shot" id="shot" alt="屏幕" title="点图片看大图">
+  <div class="hint" id="hint">点屏幕图看大图 · 长按方向键/音量键可连发</div>
 </div>
 <div id="toast"></div>
+
+<!-- 大图查看器（点截图打开，点空白/✕ 关闭，点图切 适应/1:1） -->
+<div id="viewer">
+  <div id="vwrap"><img id="vimg" alt="屏幕大图"></div>
+  <div id="vbar">
+    <b id="vclose">✕ 关闭</b>
+    <span class="sp"></span>
+    <a id="vopen" href="#" target="_blank" rel="noopener">新标签打开</a>
+  </div>
+</div>
 
 <script>
 const $ = s => document.querySelector(s);
@@ -272,7 +379,6 @@ function stopLive() {
 let shotBlob = null;   // 最近一张原图，点开大图时复用它（不重新抓屏）
 async function grabShot() {
   const img = $('#shot');
-  img.classList.add('on');
   const r = await fetch('/shot.png?t=' + Date.now());
   const ct = r.headers.get('Content-Type') || '';
   if (!ct.startsWith('image/')) {
@@ -280,8 +386,10 @@ async function grabShot() {
     try { const j = await r.json(); msg = j.error || msg; } catch (e) {}
     toast(msg, true);
     stopLive();
+    img.classList.remove('on');
     return;
   }
+  if (!img.src) img.classList.add('on');
   shotBlob = await r.blob();
   if (img.dataset.url) URL.revokeObjectURL(img.dataset.url);
   const u = URL.createObjectURL(shotBlob);
@@ -289,18 +397,38 @@ async function grabShot() {
   img.src = u;
 }
 
-/* 点截图 → 新标签页开大图。
-   用新造的 objectURL（不是 img.src 那个），页面这边 revoke 也不会把新 tab 的图弄没。 */
-$('#shot').addEventListener('click', () => {
-  if (!shotBlob) return;
-  const url = URL.createObjectURL(shotBlob);
-  const w = window.open(url, '_blank');
-  if (!w) { toast('浏览器拦了新窗口，允许弹窗后再点', true); URL.revokeObjectURL(url); }
-});
+/* 点截图 → 页内全屏看大图（iPhone / 微信内置浏览器里 window.open(blob:) 会白屏或被拦，
+   所以不依赖新标签页；想看原图仍可用查看器右上角「新标签打开」） */
+const viewer = $('#viewer'), vimg = $('#vimg');
+let viewUrl = null;
+function openViewer() {
+  if (!shotBlob) { toast('先点「看屏幕」抓一张', true); return; }
+  if (viewUrl) URL.revokeObjectURL(viewUrl);
+  viewUrl = URL.createObjectURL(shotBlob);
+  vimg.src = viewUrl;
+  vimg.className = '';
+  $('#vopen').href = viewUrl;
+  viewer.classList.add('on');
+  document.body.style.overflow = 'hidden';
+}
+function closeViewer(fast) {
+  if (!viewer.classList.contains('on')) return;
+  viewer.classList.remove('on');
+  document.body.style.overflow = '';
+  if (fast) vimg.removeAttribute('src');
+  const u = viewUrl; viewUrl = null;
+  // 给浏览器留点时间把图读完再回收
+  setTimeout(() => { if (u) URL.revokeObjectURL(u); }, 800);
+}
+$('#shot').addEventListener('click', openViewer);
+$('#vclose').addEventListener('click', e => { e.stopPropagation(); closeViewer(true); });
+vimg.addEventListener('click', e => { e.stopPropagation(); vimg.classList.toggle('one'); });
+$('#vwrap').addEventListener('click', e => { if (e.target.id === 'vwrap') closeViewer(true); });
+
 $('#btnShot').addEventListener('click', async () => {
   $('#hint').textContent = '抓屏中…';
   await grabShot();
-  $('#hint').textContent = '长按方向键 / 音量键可连发（和实体遥控器一致）';
+  $('#hint').textContent = '点屏幕图看大图 · 长按方向键/音量键可连发';
 });
 $('#btnLive').addEventListener('click', () => {
   if (liveTimer) {
@@ -328,6 +456,229 @@ function renderHist() {
   });
 }
 
+/* ---------- 执行过程 ---------- */
+/* 数据源是 lite 自己的会话 JSONL（服务端 feed.lua 按字节偏移读成事件）。
+   指令一发出就从「发送那一刻的文件末尾」开始轮询，所以只显示这一条指令的过程。 */
+const feed = {file:'', off:0, timer:null, t0:0, done:0};
+const callAt = new Map();       // tool_call id → 到达时刻，用来自算每步耗时
+
+function runState(txt, cls) {
+  const el = $('#runState');
+  el.textContent = txt;
+  el.className = 'st' + (cls ? ' ' + cls : '');
+}
+function runTick() {
+  if (!feed.timer) return;
+  $('#runTime').textContent = ((Date.now() - feed.t0) / 1000).toFixed(1) + 's';
+}
+function addStep(node) {
+  const box = $('#steps');
+  const none = box.querySelector('.none');
+  if (none) none.remove();
+  box.appendChild(node);
+  while (box.children.length > 60) box.removeChild(box.firstChild);
+  box.scrollTop = box.scrollHeight;
+}
+function el(cls, html) {
+  const d = document.createElement('div');
+  d.className = cls;
+  if (html != null) d.innerHTML = html;
+  return d;
+}
+const esc = s => String(s == null ? '' : s)
+  .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+
+// 极简 markdown：只认代码块 / 行内代码 / 粗体。
+// 先 esc 再替换，所以回复里的尖括号、脚本标签都只是文本，不会当 HTML 执行。
+function md(src) {
+  const blocks = [];
+  let s = esc(src).replace(/\r/g, '');
+  s = s.replace(/```[a-zA-Z0-9_+.#-]*\n([\s\S]*?)```/g, (m, code) => {
+    blocks.push(code.replace(/\n+$/, ''));
+    return '\u0000' + (blocks.length - 1) + '\u0000';
+  });
+  s = s.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>');
+  s = s.replace(/\u0000(\d+)\u0000/g, (m, i) => '<pre><code>' + blocks[+i] + '</code></pre>');
+  return s;
+}
+
+let replyText = '';
+function drawReply(text) {
+  if (!text) return;
+  const body = $('#replyBody');
+  // 一轮里可能有多段 assistant 正文（一句话 + 后续补充），按段累加，别互相覆盖
+  replyText = replyText ? (replyText + '\n\n' + text) : text;
+  body.innerHTML = md(replyText);
+  $('#replyCard').classList.add('on');
+  $('#replyState').textContent = '回复';
+  $('#replyTime').textContent = ((Date.now() - feed.t0) / 1000).toFixed(1) + 's';
+  body.scrollTop = body.scrollHeight;
+  if (feed.done) runState('完成', '');
+}
+
+function drawEvent(ev) {
+  if (ev.t === 'user') {
+    addStep(el('e u', '▶ ' + esc(ev.m)));
+  } else if (ev.t === 'call') {
+    callAt.set(ev.id, Date.now());
+    const d = el('e c');
+    d.dataset.id = ev.id;
+    d.innerHTML = '<span class="spin"></span><span class="nm">' + esc(ev.name)
+      + '</span><span class="ar">' + esc(ev.arg || '') + '</span><span class="rs"></span>';
+    addStep(d);
+  } else if (ev.t === 'ret') {
+    const d = $('#steps').querySelector('.e.c[data-id="' + ev.id + '"]');
+    const ms = callAt.get(ev.id);
+    callAt.delete(ev.id);
+    const dt = ms ? ((Date.now() - ms) / 1000).toFixed(1) + 's' : '';
+    if (!d) {                        // 没抓到 call 行（比如正好跨轮询边界）
+      const n = el('e c ' + (ev.ok ? 'ok' : 'err'));
+      n.innerHTML = '<span class="nm">结果</span><span class="ar"></span>'
+        + '<span class="rs">' + dt + '</span>';
+      n.dataset.id = ev.id;
+      if (ev.m) {
+        const p = document.createElement('pre');
+        p.textContent = ev.m;
+        n.appendChild(p);
+      }
+      addStep(n);
+      return;
+    }
+    d.classList.remove('c');
+    d.classList.add('c', ev.ok ? 'ok' : 'err');   // 保留 .e.c 的布局，只换颜色
+    const sp = d.querySelector('.spin');
+    if (sp) sp.replaceWith(document.createTextNode(ev.ok ? '✓' : '✗'));
+    d.querySelector('.rs').textContent = dt;
+    if (ev.m) {
+      const p = document.createElement('pre');
+      p.textContent = ev.m;
+      d.appendChild(p);
+      d.title = '点一下展开/收起输出';
+    }
+    $('#steps').scrollTop = $('#steps').scrollHeight;
+  } else if (ev.t === 'say') {
+    drawReply(ev.m || '');
+  } else if (ev.t === 'done') {
+    feed.done = Date.now();
+    runState('完成', '');
+    $('#runTime').textContent = ((feed.done - feed.t0) / 1000).toFixed(1) + 's';
+  }
+}
+
+// 思考流：一次轮询里可能和工具事件交替到达，所以用一个「当前思考块」累加，
+// think_end（模型想完了 / 开始说正文）才封口，下一段思考再开新块。
+let thinkEl = null, thinkLive = false;
+
+function drawThink(text, live) {
+  if (!thinkEl) {
+    thinkEl = el('e th');
+    thinkEl.innerHTML = '<span class="lb">思考</span><span class="tx"></span>';
+    addStep(thinkEl);
+  }
+  const tx = thinkEl.querySelector('.tx');
+  tx.textContent += text;                 // textContent：思考里的尖括号/代码不当 HTML
+  if (live && !thinkLive) {
+    thinkLive = true;
+    thinkEl.querySelector('.lb').textContent = '思考中';
+  }
+  $('#steps').scrollTop = $('#steps').scrollHeight;
+}
+
+function endThink() {
+  if (!thinkEl) return;
+  thinkEl.querySelector('.lb').textContent = '思考';
+  thinkEl = null; thinkLive = false;
+}
+
+async function pollFeed() {
+  if (!feed.timer) return;
+  let j = null;
+  let q = '/api/feed?file=' + encodeURIComponent(feed.file) + '&off=' + feed.off;
+  if (feed.t_off !== undefined) q += '&t_off=' + feed.t_off;   // 首次不给：服务端从末尾起
+  try { j = await api(q); }
+  catch (e) { return; }
+  if (!feed.timer) return;
+  if (!(j && j.ok)) return;
+  // 会话文件换了（lite 重启/新建会话）：切到新文件从头读
+  if (j.newest && feed.file && j.newest !== feed.file) {
+    feed.file = j.newest;
+    feed.off = 0;
+    return;
+  }
+  if (j.file) feed.file = j.file;
+  feed.off = j.off || 0;
+  // 服务端已保证是数组；但缓存/旧版服务端可能给 {}（空 Lua 表编出来的），
+  // 那样 .forEach 直接抛 TypeError，后面的状态机全跳过 —— 这里兜一层。
+  const arr = x => Array.isArray(x) ? x : [];
+  const evs = arr(j.events);
+  evs.forEach(drawEvent);
+  // 思考事件：先出思考再出工具行，因为它就是那一步的由来
+  if (j.t_off !== undefined) feed.t_off = j.t_off;
+  arr(j.t_events).forEach(e => {
+    if (e.t === 'think') drawThink(e.m || '', true);
+    else if (e.t === 'think_end') endThink();
+  });
+  if (!feed.done && evs.some(e => e.t === 'call' || e.t === 'ret')) runState('执行中', 'run');
+  if (feed.done) feed.idle = 0;
+}
+
+function startFeed(cur) {
+  stopFeed();
+  $('#steps').textContent = '';
+  const n = el('div', null);
+  n.className = 'none';
+  n.textContent = '等 lite 接单…';
+  $('#steps').appendChild(n);
+  callAt.clear();
+  feed.file = (cur && cur.file) || '';
+  feed.off  = (cur && cur.off) || 0;
+  // t_off 不给值（undefined → 不发参数）：服务端就当「从此刻开始」，不重播历史思考
+  feed.t_off = undefined;
+  thinkEl = null; thinkLive = false;
+  feed.done = 0;
+  feed.idle = 0;
+  feed.t0 = Date.now();
+  replyText = '';
+  $('#replyBody').innerHTML = '';
+  $('#replyTime').textContent = '';
+  $('#replyCard').classList.remove('on');
+  $('#runCard').classList.add('on');
+  runState('已发送', 'run');
+  $('#runTime').textContent = '0.0s';
+  feed.timer = setInterval(async () => {
+    await pollFeed();
+    runTick();
+    // 收尾：说完了（done）等 4s 没动静，或总时长超 3 分钟就停轮询
+    if (feed.done && Date.now() - feed.done > 4000) stopFeed();
+    if (Date.now() - feed.t0 > 180000) stopFeed(true);
+  }, 1000);
+  pollFeed();
+}
+function stopFeed(keepState) {
+  if (feed.timer) { clearInterval(feed.timer); feed.timer = null; }
+  if (!keepState && !feed.done) runState(feed.off ? '结束' : '无响应', '');
+}
+
+$('#replyCopy').addEventListener('click', async e => {
+  e.stopPropagation();
+  if (!replyText) { toast('还没有回复'); return; }
+  try {
+    if (navigator.clipboard && window.isSecureContext) await navigator.clipboard.writeText(replyText);
+    else {
+      const ta = document.createElement('textarea');
+      ta.value = replyText; ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove();
+    }
+    toast('已复制回复');
+  } catch (err) { toast('复制失败', true); }
+});
+$('#runClear').addEventListener('click', e => { e.stopPropagation(); stopFeed(); $('#runCard').classList.remove('on'); });
+$('#steps').addEventListener('click', e => {
+  const p = e.target.closest('.e.c');
+  if (p && p.querySelector('pre')) p.classList.toggle('open');
+});
+
 async function sendCmd() {
   const inp = $('#cmd');
   const text = inp.value.trim();
@@ -341,6 +692,8 @@ async function sendCmd() {
   inp.value = '';
   toast(j.foreground === false ? ('已送入 ' + j.tty + '（当前前台是 ' + j.active + '）')
                               : ('已发送 ' + j.sent + ' 字节'));
+  // 从发送那一刻的会话末尾开始拉执行过程
+  startFeed(j.feed);
 }
 
 $('#btnSend').addEventListener('click', sendCmd);
@@ -354,6 +707,11 @@ document.querySelectorAll('[data-key]').forEach(bindHold);
 // 空格键在电脑上也可用
 document.addEventListener('keydown', e => {
   if (e.target.tagName === 'INPUT') return;   // 别在输入框里打字时发键
+  // 大图开着时，Esc/方向键别漏到盒子上
+  if ($('#viewer').classList.contains('on')) {
+    if (e.key === 'Escape') { e.preventDefault(); closeViewer(true); }
+    return;
+  }
   const m = {ArrowUp:'UP',ArrowDown:'DOWN',ArrowLeft:'LEFT',ArrowRight:'RIGHT',
              Enter:'OK',Escape:'BACK',' ':'SPACE'};
   if (m[e.key]) { e.preventDefault(); sendKey(m[e.key]); }
