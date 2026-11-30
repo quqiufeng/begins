@@ -479,3 +479,37 @@ end)
 
 mp.register_event("playback-restart", draw)
 mp.add_periodic_timer(0.5, draw)
+
+-- ---- 卡死看门狗：time-pos 连续 8 秒不前进就强制下一首（2026-11-30 加）----
+-- 主因（panfrost 在 1440p 渲染 showfreqs 支路 JOB_BUS_FAULT → GPU 挂住 → 音频被
+-- asplit 拖慢，time-pos 0.3~0.7x 甚至倒退）已在 music.sh 用 --gpu-dumb-mode=yes 修掉；
+-- 这里兜坏文件/断流/NAS 卡顿：真停了就跳过去并记一行日志，不至于整晚钉在一首上。
+local SKIP_LOG = os.getenv("MUSIC_SKIP_LOG") or "/tmp/music-skip.log"
+local wd = { tp = nil, at = os.time() }
+-- 换曲/往回拖都必须把基准清零：新曲 time-pos 从 0 重来，不清就会被当成「原地不动」
+-- 而误跳下一首（2026-11-30 实测踩过：切到《花海》4 秒就被看门狗踢掉）。
+mp.register_event("file-loaded", function() wd.tp, wd.at = nil, os.time() end)
+mp.observe_property("time-pos", "number", function(_, tp)
+  if tp and wd.tp and tp < wd.tp - 0.5 then wd.tp, wd.at = tp, os.time() end   -- 往回 seek
+end)
+mp.add_periodic_timer(2, function()
+  local now = os.time()
+  if mp.get_property_native("pause") or mp.get_property_native("idle-active") then
+    wd.tp, wd.at = nil, now
+    return
+  end
+  local tp = mp.get_property_number("time-pos")
+  if not tp then wd.at = now; return end
+  if wd.tp == nil or tp > wd.tp + 0.4 then
+    wd.tp, wd.at = tp, now
+    return
+  end
+  if now - wd.at >= 8 then
+    local t = mp.get_property("media-title") or "?"
+    local f = io.open(SKIP_LOG, "a")
+    if f then f:write(os.date("%F %T"), "\t", t, "\tpos=", tostring(tp), "\n"); f:close() end
+    mp.osd_message("卡住 8 秒，跳过：" .. t, 2)
+    wd.tp, wd.at = nil, now
+    mp.commandv("playlist-next", "force")
+  end
+end)
