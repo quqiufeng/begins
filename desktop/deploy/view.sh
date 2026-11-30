@@ -78,6 +78,14 @@ cleanup() {
 	if [ -w "$VTCON" ] && [ "$(cat "$VTCON" 2>/dev/null)" != 0 ]; then
 		echo 0 > "$VTCON" 2>/dev/null && say "fbcon 已解绑（交还给桌面）"
 	fi
+	# 兜底：桌面进程没在跑（崩了、或被人在外面 systemctl stop 过）时，
+	# 解绑 fbcon 只会把一屏命令行留在 VT1 上，用户看不到桌面。
+	# 这里自己把它拉起来，免得"退出 vim 回不到桌面、得跑一趟 ssh"。
+	if command -v systemctl >/dev/null 2>&1 &&
+		! systemctl is-active --quiet desktop 2>/dev/null; then
+		say "desktop 没在运行，拉起它"
+		systemctl start desktop 2>/dev/null
+	fi
 	keybd_on
 	exit $rc
 }
@@ -98,7 +106,13 @@ VIMOPTS="-R -n"
 # 再起 vim（fbterm 的 terminfo 是 256 色），配色才和 ssh 里看到的一致。
 #
 # 下面这些引号是故意留给内层 sh 二次解析的，别"顺手"去掉
-VIMCMDS="-c \"set ttimeout ttimeoutlen=30 nomore\" -c \"nnoremap <Esc> :qa!<CR>\""
+# 方向键：左/上 = 往上 20 行，右/下 = 往下 20 行。遥控器一次一格的语义
+# 在 2560 宽的 fbterm 里太磨人，一屏 50 行，20 行约等于小半屏翻页。
+# 用 :map 的 | 分隔（rhs 里不能写 |，这里 rhs 只有 20j/20k，安全）。
+VIMCMDS="-c \"set ttimeout ttimeoutlen=30 nomore\""
+VIMCMDS="$VIMCMDS -c \"nnoremap <Esc> :qa!<CR>\""
+VIMCMDS="$VIMCMDS -c \"nnoremap <Left> 20k|nnoremap <Up> 20k|nnoremap <Right> 20j|nnoremap <Down> 20j\""
+VIMCMDS="$VIMCMDS -c \"xnoremap <Left> 20k|xnoremap <Up> 20k|xnoremap <Right> 20j|xnoremap <Down> 20j\""
 unset VIMINIT
 
 # ---- 桌面已 suspend，fbcon 还绑在 0 上；绑回去 tty 才有画面 --------------
