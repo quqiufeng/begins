@@ -1,0 +1,9 @@
+# kbuild 产物
+*.o
+*.ko
+*.mod
+*.mod.c
+modules.order
+Module.symvers
+.*.o.cmd
+.tmp_versions/
