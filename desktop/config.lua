@@ -163,6 +163,10 @@ M.reader_script = env("DESKTOP_READER_SCRIPT", "")   -- 整条命令模板，%s 
 M.play_cmd = env("DESKTOP_PLAY_CMD", "/root/play.sh")
 M.play_script = env("DESKTOP_PLAY_SCRIPT", "")
 
+-- 脚本/源码/配置：桌面上用 vim 打开（view.sh 负责 VT 切换、Vim 退出把屏幕交回桌面）。
+M.view_cmd = env("DESKTOP_VIEW_CMD", "/root/view.sh")
+M.view_script = env("DESKTOP_VIEW_SCRIPT", "")   -- 整条命令模板，%s = 文件
+
 -- 音乐（纯音频）必须单开一条路。play.sh 是 V4L2 硬解视频链：mp3/flac/wav
 -- 里没有视频流，喂进去只会 "没有视频流" 秒退，用户看到的就是「音乐格式不支持」。
 -- vlc 优先（用户点名要的），没装就退回盒子自带的 mpv，两边都只是"纯音频出声"。
@@ -321,6 +325,18 @@ local KIND = {
 		jpg = true, jpeg = true, png = true, bmp = true, gif = true,
 		webp = true, tif = true, tiff = true,
 	},
+	-- 脚本 / 源码 / 配置：交给 vim 看（只读，不是编辑器入口）。
+	-- 注意别加 txt/md：那是 ebook，归阅读器。
+	text = {
+		sh = true, bash = true, zsh = true, py = true, lua = true,
+		c = true, h = true, cc = true, cpp = true, hpp = true, js = true,
+		ts = true, json = true, go = true, rs = true, java = true,
+		sql = true, conf = true, cfg = true, ini = true, toml = true,
+		yaml = true, yml = true, service = true, socket = true, timer = true,
+		env = true, mk = true, cmake = true, patch = true, diff = true,
+		css = true, html = true, htm = true, xml = true, desktop = true,
+		rules = true, vim = true, cs = true, php = true, rb = true,
+	},
 }
 
 M.KIND = KIND
@@ -344,7 +360,7 @@ end
 -- 类别 → 人类可读 / 图标色
 M.KIND_LABEL = {
 	dir = "文件夹", ebook = "电子书", video = "视频",
-	audio = "音频", image = "图片", other = "文件",
+	audio = "音频", image = "图片", other = "文件", text = "脚本",
 	-- 首页 fixture：底部状态栏用它代替「文件」
 	nas = "网络存储", host = "本机", browser = "浏览器", wechat = "微信",
 }
