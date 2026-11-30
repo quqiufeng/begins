@@ -62,7 +62,13 @@ fi
 
 # ---- 2) 起 mpv：DRM 直出 + USB 出声 ----
 # 频谱：音频流 asplit 出视觉支路 → showfreqs 画 640x360 → 屏幕放大到 1440p
-LAVFI='[aid1]asplit[ao][vv];[vv]showfreqs=s=640x360:mode=bar:ascale=log:fscale=log,format=yuv420p,fps=6[vo]'
+#
+# 这里**不能**加 fps=6（曾经加过）：showfreqs 出来的视频支路一旦套上 fps 滤镜，
+# 音频 EOF 之后 fps 滤镜还在按固定帧率吐帧，视频支路的 EOF 永远不到 ——
+# mpv 认为这一首还没播完，playlist 就停在那里（表现：播完一首就不动了，
+# time-pos 甚至越过 duration 一直涨），--loop-playlist=inf 完全不起作用。
+# 去掉 fps 滤镜后视频支路随音频一起 EOF，mpv 正常进下一首。实测 25fps、CPU 无差别。
+LAVFI='[aid1]asplit[ao][vv];[vv]showfreqs=s=640x360:mode=bar:ascale=log:fscale=log,format=yuv420p[vo]'
 
 AUTH=""
 if [ -n "${WEBDAV_USER:-}" ]; then
