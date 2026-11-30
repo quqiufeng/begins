@@ -212,6 +212,19 @@ local function resolve(force)
 	return nil, "none"
 end
 
+-- state 用这个：有旧结果就直接用，不为一条"现在前台是谁"的展示去探测。
+-- H5/nginx 每秒轮询一次 state，缓存（focus_ttl=800ms）一过期就整表探测一遍
+-- （desktop.detect 一次 30–100ms），单线程主循环被这几十毫秒拖住 → 按键排队。
+-- 显示陈旧 1s 无所谓；按键路径仍然走 resolve()，焦点判错的风险不受影响。
+local STATE_TTL = 3000   -- state 用的陈旧度上限（按键路径仍是 focus_ttl=800ms）
+local function resolve_cached()
+	local now = evdev.now_ms()
+
+	if forced then return resolve(false) end
+	if cache.at > 0 and now - cache.at < STATE_TTL then return cache.app, cache.info end
+	return resolve(false)
+end
+
 -- —— 动作执行 ——
 -- luajit 必须是绝对路径：systemd 的 PATH 里没有 /opt/reader/bin，裸 `luajit`
 -- 会 sh: luajit: not found → rc=127 → 每个动作都 FAILED（表现为遥控器完全没反应）。
@@ -571,7 +584,7 @@ local running = true
 -- 每秒都在问 state，这 800ms 全卡在单线程主循环里，按键就被推到 1–3s。
 -- app 列表只是诊断信息，只有 cmd=apps 才值得付这笔钱。
 local function ctl_state(light)
-	local app, why = resolve(false)
+	local app, why = resolve_cached()
 	local list
 
 	if not light then

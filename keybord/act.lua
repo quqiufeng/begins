@@ -15,7 +15,16 @@ local ROOT = os.getenv("KEYBD_ROOT") or "/opt/keybord"
 local argv = arg or {}
 local args = {}
 
-for i = 1, #argv do args[#args + 1] = argv[i] end
+-- 从 0 开始收：`luajit -e '…' A B`（keybd DISPATCH=exec 就是这么调的）时 A 落在
+-- arg[0]，原来从 1 收会把 app 名吞掉 —— act.lua 于是以为"只给了动作"，走 auto
+-- 分支把所有 app 的 detect 跑一遍（desktop 一次 ~150ms），遥控器每个键白等这 150ms。
+-- 直跑 `luajit act.lua …` 时 arg[0] 是脚本名，按 .lua 结尾跳过（同 keys/base.lua）。
+for i = 0, #argv do
+	local v = argv[i]
+	local skip = (i == 0 and v or ""):match("%.lua$") ~= nil
+
+	if v and v ~= "" and not skip then args[#args + 1] = v end
+end
 
 local function usage()
 	print([[
