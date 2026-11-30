@@ -214,7 +214,7 @@ L2  Linux 驱动（原样编入）     ← 复用，不改
 ## 目录
 
 ```
-src/linux-7.2.12/   裁剪中的内核树（真正的工作面，本地，不入库）
+src/linux-7.2.12/   ~~裁剪中的内核树~~（本地，不入库；2026-11-30 已删，按 x98h.md §9.0 从 NAS 取回）
 src-archive/        源码快照 tar.zst（两份：hwreal 68.9 MB / sandy-dbg2 77.2 MB，入库，解包即用）
 build/              构建产物与日志
 desktop/            **自研桌面**（LuaJIT + SDL2/kmsdrm）：文件网格、NAS、预览、开 app、自动化口、常驻兜底

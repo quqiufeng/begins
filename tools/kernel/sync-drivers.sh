@@ -17,7 +17,8 @@
 
 set -euo pipefail
 
-KDIR=${KDIR:-/home/quqiufeng/kernel/src/linux-7.2.12}
+source "$(dirname "$(readlink -f "$0")")/../lib/kernel-src.sh"
+KDIR=${KDIR:-$(kernel_src_dir) || exit 2}
 MODULES=("nvidia 595.99.02" "gpu-unlock 1.0.0" "v4l2loopback 0.12.7")
 CHECK=0
 INITRAMFS=1

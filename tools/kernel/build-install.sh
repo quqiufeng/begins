@@ -8,7 +8,8 @@
 #   JOBS=8 tools/kernel/build-install.sh     # 指定并行度（默认 nproc）
 set -euo pipefail
 
-KDIR=${KDIR:-/home/quqiufeng/kernel/src/linux-7.2.12}
+source "$(dirname "$(readlink -f "$0")")/../lib/kernel-src.sh"
+KDIR=${KDIR:-$(kernel_src_dir) || exit 2}
 JOBS=${JOBS:-$(nproc)}
 CLEAN=0
 [ "${1:-}" = "--clean" ] && CLEAN=1
