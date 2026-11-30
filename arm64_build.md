@@ -366,6 +366,43 @@ ssh $BOX 'wc -c /root/.vimrc; ls /root/.vim/bundle | wc -l; \
 不需要额外装主题；`vimrc` 里 `silent! colorscheme oceandeep` 找不到也不会崩，
 但**看不出来错了**，所以要么查 `:colo`，要么按上面 `ls colors/` 确认。
 
+#### ⑤ ctags（taglist 的硬依赖，要单独装）
+
+`vimrc` 第 14 行 `Plugin 'vim-scripts/taglist.vim'`，第 127 行 `map <C-f> :TlistToggle<CR>`。
+taglist 只是**调用** ctags，不含 ctags 本体：X98H 原本一个都没有
+（`ctags` / `exctags` / `exuberant-ctags` 全 `none`，`dpkg -l` 里也没有包），
+所以 `<C-f>` 按下去只会报错。vim 本体同理，用发行版自带的（9.1），不编译。
+
+```bash
+ssh $BOX 'DEBIAN_FRONTEND=noninteractive apt-get install -y universal-ctags'
+```
+
+装的是 **universal-ctags 5.9.20210829.0-2**（arm64，仓库里候选就这一个新版本；
+另一个 `exuberant-ctags 1:5.9~svn20110310` 是十年前的，别装）。
+deb 会通过 `update-alternatives` 把 `ctags` / `etags` 两个名字都指到
+`/usr/bin/ctags-universal`，所以 taglist 那个 `if executable('ctags')` 分支直接命中，
+**不用改 `Tlist_Ctags_Cmd`**（实测 `Tlist_Ctags_Cmd` = `ctags`、`executable()` = 1）。
+
+验收（都要 pty，理由见坑位表）：
+
+```bash
+# ① 跳转：仓库里任取一个符号
+ssh $BOX 'cd /opt/reader && ctags -R --languages=Lua lua && wc -l tags'
+
+# ② 在真终端里查 taglist 认没认出来（-Es 查不到，会假阴性）
+ssh $BOX 'printf "%s\n" "call writefile([\"cmd=\" . Tlist_Ctags_Cmd, \"exe=\" . executable(Tlist_Ctags_Cmd), \"tog=\" . exists(\":TlistToggle\")], \"/tmp/tl.txt\")" "qa!" > /tmp/tl.vim;
+  script -qc "vim -c \"source /tmp/tl.vim\" lua/ffi/sdl2.lua" /dev/null >/dev/null 2>&1; cat /tmp/tl.txt'
+```
+
+实测：`ctags -R --languages=Lua lua` 0.68 s 出 **502** 行 tags；
+`vim -t "M.capture"` 跳到 `lua/ffi/sdl2.lua` 第 364 行；
+taglist 输出 `cmd=ctags exe=1 tog=2`，`TlistOpen` 后 `wins=2 &ft=taglist`，
+窗口里列出 `function → floor/trim/M.inline/classify/M.paginate/…`（md.lua 468 行）。
+
+生成的 `tags` 是**按目录**的，改了代码要重新 `ctags -R` 才会更新；
+仓库里不存 `tags`（`.gitignore` 管，不进包），实测完记得删掉
+（`rm -f /opt/reader/tags`），否则会跟着下一次部署混进 commit。
+
 #### 坑位
 
 | 现象 | 原因 | 处置 |
@@ -375,6 +412,9 @@ ssh $BOX 'wc -c /root/.vimrc; ls /root/.vim/bundle | wc -l; \
 | 配置看着没生效 | 落成了 `~/vimrc` 而不是 `~/.vimrc` | 改名，见 ③ |
 | `tar: zstd: not found` | 盒子只有 gzip/xz | 用 `gzip`，别用 `zstd` 或 `tar --zstd` |
 | `set guifont` 无效 | 纯终端 vim 不认 `guifont`（那是 gvim 的） | 正常现象，字体靠终端/控制台设，盒子上没有 gvim |
+| `vim -Es` 里 `TlistToggle`/`NERDTree` 都不存在，`Tlist_Ctags_Cmd` 报 `E121` | Ex 模式**不加载插件**，vimrc 只跑到 `&rtp` 这类早期设置 | 验插件必须给 pty：`script -qc "vim -c '…' file" /dev/null`；`-Es` 只适合验 `&rtp` / `&opt` |
+| `<C-f>` 报 ctags 相关错、`TlistOpen` 空窗口 | ctags 没装（taglist 不自带） | 见 ⑤，`apt-get install -y universal-ctags` |
+| taglist 窗口列不出 Lua 符号 | 老版本 ctags 不认 Lua | universal-ctags 5.9 原生支持 Lua（实测 md.lua 列出 20+ 函数） |
 
 ---
 
