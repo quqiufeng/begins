@@ -197,6 +197,9 @@ function M:state()
 		screen = {
 			app = app, file = file,
 			busy = self.launcher:busy() and true or false,
+			-- 挂到后台还活着的 term app（lite 终端）：按键「返回」是放后台不是退出
+			bg = (self.launcher.bg_alive and self.launcher:bg_alive())
+				and true or false,
 			since = lo and lo.ts or nil,
 		},
 		media = media,

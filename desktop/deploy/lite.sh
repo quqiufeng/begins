@@ -30,14 +30,19 @@ say() { echo "[lite.sh $(date +%H:%M:%S)] $*"; }
 [ -x "$LITE" ] || { echo "[lite.sh] 找不到 $LITE"; exit 1; }
 
 # ---- keybd：进出各管一次 -------------------------------------------------
+# 桌面把 lite 当「可按返回挂后台」的 app 起时会导 LITE_KEEP_KEYBD=1：
+# 那时候遥控器上的「返回」还得打到桌面自动化口（见 desktop/core/launcher.lua），
+# keybd 一旦停掉就再也回不到桌面了 —— 所以这个开关置位就整套都不动它。
 kb=no
+KEEP_KBD=${LITE_KEEP_KEYBD:-}
 keybd_off() {
+	[ -n "$KEEP_KBD" ] && { say "保留 keybd（返回键要回桌面）"; return 0; }
 	systemctl is-active --quiet keybd || { kb=yes; return 0; }  # 别人停的，退出时我们负责拉起
 	# keybd 停掉才放得开 evdev 独占；起不动也只是少个遥控，不拦着进命令行
 	if systemctl stop keybd; then kb=yes; say "keybd 已停（键盘交还 tty）"
 	else say "提示：keybd 停不下来，键盘可能还是被它独占"; fi
 }
-keybd_on() { [ "$kb" = yes ] && systemctl start keybd && say "keybd 已恢复"; }
+keybd_on() { [ "$kb" = yes ] && systemctl start keybd && say "keybd 已恢复"; return 0; }
 
 cleanup() {
 	local rc=$?
