@@ -34,8 +34,8 @@ function M:apply()
 
     local style_changed = font_changed or line_changed or margin_changed
     if R.total > 0 then
-        if R.is_txt then
-            R:build_txt(R.book)
+        if R.is_txt or R.is_md then
+            if R.is_md then R:build_md(R.book) else R:build_txt(R.book) end
             R.page = math.max(0, math.min(R.total - 1, R.page))
             v.load_page(R.page)
         elseif R.reflow and style_changed then

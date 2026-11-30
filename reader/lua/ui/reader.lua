@@ -226,6 +226,34 @@ function M:build_txt(path)
     return true
 end
 
+MD_EXTS = {
+    md = true, markdown = true, mdown = true, mkd = true,
+    mdwn = true, mdtxt = true, mdtext = true, mkdn = true,
+}
+
+function M.is_md_path(path)
+    local ext = tostring(path or ""):match("%.([%w]+)$")
+    return ext and MD_EXTS[ext:lower()] or false
+end
+
+function M:build_md(path)
+    local ctx = self.ctx
+    local settings = ctx.settings
+    local S = ctx.S
+    local pgs, tot, heads, err = ctx.mdmod.paginate(path, {
+        ttf = ctx.ttf, font_regular = ctx.font_regular, font_bold = ctx.font_bold,
+        width = ctx.get_w(), height = ctx.get_h(), top = S(96), bottom = S(80),
+        margin = S(settings.margin), font_size = S(settings.font_size),
+        line_factor = settings.line_factor, utf8_chars = ctx.utf8_chars,
+        S = S, settings = settings,
+    })
+    if not pgs then return false, err end
+    self.pages = pgs
+    self.total = tot
+    self.heads = heads
+    return true
+end
+
 -- 分章模式下章节切换要现场解析 XHTML（大章节 100~200ms），
 -- 这是连续翻页里最刺眼的停顿。空闲时提前把下一章的文档句柄打开，
 -- 到章末只需要接管句柄，省掉解析开销。
@@ -354,6 +382,7 @@ function M:open_book(path, start_page)
     prof_mark("detect")
     self.fmt = fmt
     self.is_txt = fmt == 5
+    self.is_md = M.is_md_path(path)
     v.reflow = fmt == 2 or fmt == 3 or fmt == 4
 
     local name = path:match("([^/]+)$") or path
@@ -362,7 +391,10 @@ function M:open_book(path, start_page)
     v.zoom = 1.0
     v.pan_x = 0
 
-    if self.is_txt then
+    if self.is_md then
+        local ok, err = self:build_md(path)
+        if not ok then return false, err end
+    elseif self.is_txt then
         local ok, err = self:build_txt(path)
         if not ok then return false, err end
     elseif v.reflow then
