@@ -397,6 +397,22 @@ function M:open_audio(item)
 	return self:run("音乐", cmd)
 end
 
+-- 脚本 / 源码 / 配置：交给 vim 看。view.sh 自己处理「VT 上跑 vim」和
+-- 退出后把屏幕还给桌面（它和 lite.sh 一样要停 keybd、绑 fbcon），
+-- 所以这里只负责起进程、等它退出，不起看门狗（vim 没有上屏判据行）。
+function M:open_text(item)
+	local cfg = self.cfg
+
+	if cfg.view_script ~= "" then
+		return self:run("Vim", apply_template(cfg.view_script, item.path))
+	end
+	local f = io.open(cfg.view_cmd, "r")
+
+	if not f then return nil, "没找到 vim 启动脚本：" .. tostring(cfg.view_cmd) end
+	f:close()
+	return self:run("Vim", ("%s %s"):format(shq(cfg.view_cmd), shq(item.path)))
+end
+
 function M:open_media(item)
 	local cfg = self.cfg
 	local cmd
@@ -476,6 +492,11 @@ function M:open(fs, preview, item)
 			return nil, "没找到播放器：" .. tostring(self.cfg.play_cmd)
 		end
 		return self:open_media(item) and "opened", nil
+	elseif kind == "text" then
+		local ok, err = self:open_text(item)
+
+		if err then return nil, err end
+		return ok and "opened", nil
 	elseif kind == "image" then
 		-- 播放列表里是 NAS 上的 dav 路径，解码器只认本地文件：
 		-- 把 stage 注入预览器，翻到哪张就下哪张（同大小复用缓存）。
