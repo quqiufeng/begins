@@ -44,15 +44,9 @@ M.map = {
 
 function M.repeatable(action) return action == "noop" end
 
-local function up(pat)
-	local p = io.popen("pgrep -x " .. pat .. " 2>/dev/null")
-
-	if not p then return false end
-	local out = p:read("*a")
-
-	p:close()
-	return out ~= nil and out ~= ""
-end
+-- pgrep 一次 330–440ms，而 detect 在每键的 resolve() 路径上 → 扫 /proc（~5ms）
+local proc = require("proc")
+local function up(pat) return proc.comm(pat) end
 
 -- 当前活动页面 url。盒子没装 cjson，按条目切一下手解。
 local function cur_url()

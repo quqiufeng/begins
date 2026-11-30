@@ -32,6 +32,7 @@ local ffi = require("ffi")
 local evdev = require("evdev")
 local sock = require("sock")
 local keynames = require("keynames")
+local proc = require("proc")
 
 local function num(v, d)
 	local n = tonumber(v)
@@ -311,13 +312,12 @@ local function external_up()
 	vkbd_ensure()
 	if now - EXT.at < 1000 then return EXT.up end
 	EXT.at = now
-	local p = io.popen("pgrep -x cage >/dev/null 2>&1 && echo y || echo n")
-	local out = p and p:read("*a") or "n"
-
-	if p then p:close() end
+	-- 走 proc 扫 /proc（~5ms）：io.popen("pgrep -x cage") 一次 330–440ms，
+	-- 每秒一次就把按键路径拖出 0.4s 的毛刺。
+	local up = proc.comm_any({ "cage", "sway", "weston", "labwc", "kwin_wayland" })
 	local was = EXT.up
 
-	EXT.up = out:find("y", 1, true) ~= nil
+	EXT.up = up
 	if EXT.up and not was then vkbd_clear() end
 	return EXT.up
 end
