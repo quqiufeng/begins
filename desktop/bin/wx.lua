@@ -31,6 +31,22 @@
 --   wx.lua click X Y             点一下（排错用）
 --   wx.lua shot  OUT.png [x y w h]
 --   wx.lua map                   打印坐标表
+--
+-- 示例：给「文件传输助手」发消息（盒子上微信是英文版，会话名写 File Transfer）
+--
+--   luajit /opt/desktop/bin/wx.lua send "File Transfer" "hello hello"
+--
+--   输出（WX_TRACE=1 才有 trace 行）：
+--     wx[trace]: search "File Transfer" -> 本地会话行 y=264
+--     wx[trace]: 写库 发消息        0s
+--     send ok
+--
+--   一条命令做完这些事：点搜索框 -> 清空 -> 打字 -> 在下拉里按绿色图标找到
+--   本地会话行 -> 点进去 -> 点输入框 -> 清空 -> 打字 -> 点 Send -> 确认库被写。
+--   判据是数据库写入，不是「输入框看起来空了」。
+--
+--   注意：盒子是英文界面，会话名必须是 "File Transfer"；
+--   写「文件传输助手」搜不到（那是中文版的显示名）。
 
 local ffi = require("ffi")
 ffi.cdef [[
