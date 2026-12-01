@@ -17,7 +17,7 @@
 | `docs/trim.md` | 已完成：裁剪方法与五轮账本 | 已完成 |
 | `docs/build.md` | 已完成：裁剪→编译→装机流程 | 已完成 |
 | `docs/abi.md` | CRC 对表与符号清单 | 有工具 |
-| `notes/` | 踩坑记录 | 持续 |
+| `notes/` | 踩坑记录（目录已于 `b678ea3` 删除，只留 git 历史） | 已废 |
 
 **路线变更说明**：此前讨论过的"全自研 L0 内核（M1 = QEMU 启动最小内核）"**暂停**。
 理由：那条路要求从零重建 610 个导出符号 + 1910 个头文件的布局契约，等于重写 Linux 的
@@ -163,7 +163,7 @@ src/linux-7.2.12/              裁剪后的树（工作面）
 | 可删 | tree 层级、`CONFIG_RCU_NOCB`、`RCU_LAZY`、expedited 变体、stall 检测、rcutorture/rcuscale/refscale 全套；SRCU 不在本块射程 |
 | 验收 | 启动到桌面；`CONFIG_MK_RCU=y` 下 24h 不挂；blob 正常加载 |
 
-> 展开版（实测数据、141 条导出符号、本机 config 冲突、7 步验收、6 条风险）：`notes/mk-rcu.md`。
+> 展开版（实测数据、141 条导出符号、本机 config 冲突、7 步验收、6 条风险）：`notes/mk-rcu.md`（文件已随 `b678ea3` 删除）。
 
 ---
 
@@ -248,7 +248,7 @@ src/linux-7.2.12/mk/    ★ 自研实现（唯一新增目录，不进 include/�
   mk/rcu/ locking/ sched/ mm/ time/ blk/
 tools/abi/              CRC 对表（已有）
 tools/trim/verify-boot.sh  QEMU 启动断言（已有）
-notes/mk-<block>.md     每块的契约清单与踩坑记录（mk-rcu.md 已写）
+notes/mk-<block>.md     每块的契约清单与踩坑记录（该目录已随 `b678ea3` 删除，只留 git 历史）
 ```
 
 ---
