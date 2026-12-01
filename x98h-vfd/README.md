@@ -154,7 +154,8 @@ database itself:
 
 ```
 wechat appends db_storage/message/message_{0,fts}.db-wal → inotify → body-hash diff
-       → /run/x98h-vfd.sock {"op":"show","text":"WX n","priority":20} → vfdd → panel
+       → /run/x98h-vfd.sock {"op":"show","text":"WX n","priority":20,"duration":20}
+       → vfdd → panel
 ```
 
 Why a **body** hash and not the file mtime/size: WAL checkpointing rewrites the
