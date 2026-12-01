@@ -152,15 +152,18 @@ signal to intercept. `desktop/bin/wx-detect.py` instead watches the message
 database itself:
 
 ```
-wechat writes db_storage/message/message_0.db* → inotify → body-hash diff
+wechat appends db_storage/message/message_{0,fts}.db-wal → inotify → body-hash diff
        → /run/x98h-vfd.sock {"op":"show","text":"WX n","priority":20} → vfdd → panel
 ```
 
 Why a **body** hash and not the file mtime/size: WAL checkpointing rewrites the
 32-byte header (salt/seq) without changing a single page, so `biz_message_0.*`
-and `session.*` fire every ~10s of pure background noise. Only
-`message_0.db{,-wal}` are watched (idle: 95s and 30 samples, zero events), and
-a change only counts when the hash of everything past the 32-byte header moves.
+and `session.*` fire every ~10s of pure background noise. Only the two `-wal`
+files (`message_0`, `message_fts` — idle: 95s and 30 samples, zero events) are
+watched, and a change only counts when the hash of everything past the 32-byte
+header moves. The main `.db` files are deliberately **not** watched: they only
+change at checkpoint, when the same pages get copied in, so watching them
+counted every message twice (arrival, then checkpoint ~10s later).
 Knobs: `DEBOUNCE` (1.5s merge window), `FILES`, `LOG` (`/tmp/wx-detect.log`),
 `EVENTS` (`/run/wx-newmsg.jsonl`, one JSON line per message),
 `STATE` (`/run/wx-detect.state`, keeps the counter across restarts).
