@@ -1128,7 +1128,7 @@ apt-get install -y -q sway
 | `libwlroots-0.18` | 0.18.2-3 | sway 的合成后端库（cage 时代一起装的） |
 | `seatd` + `libseat1` | 0.9.1-1 | sway 靠 libseat 拿 DRM master；`systemctl is-active seatd` 必须 active |
 | `dbus-daemon` | 1.16.2-2 | 提供 `/usr/bin/dbus-run-session`（启动命令前缀） |
-| `python3` | 3.x（基系统） | `/opt/desktop/bin/wx-center.py` 只用标准库（glob/json/subprocess），无 pip 依赖 |
+| `python3` | 3.x（基系统） | `/opt/desktop/bin/wx-layout.py` 只用标准库（glob/json/subprocess），无 pip 依赖 |
 | `xwayland` | 2:24.1.6-1 | **用不上**：配置里 `xwayland disable`；它是装 cage 时被拽上来的 |
 
 `fonts-noto-cjk` 仍照旧（中文显示），与合成器无关。
@@ -1184,7 +1184,7 @@ exec dbus-run-session -- sway -c /opt/desktop/wechat.conf     # 回退：cage --
 - `mask --runtime desktop` + `stop`：desktop 是 `Restart=always`，只 stop 会被拉回来抢 DRM master（同第 3 节）。
   **`wx-run.sh` 只 mask 不还原**，收尾必须手动 `systemctl unmask --runtime desktop && systemctl start desktop`。
 - `XDG_RUNTIME_DIR=/run/user/0`：合成器的 socket 落在这里（cage 是 `wayland-0`；sway 另有
-  `sway-ipc.<pid>.sock`，`wx-center.py` 靠它发 `swaymsg`）；root 直接跑不设这个，合成器会拒绝建 socket。
+  `sway-ipc.<pid>.sock`，`wx-layout.py` 靠它发 `swaymsg`）；root 直接跑不设这个，合成器会拒绝建 socket。
 - `LIBSEAT_BACKEND=seatd` + `dbus-run-session`：cage 0.2.0 / sway 1.10 都靠 libseat 拿 master，seatd 已在跑；
   dbus session 是 Chromium 系进程的最低要求（不然有一堆 dbus 报错，虽不致命）。
 - `--ozone-platform=wayland`：**必须**，否则会去找 X11 然后 `DISPLAY=:0` 连不上直接退出

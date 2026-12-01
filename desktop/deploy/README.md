@@ -137,7 +137,7 @@ systemctl show -p Environment desktop | tr ' ' '\n' | grep -E 'XDG_RUNTIME_DIR|L
 
 - `seatd` 没跑 → sway 拿不到 DRM master，日志里 `wl_display` 直接失败；
 - 缺 `XDG_RUNTIME_DIR=/run/user/0` → sway/libseat 立刻退（`desktop.service` 里已带，改完记得 `daemon-reload`）；
-- 121（电视 3840x2160）上位的就是这条：seatd 装了但没 active，只报 `sway: cannot open display` 之类，`desktop.log` 里微信那条 `stopped:user`。修完 `wx-center.py` 按 4K 算中心 `1280,720`，和 123 的 `640,360` 是同一套数学。
+- 121（电视 3840x2160）上位的就是这条：seatd 装了但没 active，只报 `sway: cannot open display` 之类，`desktop.log` 里微信那条 `stopped:user`。修完 `wx-layout.py` 按 4K 算中心 `1280,720`，和 123 的 `640,360` 是同一套数学。
 
 回退：`apt-get remove --purge sway swaybg`，`cage 0.2.0-2` 仍在机器上，配置不用动。
 完整包清单/落点/坑见 `../../chrome.md` §16.3.1。
