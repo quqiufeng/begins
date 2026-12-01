@@ -169,6 +169,9 @@ local NAMED_KEY = {
   A = 30, C = 46, V = 47, X = 45, Z = 44,
 }
 
+-- alt <键>：微信截图是 Alt+A（截图），Alt+W 之类以后要加就写在这里
+local NAMED_ALT = { A = 30, S = 31, W = 17, Q = 16 }
+
 local function execute(line)
   line = line:gsub("\r$", "")
   local verb = line:match("^(%S+)") or ""
@@ -183,6 +186,24 @@ local function execute(line)
     local code = NAMED_KEY[name] or tonumber(name)
     if not code then return false, "不认识的键 " .. name end
     dev:tap(code, false, 0.05)
+    return true
+  elseif verb == "alt" then
+    local name = (line:match("^alt%s+(%S+)") or ""):upper()
+    local code = NAMED_ALT[name] or tonumber(name)
+    if not code then return false, "alt 不认识的键 " .. name end
+    dev:alt(code)
+    return true
+  elseif verb == "drag" then
+    local a = split(line)
+    local x1, y1, x2, y2 = tonumber(a[2]), tonumber(a[3]), tonumber(a[4]), tonumber(a[5])
+    if not (x1 and y1 and x2 and y2) then return false, "drag 要 4 个坐标" end
+    dev:drag(x1, y1, x2, y2)
+    return true
+  elseif verb == "down" then
+    dev:down(V.BTN_LEFT)
+    return true
+  elseif verb == "up" then
+    dev:up(V.BTN_LEFT)
     return true
   end
 
