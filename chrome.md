@@ -1137,8 +1137,8 @@ apt-get install -y -q sway
 
 | 文件 | 盒上落点 | 作用 |
 |---|---|---|
-| `wechat.conf` | `/opt/desktop/wechat.conf` | `output HDMI-A-1 mode 2560x1440 position 0 0 bg /opt/desktop/assets/wallpaper.png fill`、`default_border none`、`for_window [app_id=".*"] floating enable`、`exec wx-center.py`、`exec … wechat …; swaymsg exit` |
-| `bin/wx-center.py` | `/opt/desktop/bin/wx-center.py` | 等 `/run/user/0/sway-ipc.*.sock` 出现，`swaymsg -t get_tree` 找到 `app_id=wechat`，`resize set 1280 720` + `move absolute position` 居中（Electron 会覆盖 map 时刻的尺寸，只能在 map 后补一刀） |
+| `wechat.conf` | `/opt/desktop/wechat.conf` | `output HDMI-A-1 mode 2560x1440 position 0 0 bg /opt/desktop/assets/wallpaper.png fill`、`default_border none`、`for_window [app_id=".*"] floating enable`、`exec wx-layout.py`、`exec … wechat …; swaymsg exit` |
+| `bin/wx-layout.py` | `/opt/desktop/bin/wx-layout.py` | 轮询 `/run/user/0/sway-ipc.*.sock`，`swaymsg -t get_tree` 找 `app_id=wechat`，**按尺寸分流**：小窗（w<800 且 h<600，实测登录页 280×380）→ `fullscreen disable` + `move absolute position center`，尺寸不动；大窗（主界面）→ `fullscreen enable`。**不 resize**——resize 会让登录页重排、二维码留白变形 |
 | `assets/wallpaper.png` | `/opt/desktop/assets/wallpaper.png` | swaybg 只吃图片文件；由 `tools/bgra2png.py` 从 `wallpaper.bgra` 转 |
 | `tools/bgra2png.py` | 不用上盒 | **在主机上跑**（要 `python3-PIL`；盒上没有 PIL，别在盒上执行） |
 
@@ -1162,7 +1162,7 @@ exec dbus-run-session -- sway -c /opt/desktop/wechat.conf
 配置文件里后两行就是"起微信 + 微信退出即退出合成器"：
 
 ```text
-exec /opt/desktop/bin/wx-center.py
+exec /opt/desktop/bin/wx-layout.py
 exec sh -c '/opt/wechat/wechat --no-sandbox --ozone-platform=wayland \
             --disable-dev-shm-usage --window-size=1280,720; swaymsg exit'
 ```
@@ -1190,8 +1190,11 @@ exec dbus-run-session -- sway -c /opt/desktop/wechat.conf     # 回退：cage --
 - `--ozone-platform=wayland`：**必须**，否则会去找 X11 然后 `DISPLAY=:0` 连不上直接退出
   （sway 这边 `xwayland disable`，没有 X 可连）。
 - `--no-sandbox` / `--disable-dev-shm-usage`：root 跑 Chromium 内核的老两样；后者是因为 `/dev/shm` 小。
-- `--window-size=1280,720`：给个初始值。**sway 下窗口不再自动全屏**，由 `wx-center.py` 在 map 后
-  resize 到 1280x720 并居中（`--start-maximized` 在 sway 下没意义，可去掉）。
+- `--window-size=1280,720`：给个初始值。**sway 下窗口不再自动全屏**，由 `wx-layout.py` 摆位：
+  登录页（小窗）按自己尺寸居中，登录后主界面自动 `fullscreen enable`。
+  注意 `for_window fullscreen enable` 这条规则**不能用**——它在 map 那一刻就执行，
+  此时客户端还没报出最终尺寸，结果 fullscreen_mode=1 但 rect 停在小窗，
+  登录页被摊到 2560x1440 上，二维码与按钮散在大画布上找不着。
 - **不要加 `--disable-gpu`**：panfrost 能渲，加了反而把光栅压到 CPU（微信的圆角/阴影/图片滚动会明显掉帧）。
 
 日志：`/root/wx.log`（当前 3.4K，33 行）。
