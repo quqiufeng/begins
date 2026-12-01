@@ -4,16 +4,18 @@
 -- 这个文件只做一件事：把「人怎么点微信」写成可复用的动作。
 -- 所有坐标都是 2560x1440 真实像素，1:1，不乘缩放。
 --
--- 三条实测铁律（踩过的坑，别再改回去）：
---   1. 发消息点 Send 按钮 (2518,1414)，不要用回车。
+-- 四条实测铁律（踩过的坑，别再改回去）：
+--   1. 发消息点 Send 按钮 (2513,1409)，不要用回车。
 --      回车在这条通路上不生效：字进了输入框却留在里面，对面收不到。
 --   2. 输入前必须先清空输入框（Ctrl+A + BackSpace），
 --      否则新字会跟残留拼成「你好你好」发出去。
 --   3. 中文一律用 wtype 直打，不走剪贴板。
 --      wl-copy 是异步领养，粘贴时机不可控，会粘出空。
 --      vmouse 的 type 走 uinput，只能 ASCII，中文打不出来。
---   4. 搜索完必须按一次 DOWN 让首行高亮，再点它进会话；
---      点空白坐标、点 first_hit、按回车全都进不去（回车是纯空点击）。
+--   4. 整串 "File Transfer" 在本地一条都不命中，只出互联网建议，点了也进不去。
+--      要么搜 "trans"/"Transfer"，要么按空格切词退化成最后一个词再搜；
+--      命中行按绿色图标动态找 y（不写死：Features 段在顶部时 y≈140，
+--      前面插了 Service Accounts 就漂到 260 多），点 (150,y) 进会话。
 --
 -- 等待策略：不用固定 sleep。
 --   · 点击/按键走 vmoused 队列，轮询队列排空（usleep 10ms）确认已执行；
@@ -314,26 +316,91 @@ function M.hide_pinned()
   return false
 end
 
+--------------------------------------------------------------------- 搜本地会话行
+
+-- 搜索下拉里那条「本地会话」行的判据是绿色圆角图标（File Transfer 是纯绿块）。
+-- 为什么不能写死 y：下拉顶部先排 Service Accounts / Features，命中落在哪一段
+-- 取决于是公众号还是会话，y 会从 140 漂到 200 多。所以抓一条竖带自己找。
+-- 区域只取 x>=88（左栏工具栏那个绿图标在 x=40，必须排除），y 只到 336（下拉高）。
+local ROW_X, ROW_Y, ROW_W, ROW_H = 88, 96, 270, 240
+
+local function ppm_body(d)
+  local i, n = 1, 0
+  while n < 4 do
+    local _, e = d:find("[^%s]+", i)
+    if not e then return nil end
+    i, n = e + 1, n + 1
+  end
+  return i
+end
+
+local function is_green(r, g, b)
+  return g > 140 and g > r + 55 and g > b + 45
+end
+
+local function find_local_row()
+  local out = "/tmp/wx-row.ppm"
+  if not grab(ROW_X, ROW_Y, ROW_W, ROW_H, out) then return nil end
+  local d = slurp(out)
+  if not d then return nil end
+  local i = ppm_body(d)
+  if not i then return nil end
+
+  local rowbytes = ROW_W * 3
+  local first, last
+  for yy = 0, ROW_H - 1 do
+    local cnt = 0
+    for xx = 0, ROW_W - 1 do
+      local o = i + yy * rowbytes + xx * 3
+      if is_green(d:byte(o), d:byte(o + 1), d:byte(o + 2)) then cnt = cnt + 1 end
+    end
+    if cnt >= 20 then
+      if not first then first = yy end
+      last = yy
+    elseif first and cnt < 6 then
+      break                              -- 绿块结束，第一个簇就是它
+    end
+  end
+  if not first then return nil end
+  return ROW_Y + math.floor((first + last) / 2)
+end
+
+-- 进会话。2026-12-01 16:40 实测（别再改回去）：
+--   · 整串 "File Transfer" / "filehelper" 本地一条都不命中，只出互联网建议，
+--     点了按什么都没用 —— 这就是之前一直进不去会话的真正原因；
+--   · 搜 "trans" / "Transfer" 时 Features 段第一条才是本地会话行（绿色图标），
+--     点它就是真的进会话，右侧标题跟着变成 File Transfer；
+--   · 不再需要先收起置顶组：搜索下拉盖住整个左栏，置顶组在不在展开都无关；
+--   · 不再需要 DOWN + 点首行：那是「点在一块空白上」的旧路径。
 function M.open(name)
   if not name or name == "" then die("open 需要一个会话名") end
 
-  M.hide_pinned()                           -- 置顶组先收起，否则列表首行坐标全落空
-  M.click(MAP.search[1], MAP.search[2])     -- 搜索框
-  ffi.C.usleep(200000)
-  M.clear()                                 -- 清掉上次残留的搜索词
-  M.type(name)
-  ffi.C.usleep(600000)                      -- 等候选列表刷出来
+  -- 整串搜不到就退化成最后一个词（"File Transfer" -> "Transfer"）
+  local tries = { name }
+  local tail = name:match("([%w_%-]+)%s*$")
+  if tail and tail ~= name and #tail >= 3 then tries[#tries + 1] = tail end
 
-  -- 关键（2026-12-01 16:07 实测，别改回去）：
-  -- 搜索词一敲下去，微信弹出一整列「搜索建议」大下拉，把左侧会话列表整个盖住。
-  -- 此时直接点列表坐标命中的是建议行，点了不进会话（症状：右侧仍是空占位图）。
-  -- 回车也不行：wtype -k Return 和 vmoused key ENTER 都试过，前后截图字节
-  -- 完全一致 —— 纯粹的空点击，既不开会话也不发消息。
-  -- 唯一有效的路径是：按一次 DOWN 让列表首行高亮（下拉同时消失），再点这行。
-  M.key("DOWN")
-  ffi.C.usleep(400000)
-  M.click(MAP.list_first[1], MAP.list_first[2])
-  ffi.C.usleep(600000)
+  local y
+  for _, q in ipairs(tries) do
+    M.click(MAP.search[1], MAP.search[2])
+    ffi.C.usleep(180000)
+    M.clear()
+    M.type(q)
+    ffi.C.usleep(900000)                 -- 等下拉刷出来
+    y = find_local_row()
+    if y then
+      trace("search %q -> 本地会话行 y=%d", q, y)
+      break
+    end
+    trace("search %q -> 下拉里没有本地会话行", q)
+  end
+  if not y then
+    die("搜索下拉里没有本地会话行：" .. name)
+    return false
+  end
+
+  M.click(150, y)
+  ffi.C.usleep(800000)
   return true
 end
 
