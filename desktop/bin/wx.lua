@@ -384,9 +384,9 @@ function M.send_file(name, path)
   -- 这一步写的是 session 库，**不代表发出**。别拿它当成功。
   local sbase = M.session_wal_state()
   M.click(MAP.tool_file[1], MAP.tool_file[2])   -- 文件夹图标
-  ffi.C.usleep(1200000)                         -- 等 GTK 对话框画完
+  ffi.C.usleep(2500000)                         -- 等 GTK 对话框画完（实测 1.2s 不够，会点空）
   M.click(MAP.dlg_name[1], MAP.dlg_name[2])     -- File name 输入框
-  ffi.C.usleep(200000)
+  ffi.C.usleep(500000)                          -- 等焦点真落到输入框
   M.clear()
   M.type(path)
   ffi.C.usleep(400000)                          -- 等自动补全，太早回车会吃半截路径
@@ -412,26 +412,26 @@ end
 M.file = M.send_file
 M.image = M.send_file
 
--- 发截图：Alt+A 唤起微信截图 → 拖出选区 → 双击确认 → 图片落进输入框 → 点 Send。
--- 和发文件是两条完全不同的通路，别混：
---   · 发文件走 GTK FileChooser（回车挂草稿，写 session 库）；
---   · 截图走微信自己的截图层（不需要文件，双击直接把整屏塞进输入框），
---     只有点 Send 才写 message 库 —— 所以判据仍然只看 message 库。
---
--- 全屏双击，不划选区：微信窗口是独占的（wlroots 全屏 + 独占输入 grab），
--- 在截图层上拖拽划选区实测不生效（松手后选框退回 "Select" 提示），
--- 双击任意点 = 选中整个屏幕，这条路稳。
-function M.screenshot(name)
-  M.open(name)
-  ffi.C.usleep(500000)                   -- 会话切换动画收尾
-
-  M.alt("A")                             -- 唤起微信截图
-  ffi.C.usleep(1200000)                  -- 等截图层铺满全屏，太早点下去是在选会话
-
-  M.dclick(1280, 720)                    -- 双击 = 全屏，图片直接进输入框
-  ffi.C.usleep(1500000)                  -- 等缩略图挂进输入框、Send 变绿
-
-  return act_and_wal(function() M.click(MAP.send[1], MAP.send[2]) end, 15000, "发截图")
+-- 发截图：用盒上现成的 grim，不走微信自带的截图层。
+-- 微信截图键（Alt+A / 剪刀图标）在 sway 下唤不起来：实测截图层不出现，
+-- 后面那个"双击全屏"会落回聊天列表，Send 永远不绿，15s 超时。
+-- 盒上也没有 xdg-desktop-portal（Exported=false），微信拿不到屏幕。
+-- 所以：grim 截图 → 落到本地文件 → 走和发图片同一条通路（GTK 挂草稿 → 点 Send）。
+-- 可选 region = { x, y, w, h }（物理像素，盒上 HDMI-A-1 是 2560x1440），不给就整屏。
+function M.screenshot(name, region)
+  local out = string.format("/tmp/wx-snap-%d.png", os.time())
+  local cmd
+  if region and region[3] and region[4] then
+    cmd = string.format("%s grim -o HDMI-A-1 -g %dx%d+%d,%d %s",
+      WAYLAND_ENV, region[3], region[4], region[1], region[2], out)
+  else
+    cmd = WAYLAND_ENV .. " grim -o HDMI-A-1 " .. out
+  end
+  if not popen_ok(cmd) then
+    io.stderr:write("wx: grim 截图失败\n")
+    return false
+  end
+  return M.send_file(name, out)
 end
 
 M.map = MAP
@@ -457,8 +457,12 @@ elseif sub == "file" or sub == "image" then
   print(ok and (sub .. " ok") or (sub .. " 未确认（session 库没动）"))
 elseif sub == "snap" then
   local name = argv[2]
-  if not (name and name ~= "") then die("用法: wx.lua snap <会话名>") end
-  local ok = M.screenshot(name)
+  if not (name and name ~= "") then die("用法: wx.lua snap <会话名> [x y w h]") end
+  local region
+  if argv[6] then
+    region = { tonumber(argv[3]), tonumber(argv[4]), tonumber(argv[5]), tonumber(argv[6]) }
+  end
+  local ok = M.screenshot(name, region)
   print(ok and "snap ok" or "snap 未确认（message 库没写）")
 elseif sub == "type" then
   print(M.type(argv[2] or "") and "type ok" or "type 失败")
@@ -510,7 +514,7 @@ else
   wx.lua say   <会话名> <文字>  同 send
   wx.lua file  <会话名> <路径>  搜索进会话并发文件/图片
   wx.lua image <会话名> <路径>  同 file
-  wx.lua snap  <会话名>         搜索进会话，Alt+A 双击全屏截图发过去
+  wx.lua snap  <会话名> [x y w h]  grim 截图（不给区域=整屏）发过去
   wx.lua type  <文字>           只输入
   wx.lua clear                  清空输入框
   wx.lua key   DOWN|ENTER|ESC   按键
