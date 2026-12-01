@@ -159,6 +159,16 @@ end
 
 --------------------------------------------------------------------- 执行一行
 
+-- 命名键：只放真正要按的，别抄整个 input-event-codes.h。
+-- ESC 在微信里是"关掉搜索框/收起弹层"，BACKSPACE 是删搜索词。
+local NAMED_KEY = {
+  ESC = 1, ESCAPE = 1, TAB = 15, BACKSPACE = 14, ENTER = 28, SPACE = 57,
+  DELETE = 111, HOME = 102, END = 107, PAGEUP = 104, PAGEDOWN = 109,
+  UP = 103, DOWN = 108, LEFT = 105, RIGHT = 106,
+  F1 = 59, F2 = 60, F3 = 61, F4 = 62, F5 = 63, F6 = 64,
+  A = 30, C = 46, V = 47, X = 45, Z = 44,
+}
+
 local function execute(line)
   line = line:gsub("\r$", "")
   local verb = line:match("^(%S+)") or ""
@@ -167,6 +177,12 @@ local function execute(line)
     return true
   elseif verb == "enter" then
     dev:enter()
+    return true
+  elseif verb == "key" then
+    local name = (line:match("^key%s+(%S+)") or ""):upper()
+    local code = NAMED_KEY[name] or tonumber(name)
+    if not code then return false, "不认识的键 " .. name end
+    dev:tap(code, false, 0.05)
     return true
   end
 
@@ -197,17 +213,24 @@ local function drain()
   local data = f:read("*a") or ""
   f:close()
   if data:match("^%s*$") then return 0 end
-  local n = 0
+  local okn, badn = 0, 0
   local g = io.open(CMD, "w"); if g then g:close() end    -- 先截断，再执行
   for line in data:gmatch("[^\n]+") do
     if line:match("%S") then
-      local ok, err = pcall(execute, line)
-      if not ok then log("指令 %q 出错：%s", line, tostring(err)) end
-      n = n + 1
+      local called, res, why = pcall(execute, line)
+      if not called then
+        log("指令 %q 抛错：%s", line, tostring(res)); badn = badn + 1
+      elseif res then
+        okn = okn + 1
+      else
+        -- execute 明确说不认识：绝不能再报 ok，否则 "key ESC" 这种
+        -- 什么都没发出去却写着 exec ok，比报错更难查。
+        log("指令 %q 未执行：%s", line, tostring(why or "不认识的指令")); badn = badn + 1
+      end
     end
   end
-  if n > 0 then log("exec ok (%d 行)", n) end
-  return n
+  if okn > 0 or badn > 0 then log("exec ok %d 行，失败 %d 行", okn, badn) end
+  return okn, badn
 end
 
 --------------------------------------------------------------------- --exec / --dev-check
