@@ -26,7 +26,7 @@
 | --- | --- | --- |
 | `/opt/reader/assets/` | 37 M | `fonts/`、`icons/` 字体与图标资源 |
 | `/opt/reader/build/` | 74 M | 构建中间件 |
-| `/opt/reader/bin/luajit` | 591,960 B | **盒上 luajit 不在 PATH**，脚本里一律用 `/opt/reader/bin/luajit` |
+| `/opt/reader/bin/luajit` | 591,960 B | 真实二进制；`/usr/local/bin/luajit` 是它的软链，**`luajit` 已在 PATH 里**，脚本里直接写 `luajit` 即可（老文档「不在 PATH」已过时） |
 | `/opt/reader/lib/luajit` | 591,960 B | 同上 |
 | `/opt/reader/lib/libluajit.so` | 593,464 B | 共享库 |
 
