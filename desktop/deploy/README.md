@@ -199,3 +199,43 @@ HOST=192.168.1.121 desktop/deploy/install-music.sh
 | `desktop/deploy/music.sh` | `/root/music.sh` | 755 |
 | `desktop/deploy/pl-osd.lua` | `/root/pl-osd.lua` | 644 |
 | `desktop/tools/gen-music-playlist.lua` | `/root/gen-music-playlist.lua` | 755 |
+
+## 微信新消息检测（wx-detect，2026-12-01 起是常驻服务）
+
+**部署时必须装，漏了的表现是「静默」**：微信照常收发，面板毫无反应、也不会报错——
+没有任何单元失败，只是那条 inotify 监听根本不存在。
+
+| 仓库文件 | 盒子落点 | 权限 |
+| --- | --- | --- |
+| `desktop/bin/wx-detect.py` | `/root/wx-detect.py` | 755 |
+| `desktop/deploy/wx-detect.service` | `/etc/systemd/system/wx-detect.service` | 644 |
+
+```sh
+install -m 755 desktop/bin/wx-detect.py         /root/wx-detect.py
+install -m 644 desktop/deploy/wx-detect.service /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now wx-detect.service
+```
+
+它**只是 inotify 监听 + 往 vfdd 推一行字**，不占屏、不抓图、不做 OCR、不碰 D-Bus
+通知（微信 4.x 根本不发 `org.freedesktop.Notifications`，见 `../../x98h.md` §18.1）。
+
+依赖与硬编码，换机/换号时必须一起改：
+
+- `wx-detect.py` 第 18 行 `BASE = "/root/xwechat_files/<wxid>/db_storage/message"`，
+  以及 `wx-detect.service` 里的 `ConditionPathExists=…/message/message_0.db-wal`。
+  换微信号后这两处路径都要跟着改，否则服务因条件不满足而**静默不启动**（
+  `systemctl status` 只显示 `condition failed`）。
+- 面板那半截依赖 `vfdd.service` 活着（`/run/x98h-vfd.sock`）。vfdd 不在时检测照常
+  跑、日志照常写，只是推面板静默失败——所以「日志有 `new message` 但面板没字」先查 vfdd。
+- 首次启动必须先有库文件；全新盒子在微信登录过之前不该装这个服务。
+
+验证（别靠肉眼看屏幕）：
+
+```sh
+systemctl is-enabled wx-detect.service && systemctl is-active wx-detect.service
+tail -5 /tmp/wx-detect.log        # 期望 start watching 2/2 files / baseline body hashes recorded
+```
+
+`watch + ...` 只有 2 行（`message_0.db-wal`、`message_fts.db-wal`）。**主 `.db` 故意不监听**：
+checkpoint 会把 WAL 的页真拷进主库，`<db,db>` 事件会紧跟 `<wal,wal>` 10 秒后到，
+把一条消息数成两条。只认 `-wal` 的 body 变化，一条消息 `n` 只 +1。
