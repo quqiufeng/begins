@@ -263,7 +263,7 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 	-- 微信：sway + wayland（不再用 cage）。cage 0.2 的 view 只能贴左上角
 	-- （lx/ly 写死 0，无配置项、无 IPC），窗口既不能居中也不会留壁纸背景；
 	-- sway 走 /opt/desktop/wechat.conf：背景铺 assets/wallpaper.png，
-	-- 窗口由 bin/wx-layout.py 摆位：登录页（小窗）保持自己尺寸居中，主界面全屏。
+	-- 窗口由 bin/wx-layout.lua 摆位：登录页（小窗）保持自己尺寸居中，主界面全屏。
 	if exists("/opt/wechat/wechat") and exists("/usr/bin/sway") then
 		add_app({
 			name = "微信", kind = "wechat", meta = "聊天",

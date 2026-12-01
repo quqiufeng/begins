@@ -175,7 +175,7 @@ while testing. MD5 comes from `libcrypto.so.3`.
 
 Install: `/root/wx-detect.lua` + `desktop/deploy/wx-detect.service` →
 `/etc/systemd/system/`, `systemctl enable --now wx-detect.service`.
-`wechat.conf` no longer execs anything for this beyond `wx-layout.py`.
+`wechat.conf` no longer execs anything for this beyond `wx-layout.lua`.
 
 The panel is 4 digits of 7-segment, so only ASCII lights up: a Chinese sender
 name is unrepresentable, hence the counter `WX 1`, `WX 2`, … — how many new

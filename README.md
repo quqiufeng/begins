@@ -65,7 +65,7 @@ app 自己 open("/dev/dri/card0") → modeset 设分辨率 → drmModeSetPlane/p
 
 > 微信这条要额外装合成器包：`apt-get install -y -q sway`（实装 sway + swaybg + libjson-c5，
 > 共用已有的 libwlroots-0.18/seatd/dbus-run-session）。不装不报错，桌面会**静默回退到 cage**。
-> 包清单、`wechat.conf`/`wx-layout.py`/`wallpaper.png` 落点见 [`chrome.md`](chrome.md) §16.3.1。
+> 包清单、`wechat.conf`/`wx-layout.lua`/`wallpaper.png` 落点见 [`chrome.md`](chrome.md) §16.3.1。
 
 ### 遥控器是唯一输入 → 它就是个「智能轻显示端」
 

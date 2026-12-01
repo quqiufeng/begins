@@ -1128,7 +1128,7 @@ apt-get install -y -q sway
 | `libwlroots-0.18` | 0.18.2-3 | sway 的合成后端库（cage 时代一起装的） |
 | `seatd` + `libseat1` | 0.9.1-1 | sway 靠 libseat 拿 DRM master；`systemctl is-active seatd` 必须 active |
 | `dbus-daemon` | 1.16.2-2 | 提供 `/usr/bin/dbus-run-session`（启动命令前缀） |
-| `python3` | 3.x（基系统） | `/opt/desktop/bin/wx-layout.py` 只用标准库（glob/json/subprocess），无 pip 依赖 |
+| `python3` | 3.x（基系统） | 与合成器无关了：`wx-layout.lua` 走 `/opt/reader/bin/luajit` + FFI，不依赖 python |
 | `xwayland` | 2:24.1.6-1 | **用不上**：配置里 `xwayland disable`；它是装 cage 时被拽上来的 |
 
 `fonts-noto-cjk` 仍照旧（中文显示），与合成器无关。
@@ -1137,8 +1137,8 @@ apt-get install -y -q sway
 
 | 文件 | 盒上落点 | 作用 |
 |---|---|---|
-| `wechat.conf` | `/opt/desktop/wechat.conf` | `output HDMI-A-1 mode 2560x1440 position 0 0 bg /opt/desktop/assets/wallpaper.png fill`、`default_border none`、`for_window [app_id=".*"] floating enable`、`exec wx-layout.py`、`exec … wechat …; swaymsg exit` |
-| `bin/wx-layout.py` | `/opt/desktop/bin/wx-layout.py` | 轮询 `/run/user/0/sway-ipc.*.sock`，`swaymsg -t get_tree` 找 `app_id=wechat`，**按尺寸分流**：小窗（w<800 且 h<600，实测登录页 280×380）→ `fullscreen disable` + `move absolute position center`，尺寸不动；大窗（主界面）→ `fullscreen enable`。**不 resize**——resize 会让登录页重排、二维码留白变形 |
+| `wechat.conf` | `/opt/desktop/wechat.conf` | `output HDMI-A-1 mode 2560x1440 position 0 0 bg /opt/desktop/assets/wallpaper.png fill`、`default_border none`、`for_window [app_id=".*"] floating enable`、`exec wx-layout.lua`、`exec … wechat …; swaymsg exit` |
+| `bin/wx-layout.lua` | `/opt/desktop/bin/wx-layout.lua` | **LuaJIT + FFI 直说 sway 的 i3-ipc 协议**（unix socket 上 `"i3-ipc"` + u32 len + u32 type + JSON，自带 JSON 解码器，盒上没有 lua-cjson），一个常驻连接走完，**零子进程**（老 `.py` 一轮要 fork 3~4 次 `swaymsg`）。500ms 轮询 `GET_TREE` 找 `app_id=wechat`，**按尺寸分流**：小窗（w<800 且 h<600，实测登录页 280×380）→ `fullscreen disable` + `move absolute position` 居中，尺寸不动；大窗（主界面）→ `fullscreen enable`。**不 resize**——resize 会让登录页重排、二维码留白变形。命令节流 2s，`--dry` 只判定不下发 |
 | `assets/wallpaper.png` | `/opt/desktop/assets/wallpaper.png` | swaybg 只吃图片文件；由 `tools/bgra2png.py` 从 `wallpaper.bgra` 转 |
 | `tools/bgra2png.py` | 不用上盒 | **在主机上跑**（要 `python3-PIL`；盒上没有 PIL，别在盒上执行） |
 
@@ -1162,7 +1162,7 @@ exec dbus-run-session -- sway -c /opt/desktop/wechat.conf
 配置文件里后两行就是"起微信 + 微信退出即退出合成器"：
 
 ```text
-exec /opt/desktop/bin/wx-layout.py
+exec /opt/reader/bin/luajit /opt/desktop/bin/wx-layout.lua
 exec sh -c '/opt/wechat/wechat --no-sandbox --ozone-platform=wayland \
             --disable-dev-shm-usage --window-size=1280,720; swaymsg exit'
 ```
@@ -1184,13 +1184,13 @@ exec dbus-run-session -- sway -c /opt/desktop/wechat.conf     # 回退：cage --
 - `mask --runtime desktop` + `stop`：desktop 是 `Restart=always`，只 stop 会被拉回来抢 DRM master（同第 3 节）。
   **`wx-run.sh` 只 mask 不还原**，收尾必须手动 `systemctl unmask --runtime desktop && systemctl start desktop`。
 - `XDG_RUNTIME_DIR=/run/user/0`：合成器的 socket 落在这里（cage 是 `wayland-0`；sway 另有
-  `sway-ipc.<pid>.sock`，`wx-layout.py` 靠它发 `swaymsg`）；root 直接跑不设这个，合成器会拒绝建 socket。
+  `sway-ipc.<pid>.sock`，`wx-layout.lua` 自己连这个 socket 收发 i3-ipc 帧，`SWAYSOCK` 不设就扫 `/run/user/*/`）；root 直接跑不设这个，合成器会拒绝建 socket。
 - `LIBSEAT_BACKEND=seatd` + `dbus-run-session`：cage 0.2.0 / sway 1.10 都靠 libseat 拿 master，seatd 已在跑；
   dbus session 是 Chromium 系进程的最低要求（不然有一堆 dbus 报错，虽不致命）。
 - `--ozone-platform=wayland`：**必须**，否则会去找 X11 然后 `DISPLAY=:0` 连不上直接退出
   （sway 这边 `xwayland disable`，没有 X 可连）。
 - `--no-sandbox` / `--disable-dev-shm-usage`：root 跑 Chromium 内核的老两样；后者是因为 `/dev/shm` 小。
-- `--window-size=1280,720`：给个初始值。**sway 下窗口不再自动全屏**，由 `wx-layout.py` 摆位：
+- `--window-size=1280,720`：给个初始值。**sway 下窗口不再自动全屏**，由 `wx-layout.lua` 摆位：
   登录页（小窗）按自己尺寸居中，登录后主界面自动 `fullscreen enable`。
   注意 `for_window fullscreen enable` 这条规则**不能用**——它在 map 那一刻就执行，
   此时客户端还没报出最终尺寸，结果 fullscreen_mode=1 但 rect 停在小窗，
