@@ -5,12 +5,12 @@
 --   1. 绝对态 uinput 设备（lite-vmouse）发 BTN_LEFT：指针会动，但应用收不到点击。
 --   2. 相对态 uinput 设备（自建 EV_REL + BTN_LEFT）：sway 里连 get_inputs 都不出现，
 --      配合 `swaymsg seat seat0 cursor set X Y` 只有指针移动，点击无效。
---   3. 唯一有效：常驻进程 /opt/desktop/bin/vmoused.py（随桌面启动），
+--   3. 唯一有效：常驻进程 /opt/desktop/bin/vmoused.lua（systemd: vmoused.service），
 --      监听 /tmp/vmouse.cmd，每行一条指令：move/click/dclick/right/wheel X Y。
 --      它用自己的绝对设备先 move 再 press，微信、阅读器、桌面都认。
 --   4. 坐标是 2560x1440 真实像素，1:1，不乘缩放。
 --      截图预览常被缩到 1280x720 看，从图里量的坐标要 ×2 —— 用 --half 让它自己算。
---   5. vmoused 是轮询执行（0.1s 一轮），指令落盘后要等它跑完再截图，本脚本会轮询等。
+--   5. vmoused 是事件驱动（inotify + poll 1s 兜底），指令落盘后要等它跑完再截图，本脚本会轮询等。
 --
 -- 用法：
 --   boxclick.lua click X Y [--half]        单击（默认真实像素；--half 表示预览图坐标）
@@ -144,7 +144,9 @@ local function cmd_shot(argv)
 end
 
 local function cmd_status()
-  print("vmoused: " .. (sh("ps -ef | grep '[v]moused.py' | head -1"):gsub("%s+$", "")))
+  print("vmoused: " .. (sh("systemctl is-active vmoused.service 2>/dev/null || echo inactive"):gsub("%s+$", "")))
+  print("device : " .. (sh("grep -c 'B: KEY=' /proc/bus/input/devices >/dev/null; "
+    .. "grep -A1 'Name=\"lite-vmouse\"' /proc/bus/input/devices | head -1"):gsub("%s+$", "")))
   local f = io.open(VM_CMD, "r")
   if f then
     local left = f:read("*a") or ""
