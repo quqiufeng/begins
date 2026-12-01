@@ -37,7 +37,8 @@ local WAYLAND_ENV = "XDG_RUNTIME_DIR=/run/user/0 WAYLAND_DISPLAY=wayland-1"
 local VM_CMD  = os.getenv("VM_CMD") or "/tmp/vmouse.cmd"
 local TMP     = os.getenv("WX_TMP") or "/tmp/wx-lua.ppm"
 
--- 坐标表：全部来自实测，改了要重新量
+-- 坐标表：优先读 wx-calib.lua 生成的 wx-map.lua（屏幕换了就重跑校准），
+-- 读不到才退回下面这组手写兜底值。
 local MAP = {
   search     = { 164,   54 },   -- 搜索框
   first_hit  = { 150,  136 },   -- 搜索结果首行
@@ -45,6 +46,20 @@ local MAP = {
   send       = { 2518, 1414 },  -- Send 按钮（绿色那个）
   pin_header = { 215,  104 },   -- 置顶组标题行（点它收起）
 }
+
+do
+  local p = os.getenv("WX_MAP") or "/opt/desktop/deploy/wx-map.lua"
+  local f = loadfile(p)
+  if f then
+    local ok, m = pcall(f)
+    if ok and type(m) == "table" then
+      for k, v in pairs(m) do
+        if type(k) == "string" and type(v) == "table" and #v == 2 then MAP[k] = v end
+      end
+      MAP._source = p
+    end
+  end
+end
 
 -- 用来判「有没有反应」的区域：{x, y, w, h}
 local REGION = {
@@ -127,9 +142,13 @@ end
 
 -- 注意：grim 的 -g 一旦和 -o 同时出现就会被静默忽略（退回整屏 11MB），
 -- 而且几何格式是 "x,y WxH"，不是 "WxH+X+Y"。这里只用 -g，不写 -o。
+-- grim 没有超时：撞上 wechat 大重绘时它会一直等帧回调，整个脚本就死在这。
+-- 所以每次抓图都套 timeout，抓超时就算这次没抓到（只用于 shot/snap 调试）。
+local GRAB_TIMEOUT = tonumber(os.getenv("WX_GRAB_TIMEOUT") or "2")
+
 local function grab(x, y, w, h, out)
-  return popen_ok(string.format("%s grim -g '%d,%d %dx%d' -t ppm %s",
-    WAYLAND_ENV, x, y, w, h, out))
+  return popen_ok(string.format("%s timeout %d grim -g '%d,%d %dx%d' -t ppm %s",
+    WAYLAND_ENV, GRAB_TIMEOUT, x, y, w, h, out))
 end
 
 local function slurp(path)
@@ -140,37 +159,71 @@ local function slurp(path)
   return d
 end
 
--- 抓一块区域，返回内容（用于比对）
+-- WX_TRACE=1 时把每步实际耗时打到 stderr（找「卡在哪一步」用）
+local TRACE = os.getenv("WX_TRACE") == "1"
+local function trace(fmt, ...)
+  if TRACE then io.stderr:write(string.format("wx[trace]: " .. fmt, ...)) end
+end
+M.trace = trace
+
+-- 抓一块区域，返回内容（用于 shot 调试；send/open 已不用像素判据）
 local function snap(region, out)
   out = out or TMP
   if not grab(region[1], region[2], region[3], region[4], out) then return nil end
   return slurp(out)
 end
+M.snap = snap
 
--- 等一块区域的内容相对 base 发生变化；变了返回 true
-function M.wait_change(region, base, timeout_ms, label)
-  local spent = 0
-  local cur
+--------------------------------------------------------------------- 写库判据
+
+-- 为什么不拿截图当判据：画面静止时 sway 不提交新帧，grim 的 screencopy 永远等
+-- 不到帧回调，会卡死在 poll 里（连 timeout 都拽不回来），整个脚本就死在那。
+-- 微信的每个真实动作都会写 WAL：进会话会写，发消息一定会写。
+-- 所以确认「事情真的发生了」只看 message_0.db-wal / message_fts.db-wal 变没变。
+local WX_HOME = os.getenv("WX_HOME") or "/root/xwechat_files"
+
+local function find_wals()
+  local out = sh("ls " .. WX_HOME .. "/*/db_storage/message/message_0.db-wal " ..
+                 WX_HOME .. "/*/db_storage/message/message_fts.db-wal 2>/dev/null")
+  local list = {}
+  for line in out:gmatch("[^\r\n]+") do list[#list + 1] = line end
+  return list
+end
+
+-- 状态 = 每个 wal 的「大小|纳秒时间戳」拼起来。大小和时间都要，只看 mtime 会同秒漏掉。
+function M.wal_state()
+  local files = find_wals()
+  if #files == 0 then return nil end
+  local out = sh("stat -c '%s|%y' " .. table.concat(files, " ") .. " 2>/dev/null")
+  if out == "" then return nil end
+  return out
+end
+
+-- 等库被写：base 是动作前的状态。变了返回 true
+function M.wait_wal(base, timeout_ms, label)
+  local spent, t0 = 0, os.time()
   while spent < (timeout_ms or 3000) do
-    cur = snap(region)
-    if cur and base and cur ~= base then return true end
-    if not base and cur then return true end
-    ffi.C.usleep(20000)
-    spent = spent + 20
+    local cur = M.wal_state()
+    if cur and cur ~= base then
+      trace("写库 %-16s %ds", label or "?", os.time() - t0)
+      return true
+    end
+    ffi.C.usleep(120000)
+    spent = spent + 120
   end
   if label then
-    io.stderr:write(string.format("wx: 等 %s 超时（%dms）\n", label, timeout_ms or 3000))
+    io.stderr:write(string.format("wx: 等 %s 超时（%dms，库没动）\n", label, timeout_ms or 3000))
   end
   return false
 end
 
--- 先拍基线，再执行动作，再等变化。动作和判据绑在一起，省得调用方写错。
-local function act_and_wait(fn, region, timeout_ms, label)
-  local base = snap(region)
+-- 先记库状态，再执行动作，再等库被写。动作和判据绑在一起。
+local function act_and_wal(fn, timeout_ms, label)
+  local base = M.wal_state()
   fn()
-  return M.wait_change(region, base, timeout_ms, label)
+  return M.wait_wal(base, timeout_ms, label)
 end
-M.act_and_wait = act_and_wait
+M.act_and_wal = act_and_wal
 
 --------------------------------------------------------------------- 动作
 
@@ -178,50 +231,37 @@ M.act_and_wait = act_and_wait
 function M.open(name)
   if not name or name == "" then die("open 需要一个会话名") end
 
-  -- 1. 点搜索框，等它真的活过来
-  local ok_search = act_and_wait(function() M.click(MAP.search[1], MAP.search[2]) end,
-    REGION.search_box, 2500, "搜索框获得焦点")
-  if not ok_search then
-    -- 框可能已经是激活态（之前点过），像素不变也算通过，继续走
-    io.stderr:write("wx: 搜索框无视觉变化，按已激活继续\n")
-  end
-
-  -- 2. 清掉旧搜索词，输入新词
-  M.clear()
+  M.click(MAP.search[1], MAP.search[2])     -- 搜索框
+  ffi.C.usleep(200000)
+  M.clear()                                 -- 清掉上次残留的搜索词
   M.type(name)
+  ffi.C.usleep(600000)                      -- 等候选列表刷出来
 
-  -- 3. 等候选列表出来（列表区像素变了说明搜到了）
-  M.wait_change(REGION.hit_list, nil, 2000, "搜索结果")   -- nil=只保证抓得到
-
-  -- 4. 让首条高亮，再回车进会话。直接回车选不中，必须先 DOWN。
-  M.key("DOWN")
-  local in_chat = act_and_wait(function() M.key("ENTER") end,
-    REGION.chat_header, 4000, "切到会话")
-  return in_chat
+  -- 选结果只能点，不能按键。实测（2026-12-01，微信 4.x）：
+  --   · 直接 ENTER  → 什么都不发生，标题不变
+  --   · DOWN+ENTER → DOWN 把高亮跳到「Internet search results」，
+  --                  ENTER 仍是空动作，结果进错/不进
+  --   · 点首条结果 → 立刻进会话
+  -- 另外搜索词必须是会话名原文（"File Transfer" 带空格）；
+  -- 少个空格就变成搜 Weixin ID，首条会变成「Search Weixin ID: xxx」。
+  -- 进会话不写 WAL（实测：切会话、点搜索都不动库），所以这步没法用库判据确认，
+  -- 只能靠调用方接着动作时库有没有动来间接验证。
+  M.click(MAP.first_hit[1], MAP.first_hit[2])
+  ffi.C.usleep(600000)
+  return true
 end
 
 -- 只发不搜：点输入框 → 清空 → 打字 → 点 Send
+-- 判据：点完 Send 后库被写 = 消息真的落到会话里了（不是「输入框看起来空了」）
 function M.send(text)
   if not text or text == "" then die("send 需要文字") end
 
-  act_and_wait(function() M.click(MAP.input[1], MAP.input[2]) end,
-    REGION.input_box, 2000, "输入框获得焦点")
-
-  M.clear()
+  M.click(MAP.input[1], MAP.input[2])       -- 聊天输入框
+  ffi.C.usleep(200000)
+  M.clear()                                 -- 否则新字跟残留拼成「你好你好」
   M.type(text)
-
-  -- Send 按钮从灰变绿 = 字进去了，可发
-  local armed = act_and_wait(function() end, REGION.send_btn, 2500, "Send 按钮可用")
-  if not armed then
-    -- 拍一次当前状态给上层看，别静默失败
-    io.stderr:write("wx: Send 按钮无变化，仍尝试点击\n")
-  end
-
-  -- 点 Send（不是回车），再等输入框被清空 = 真的发出去了
-  local base_input = snap(REGION.input_box)
-  M.click(MAP.send[1], MAP.send[2])
-  local cleared = M.wait_change(REGION.input_box, base_input, 3000, "输入框清空")
-  return cleared
+  ffi.C.usleep(200000)
+  return act_and_wal(function() M.click(MAP.send[1], MAP.send[2]) end, 4000, "发消息")
 end
 
 -- 搜 + 发
@@ -268,8 +308,14 @@ elseif sub == "shot" then
     print(popen_ok(WAYLAND_ENV .. " grim -o HDMI-A-1 " .. out) and ("shot " .. out) or "shot 失败")
   end
 elseif sub == "map" then
+  if MAP._source then print("来源 " .. MAP._source) else print("来源 内置兜底") end
+  local ks = {}
   for k, v in pairs(MAP) do
-    print(string.format("%-11s %d %d", k, v[1], v[2]))
+    if type(v) == "table" and #v == 2 then ks[#ks + 1] = k end
+  end
+  table.sort(ks)
+  for _, k in ipairs(ks) do
+    print(string.format("%-11s %d %d", k, MAP[k][1], MAP[k][2]))
   end
 else
   print([[
