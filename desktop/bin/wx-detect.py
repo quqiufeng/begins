@@ -2,18 +2,22 @@
 """微信新消息检测 —— 只认数据库页内容变化，不靠 OCR、不靠截图。
 
 判据(经实测标定):
-  message_0.db / message_0.db-wal 在【空闲 95 秒零事件】, 而 biz_message_0.*
-  和 session.* 有每 10 秒的后台刷写噪声 -> 所以只盯 message_0.*。
+  message_0.* 在【空闲 95 秒零事件】, 而 biz_message_0.* / session.* 每 10 秒
+  就有后台刷写噪声 -> 所以只盯 message 目录下的 message_0 和 message_fts。
 
-  再进一步: WAL checkpoint 会重写文件头(seq/salt 变, 852 个帧页全都还在),
-  这不是新消息。因此比较【跳过 32 字节文件头之后的整段 body hash】,
-  body 变了才算真消息。这样 checkpoint 噪声被彻底滤掉。
+  再进一步, 只盯两个 -wal, 不盯主 .db: 新消息先落 WAL, 约 10 秒后 checkpoint
+  会把同样那些页拷进主 .db —— 主库 body 是真的变了(头过滤挡不住), 于是同一条
+  消息被数两次。实测 jsonl 里的事件严格成对(<wal,wal> 然后 <db,db>, 互不混),
+  就是"到达"和"checkpoint"两步。
+
+  另外 WAL checkpoint 会重写 32 字节文件头(seq/salt 变, 帧页没换), 这不是新
+  消息。因此比较【跳过 32 字节文件头之后的整段 body hash】, body 变了才算。
 """
 import ctypes, hashlib, json, os, select, socket, struct, subprocess, sys, time
 
 BASE = "/root/xwechat_files/quqiufeng272097579_1782/db_storage/message"
-FILES = [BASE + "/message_0.db",   BASE + "/message_0.db-wal",
-         BASE + "/message_fts.db", BASE + "/message_fts.db-wal"]
+# 只盯 -wal: 主 .db 只在 checkpoint 时变, 盯它等于同一条消息数两次
+FILES = [BASE + "/message_0.db-wal", BASE + "/message_fts.db-wal"]
 NOATIME = getattr(os, "O_NOATIME", 0o1000000)
 
 LOG     = "/tmp/wx-detect.log"
