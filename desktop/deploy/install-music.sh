@@ -46,7 +46,7 @@ for k in music pl-osd gen; do
 	b64put "$src" "$dst" "$mode"
 done
 
-# 语法自检：盒子上的 luajit（123 是 /opt/reader/bin/luajit，不在 PATH）过一遍 loadfile。
+# 语法自检：盒子上的 luajit（在 PATH 里，/usr/local/bin/luajit）过一遍 loadfile。
 # 只查这两个 lua；music.sh 是 sh，用 sh -n。
 ssh "root@$HOST" '
 L=""

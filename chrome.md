@@ -1128,12 +1128,16 @@ apt-get install -y -q sway
 | `libwlroots-0.18` | 0.18.2-3 | sway 的合成后端库（cage 时代一起装的） |
 | `seatd` + `libseat1` | 0.9.1-1 | sway 靠 libseat 拿 DRM master；`systemctl is-active seatd` 必须 active |
 | `dbus-daemon` | 1.16.2-2 | 提供 `/usr/bin/dbus-run-session`（启动命令前缀） |
-| `python3` | 3.x（基系统） | 与合成器无关了：`wx-layout.lua` 走 `/opt/reader/bin/luajit` + FFI，不依赖 python |
+| `python3` | 3.x（基系统） | 与合成器无关了：`wx-layout.lua` 走 PATH 里的 `luajit` + FFI，不依赖 python |
 | `xwayland` | 2:24.1.6-1 | **用不上**：配置里 `xwayland disable`；它是装 cage 时被拽上来的 |
 
 `fonts-noto-cjk` 仍照旧（中文显示），与合成器无关。
 
-配套的落盘文件（仓库 `desktop/` 同步到盒上，见 `desktop/deploy/README.md` 落点表）：
+配套的落盘文件（仓库 `desktop/` 同步到盒上，见 `desktop/deploy/README.md` 落点表）。
+
+> 微信在盒上不是「一个东西」而是**三件**：一次性的操作命令 `wx.lua`、常驻的输入底座
+> `vmoused.service`、常驻的消息检测 `wx-detect.service`。三者的落点、谁拉起、躺了的
+> 症状各不相同，见 `desktop/deploy/README.md` 的「微信（盒子的主入口）：三件不同的东西」。
 
 | 文件 | 盒上落点 | 作用 |
 |---|---|---|
@@ -1162,7 +1166,7 @@ exec dbus-run-session -- sway -c /opt/desktop/wechat.conf
 配置文件里后两行就是"起微信 + 微信退出即退出合成器"：
 
 ```text
-exec /opt/reader/bin/luajit /opt/desktop/bin/wx-layout.lua
+exec luajit /opt/desktop/bin/wx-layout.lua
 exec sh -c '/opt/wechat/wechat --no-sandbox --ozone-platform=wayland \
             --disable-dev-shm-usage --window-size=1280,720; swaymsg exit'
 ```

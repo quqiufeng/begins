@@ -111,6 +111,86 @@ ls -l /proc/$(systemctl show -p MainPID --value desktop)/fd | grep dri   # 有 /
 curl -s --max-time 4 127.0.0.1:9222/json/list | grep title               # 浏览器活着才通
 ```
 
+## 微信（盒子的主入口）：三件不同的东西，别混
+
+微信是盒子最重要的入口——「人手在屏幕上点一下」的需求几乎全落在它身上。
+它由**三件互不替代**的东西组成，形态不同、拉起方式不同、躺了的症状也不同，
+混在一起理解就会排错排歪：**一个是跑完就退的命令，两个是各自攥着一个内核资源的常驻服务。**
+
+| # | 是什么 | 形态 | 仓库文件 → 盒上落点 | 谁拉起 | 躺了的现象 |
+| --- | --- | --- | --- | --- | --- |
+| ① | 操作层 `wx.lua` | **一次性**，跑完退出 | `desktop/bin/wx.lua` → `/opt/desktop/bin/wx.lua` | 人 / 别的脚本，直接 `luajit …` | 没有先兆（它本来就不该常驻）。只在被调用的那一刻报错 |
+| ② | 输入底座 `vmoused` | **常驻**，独占 `/dev/uinput` | `desktop/bin/vmoused.lua` → `/opt/desktop/bin/vmoused.lua`<br>`desktop/deploy/vmoused.service` → `/etc/systemd/system/vmoused.service` | systemd，`Restart=always` | `wx.lua` 每条动作都卡到超时 / 点不动——它等的队列没人吃 |
+| ③ | 新消息检测 `wx-detect` | **常驻**，只读 `-wal` | `desktop/bin/wx-detect.lua` → `/root/wx-detect.lua`<br>`desktop/deploy/wx-detect.service` → `/etc/systemd/system/wx-detect.service` | systemd + `ConditionPathExists` | 微信照常收发、面板一个字不出，**且没有任何单元报错** |
+
+**只有 ② 和 ③ 是 systemd 单元。** ① 不是服务，`systemctl status` 永远查不到它，
+别拿 `systemctl` 去找它、也别指望它常驻——它是「按一下做一件事」的入口：
+
+```sh
+luajit /opt/desktop/bin/wx.lua send "File Transfer" "hello"   # 搜会话 → 进会话 → 发消息
+luajit /opt/desktop/bin/wx.lua open "File Transfer"           # 只进会话
+luajit /opt/desktop/bin/wx.lua map                            # 打印当前坐标表
+```
+
+部署（三件一起装，缺哪件都会让另一件看起来「坏了」）：
+
+```sh
+install -m 755 desktop/bin/wx.lua       /opt/desktop/bin/wx.lua        # ① 一次性
+install -m 644 desktop/bin/wx-pin.lua   /opt/desktop/bin/wx-pin.lua    # ① 的判据模块（dofile）
+install -m 755 desktop/bin/vmoused.lua  /opt/desktop/bin/vmoused.lua   # ② 常驻
+install -m 644 desktop/deploy/vmoused.service /etc/systemd/system/
+install -m 755 desktop/bin/wx-detect.lua /root/wx-detect.lua           # ③ 常驻
+install -m 644 desktop/deploy/wx-detect.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now vmoused.service wx-detect.service
+```
+
+### 三者的关系是单向的，不是一条链
+
+```
+① wx.lua ──写指令行──> /tmp/vmouse.cmd ──> ② vmoused ──uinput──> 内核 ──> sway/微信
+③ wx-detect ───inotify 读 message_*db-wal───> /run/x98h-vfd.sock ──> 面板 (vfdd)
+```
+
+- ① → ②：`wx.lua` 自己不建设备，只往 `/tmp/vmouse.cmd` 追一行，然后轮询队列排空
+  才认为动作做完（`VM_CMD` 可覆盖）。所以 **② 不在时 ① 会安静地等到超时**，
+  这是「点了没反应」的第一现场。
+- ③ 和 ①② **完全无交集**：它不点鼠标、不抓屏、不读微信库内容，只盯两个
+  `-wal` 的 body md5。所以「消息检测正常但发不出去」和「发得出去但面板不响」
+  是两个独立故障，别互相印证。
+
+### 排错顺序（两条路分开走）
+
+**A. 发不出 / 点不动（① ② 这条）**
+
+```sh
+systemctl is-active vmoused                  # 先看 ②，它是唯一会让 ① 静默超时的东西
+systemctl status vmoused --no-pager | head   # Restart=always 也会失败打满 StartLimit
+ls -l /dev/uinput                            # 设备节点没了 vmoused 起不来
+pgrep -af vmoused.lua                        # 应当恰好一条
+tail -20 /tmp/vmouse.cmd                     # 队列堆着不动 = 没人吃（② 挂了）
+```
+
+**B. 收消息不通知（③ 这条）**
+
+```sh
+systemctl status wx-detect --no-pager | head # 注意 conditions，不是 active/failed
+tail -5 /tmp/wx-detect.log                   # 期望 start watching 2/2 files
+pgrep -af wx-detect.lua                      # 应当恰好一条，多一条＝残留双报
+```
+
+`condition failed` 是 ③ 独有的坑：换微信号、库里还没有 `message_0.db-wal` 时它
+**不启动也不报错**，见下面「微信新消息检测」一节。
+
+### 另外几个跟着微信跑、但不常驻的
+
+- `wx-layout.lua` —— 由 `wechat.conf` 的 `exec` 拉起，跟 sway 同生共死（摆窗口：
+  登录页居中、主界面全屏）。它躺了是「微信窗口摊成小方块」。
+- `wx-login.lua` —— 手动执行的登录状态机（认 QR / LOGIN / MAIN），**目前没有
+  任何地方自动调它**，需要时自己 `luajit /opt/desktop/bin/wx-login.lua --json`。
+- `wx-calib.lua` / `wx-pin.lua` —— 校准工具与置顶组判据模块，前者跑一次写
+  `/opt/desktop/deploy/wx-map.lua`，后者被 `wx.lua`、`wx-calib.lua` 共同 `dofile`。
+
 ## 微信的合成器依赖（sway，2026-11-27 起）
 
 微信不属于模式 A（自己拿 master），它要在合成器里跑，所以**盒上必须装合成器包**：
@@ -190,8 +270,8 @@ ONLY=pl-osd desktop/deploy/install-music.sh  # 只补丢的那个（music|pl-osd
 HOST=192.168.1.121 desktop/deploy/install-music.sh
 ```
 
-脚本会先把盒子上的旧文件留成 `<文件>.bak`，推完用盒上的 luajit（123 是
-`/opt/reader/bin/luajit`，**不在 PATH**）过 `loadfile` 语法检查、`sh -n` 查 `music.sh`。
+脚本会先把盒子上的旧文件留成 `<文件>.bak`，推完用盒上的 `luajit`（在 PATH 里，
+`/usr/local/bin/luajit`）过 `loadfile` 语法检查、`sh -n` 查 `music.sh`。
 回滚：`ssh root@x98h 'mv /root/pl-osd.lua.bak /root/pl-osd.lua'`。
 
 | 仓库文件 | 盒子落点 | 权限 |
@@ -222,7 +302,7 @@ systemctl daemon-reload && systemctl enable --now wx-detect.service
 实现是 **LuaJIT + FFI，零 Python/零子进程**：`inotify_init1/inotify_add_watch` 走
 libc，`poll` 等事件，`open+lseek+read` 取 body，md5 走 `libcrypto.so.3` 的 `MD5()`
 （与 python `hashlib.md5` 对同一文件逐字节一致，已交叉验证），面板那截自己
-`AF_UNIX/socket/connect/send/recv`。运行时依赖只有 `/opt/reader/bin/luajit` 和
+`AF_UNIX/socket/connect/send/recv`。运行时依赖只有 PATH 里的 `luajit` 和
 `/lib/aarch64-linux-gnu/libcrypto.so.3`——后者由 openssl 带进来，`luajit -e
 'require("ffi").load("libcrypto.so.3")'` 能加载即可。
 

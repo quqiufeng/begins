@@ -156,7 +156,7 @@ chromium kiosk 没有浏览器 UI，外部网站也不处理 ESC，所以：
 /opt/reader/bin/luajit -e 'dofile("/opt/keybord/explore.lua")' <app> --freeze
 ```
 
-注意盒上 `luajit` 不在 PATH，用 `/opt/reader/bin/luajit`。
+盒上 `luajit` 在 PATH 里（`/usr/local/bin/luajit` → `/opt/reader/bin/luajit`），直接写 `luajit`。
 
 ---
 
