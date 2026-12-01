@@ -4,7 +4,7 @@
 -- 取代已被删掉的 wx-layout.py：老版每条命令 fork 一次 `swaymsg`，一轮轮询要 3~4 个
 -- 子进程；这里直接说 sway 的 i3-ipc 协议（unix socket 上 6 字节 magic "i3-ipc"
 -- + u32 len + u32 type + JSON 载荷），一个常驻连接走完，逻辑与输出逐行不变。
--- 常驻内存 ~5M，只依赖 /opt/reader/bin/luajit。
+-- 常驻内存 ~5M，只依赖 PATH 里的 luajit。
 --
 -- 为什么不用 sway 的 for_window fullscreen enable：
 --   那条规则在 map 那一瞬执行，此时 Wayland 客户端还没报出最终 committed size

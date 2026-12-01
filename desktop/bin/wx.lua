@@ -12,6 +12,8 @@
 --   3. 中文一律用 wtype 直打，不走剪贴板。
 --      wl-copy 是异步领养，粘贴时机不可控，会粘出空。
 --      vmouse 的 type 走 uinput，只能 ASCII，中文打不出来。
+--   4. 搜索完必须按一次 DOWN 让首行高亮，再点它进会话；
+--      点空白坐标、点 first_hit、按回车全都进不去（回车是纯空点击）。
 --
 -- 等待策略：不用固定 sleep。
 --   · 点击/按键走 vmoused 队列，轮询队列排空（usleep 10ms）确认已执行；
@@ -44,7 +46,11 @@ local TMP     = os.getenv("WX_TMP") or "/tmp/wx-lua.ppm"
 -- 一次都没被真正用过，还容易让人以为有两组真值在打架。
 local MAP = {
   search     = { 110,   57 },   -- 搜索框
-  first_hit  = { 167,  148 },   -- 会话列表首行（ESC 关掉搜索下拉之后）
+  -- 搜索词打完、按过一次 DOWN 之后，列表首行的落点。
+  -- 实测值，故意不叫 first_hit：wx-map.lua 里校准器 OCR 出来的 first_hit
+  -- 是「没搜索、没高亮」时的文字框中心（167,126），按下去点在建议行/空白上，
+  -- 和这里是两个不同的界面状态。所以另起名字，并在读表后强制成实测值。
+  list_first = { 200,  224 },
   input      = { 1152, 1403 },  -- 聊天输入框
   send       = { 2513, 1409 },  -- Send 按钮（绿色那个）
   pin_title  = { 140,  104 },   -- 收起态顶部 "NN pinned chats" 标题行（点它展开）
@@ -66,6 +72,10 @@ do
     end
   end
 end
+
+-- 校准表不认识 list_first，上面那段循环不会动它；这里再钉一次实测值，
+-- 防止以后有人把 first_hit 改名回来又把它带偏。
+MAP.list_first = { 200, 224 }
 
 -- 用来判「有没有反应」的区域：{x, y, w, h}
 local REGION = {
@@ -188,30 +198,6 @@ local function snap(region, out)
 end
 M.snap = snap
 
--- 一块区域里「彩色像素」占比：max(R,G,B)-min(R,G,B) > 28 就算彩色。
--- 只用来判置顶组展开/收起，不参与任何「事情有没有做成」的确认（那是 WAL 的活）。
--- 实测 2026-12-01 2560x1440，顶部 (60,90 260x30)：
---   收起 = "NN pinned chats" 灰字  color=0.0000
---   展开 = 第一条置顶的彩色头像  color=0.0179
-local function color_ratio(region)
-  local d = snap(region, TMP)
-  if not d then return nil end
-  local w, h, off = d:match("^P6%s+(%d+)%s+(%d+)%s+%d+%s()")
-  if not w then return nil end
-  w, h, off = tonumber(w), tonumber(h), tonumber(off)
-  local n = w * h
-  if n <= 0 or #d < off + n * 3 - 1 then return nil end
-  local col, i = 0, off
-  for _ = 1, n do
-    local r, g, b = d:byte(i, i + 2)
-    local mx = r > g and (r > b and r or b) or (g > b and g or b)
-    local mn = r < g and (r < b and r or b) or (g < b and g or b)
-    if mx - mn > 28 then col = col + 1 end
-    i = i + 3
-  end
-  return col / n
-end
-
 --------------------------------------------------------------------- 写库判据
 
 -- 为什么不拿截图当判据：画面静止时 sway 不提交新帧，grim 的 screencopy 永远等
@@ -281,56 +267,24 @@ end
 -- 置顶组必须先收起，否则整个左侧列表被第一组撑满：
 -- 展开时常用会话（File Transfer）被挤到屏幕最底 y≈1356，只剩半行，
 -- 后面所有「点会话首行」的坐标全部落空。2026-12-01 用户两次指出这一点。
--- 判据只抓顶部那一行（PIN_TOP）：展开=彩色头像，收起="NN pinned chats" 灰字。
--- 判据拿不到就返回 nil、不点 —— 宁可不收，也不能在不知道状态时乱点
--- （展开态下点 pin_title 位置会切到某条会话，就是以前「没执行还报 ok」的翻版）。
-local PIN_TOP  = {  60,   90, 260,  30 }
-local PIN_HIDE = 0.008
-
--- "Hide pinned chats" 的 y 不能写死：它贴着列表底部，列表滚一动它就跟着动。
--- 2026-12-01 实测同一个会话集，y 一次在 1302、一次在 1397，写死就是碰运气。
--- 这一行只有灰色图标+灰字（没有彩色头像），所以扫 dark（sum<140）而不是 color：
--- 底部那块区域内，从下往上第一个 dark 明显抬头的横带就是它。
--- 实测 y=1300..1430 逐 10px：1330..1359 = 最后一条置顶(dark .09，但有彩色)，
--- 1410..1419 = Hide 行(dark .0665)，中间 1370..1389 是空白(dark 0)。
-local PIN_SCAN = {  20, 1300, 340, 130 }
-local PIN_DARK = 0.030
-
-local function find_pin_hide()
-  local d = snap(PIN_SCAN, TMP)
-  if not d then return nil end
-  local w, h, off = d:match("^P6%s+(%d+)%s+(%d+)%s+%d+%s()")
-  if not w then return nil end
-  w, h, off = tonumber(w), tonumber(h), tonumber(off)
-  if #d < off + w * h * 3 - 1 then return nil end
-
-  local BAND = 10
-  local function dark_at(y0, y1)
-    local dark = 0
-    for y = y0, y1 - 1 do
-      local base = off + y * w * 3
-      for x = 0, w - 1, 2 do
-        local i = base + x * 3
-        local r, g, b = d:byte(i, i + 2)
-        local mx = r > g and (r > b and r or b) or (g > b and g or b)
-        if mx < 140 then dark = dark + 1 end
-      end
-    end
-    return dark / (math.floor((w + 1) / 2) * (y1 - y0))
-  end
-
-  for y = h - BAND, 0, -BAND do          -- 从下往上，第一个「有灰字」的带
-    if dark_at(y, y + BAND) >= PIN_DARK then
-      return PIN_SCAN[2] + y + BAND / 2, PIN_SCAN[1] + math.floor(w / 2)
-    end
-  end
-  return nil
-end
+--
+-- 判据（顶部那条=灰字还是彩色头像）和落点（底部 Hide 行的 y 是活的）全在
+-- wx-pin.lua，这里只负责抓图。以前两边各写一份同参数实现，改一边忘一边就是
+-- 两套真值打架 —— 「状态判不出来还去点」的老病根就是这么来的。
+-- 判据拿不到就返回 nil、不点：宁可不收，也不能在不知道状态时乱点。
+local pin = dofile(os.getenv("WX_PIN") or "/opt/desktop/bin/wx-pin.lua")
 
 function M.pin_state()
-  local r = color_ratio(PIN_TOP)
-  if not r then return nil end
-  return r <= PIN_HIDE and "collapsed" or "expanded", r
+  local d = snap(pin.TOP, TMP)
+  if not d then return nil end
+  return pin.state(d, pin.TOP)
+end
+
+-- 返回 hx, hy；扫不到就 nil（调用方必须当失败处理，不许拿默认值顶上）
+function M.pin_hide_point()
+  local d = snap(pin.SCAN, TMP)
+  if not d then return nil end
+  return pin.find_hide(d, pin.SCAN)
 end
 
 function M.hide_pinned()
@@ -343,8 +297,8 @@ function M.hide_pinned()
     trace("置顶组已收起 (color=%.4f)", r)
     return true
   end
-  local hy, hx = find_pin_hide()
-  if not hy then
+  local hx, hy = M.pin_hide_point()
+  if not hx then
     die("找不到 \"Hide pinned chats\" 那一行（底部扫描没有灰字）")
     return false
   end
@@ -370,17 +324,15 @@ function M.open(name)
   M.type(name)
   ffi.C.usleep(600000)                      -- 等候选列表刷出来
 
-  -- 关键：搜索词一敲下去，微信会弹出一整列「搜索建议」大下拉，
-  -- 它把左侧会话列表整个盖住。此时点 MAP.first_hit 命中的是建议行
-  -- （"Internet search results" 下面那条绿字放大镜），点了不进会话，
-  -- 症状就是 open 返回 true 但右侧仍是空占位图。2026-12-01 实测。
-  -- 所以先 ESC 把下拉收掉，露出真实会话列表，再点列表首行。
-  -- 只能按一次：下拉开着时 ESC = 关下拉（2026-12-01 实测，按完列表恢复、
-  -- 后续发送正常）；但 ESC 连按两下会弹退出登录框（wx-calib.lua 也记着这条），
-  -- 所以这里绝不放循环、不做重试。
-  M.key("ESC")
+  -- 关键（2026-12-01 16:07 实测，别改回去）：
+  -- 搜索词一敲下去，微信弹出一整列「搜索建议」大下拉，把左侧会话列表整个盖住。
+  -- 此时直接点列表坐标命中的是建议行，点了不进会话（症状：右侧仍是空占位图）。
+  -- 回车也不行：wtype -k Return 和 vmoused key ENTER 都试过，前后截图字节
+  -- 完全一致 —— 纯粹的空点击，既不开会话也不发消息。
+  -- 唯一有效的路径是：按一次 DOWN 让列表首行高亮（下拉同时消失），再点这行。
+  M.key("DOWN")
   ffi.C.usleep(400000)
-  M.click(MAP.first_hit[1], MAP.first_hit[2])
+  M.click(MAP.list_first[1], MAP.list_first[2])
   ffi.C.usleep(600000)
   return true
 end
