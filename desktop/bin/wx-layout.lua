@@ -181,7 +181,7 @@ end
 
 --------------------------------------------------------------------- JSON
 
--- 盒上没有 lua-cjson（/opt/reader/bin/luajit 的 package.path 里没有），
+-- 盒上没有 lua-cjson（盒上 luajit 的 package.path 里没有），
 -- 自己写个够用的解码器：tree 里只会出现对象/数组/字符串/数字/布尔/null。
 local decode_value
 

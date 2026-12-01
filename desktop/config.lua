@@ -241,7 +241,7 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 			cmd = env("DESKTOP_BROWSER_CMD",
 				-- 方向键选 URL / OK 进入：先把 navinject 拉起来（常驻，每 2s 把
 				-- /root/browser-nav.js 注入每个 page target，见该脚本头注释）
-				"(setsid nohup /opt/reader/bin/luajit /root/navinject.lua "
+				"(setsid nohup luajit /root/navinject.lua "
 				.. ">>/tmp/navinject.log 2>&1 </dev/null &); "
 				.. "exec dbus-run-session -- cage -- chromium --kiosk --no-sandbox "
 				-- lang/translate：cage 直接起没有 locale，chromium 会判定页面是外语，
