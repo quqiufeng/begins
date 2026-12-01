@@ -440,25 +440,41 @@ local function last_bubble()
     return cnt, (cnt > 0) and math.floor(sx / cnt) or nil
   end
 
-  local top, bottom, midx, gap
+  -- 阈值不能写死。原来定 cnt>=60 是照着「copytest-1705」那种长消息量的，
+  -- 结果短消息（"test" 最宽一行只有 52 个绿像素）整段被跳过，于是往上找到
+  -- 倒数第二条，copy 读回来的永远是上一条。
+  -- 改成：逐行只要见到绿色/纯白就算进气泡（背景是 249 灰，不会误中），
+  -- 靠「连续行」把同一个气泡攒成一段；段内最宽一行还要够宽（>=24）才认，
+  -- 免得把图标、绿点之类的小色块当气泡。
+  local MIN_ROW, MIN_WIDE, GAP = 15, 24, 10
+  local top, bottom, midx, nrow, gap, wide = nil, nil, 0, 0, 0, 0
   for yy = H - 1, 0, -1 do
     local cnt, mx = row(yy)
-    if cnt >= 60 then
-      if not bottom then bottom, midx = yy, mx end
+    if cnt >= MIN_ROW then
+      if not bottom then bottom = yy end
       top, gap = yy, 0
+      midx, nrow = midx + mx, nrow + 1
+      if cnt > wide then wide = cnt end
     elseif bottom then
-      gap = (gap or 0) + 1
-      if gap > 8 then break end          -- 气泡之间的空档，不是同一个气泡了
+      gap = gap + 1
+      if gap > GAP then break end        -- 气泡之间的空档，不是同一个气泡了
     end
   end
-  if not bottom then return nil end
-  return X + midx, Y + math.floor((top + bottom) / 2)
+  if not bottom or nrow == 0 or wide < MIN_WIDE then return nil end
+  return X + math.floor(midx / nrow), Y + math.floor((top + bottom) / 2)
 end
 
 -- 右键菜单第一项（Copy）的 y。x 沿用右键点的 x —— 菜单一定盖住它。
 local function menu_first_item(x, y)
+  -- 搜索窗：菜单贴着右键点往上弹，宽度 ~170、高 ~250，留足余量。
   local W, H = 300, 360
   local X, Y = x - 160, y - H
+  -- 抓图区域必须整块落在屏内。越界不会报错，grim 会把超出的一截补成纯黑，
+  -- 而纯黑正好满足下面「暗像素」的判据：median x 落进黑边 → card() 恒 false
+  -- → 第一项永远找不到，最后在聊天区某行误命中，点下去点到菜单中间。
+  local SW, SH = 2560, 1440
+  if X + W > SW then X = SW - W end
+  if Y + H > SH then Y = SH - H end
   if X < 0 then X = 0 end
   if Y < 0 then Y = 0 end
 
@@ -474,30 +490,86 @@ local function menu_first_item(x, y)
     local o = i + yy * rowbytes + xx * 3
     return d:byte(o), d:byte(o + 1), d:byte(o + 2)
   end
+  -- 菜单卡片的底色是 247，聊天区背景是 249，气泡是 255/绿。
+  -- 这里必须卡死在 247 附近「且排除 249」，早先写成 243..251 把聊天背景也
+  -- 算成卡片，结果聊天气泡的文字行先被命中，first 落在窗口顶部，
+  -- 点下去点的是聊天背景，菜单直接被关掉。
   local function card(xx, yy)
     if xx < 0 or xx >= W or yy < 0 or yy >= H then return false end
     local r, g, b = at(xx, yy)
-    return r >= 243 and r <= 251 and g >= 243 and g <= 251 and b >= 243 and b <= 251
+    return r >= 244 and r <= 248 and g >= 244 and g <= 248 and b >= 244 and b <= 248
   end
 
-  local first, last, gap
+  -- 找出卡片的纵向范围。注意不能「遇到 gap 就 break」：卡片里 Search 和
+  -- Forward 之间有一条分隔线，那一行 247 不足 60 个像素，早先直接 break
+  -- 结果只看到窗口顶上一条 9 行的阴影，卡片根本没扫到。
+  -- 正确做法：先把 >=60 的行收成组，间距 <=6 行（分隔线）的组并起来，
+  -- 再取高度最大的那一组当卡片（阴影组只有几行，自然落选）。
+  local rows = {}
   for yy = 0, H - 1 do
+    local c = 0
+    for xx = 0, W - 1 do if card(xx, yy) then c = c + 1 end end
+    rows[yy] = c
+  end
+  local gs, cur = {}, nil
+  for yy = 0, H - 1 do
+    if rows[yy] >= 60 then
+      if not cur then cur = { top = yy, bot = yy } end
+      cur.bot = yy
+    elseif cur then
+      gs[#gs + 1] = cur; cur = nil
+    end
+  end
+  if cur then gs[#gs + 1] = cur end
+  local mg = {}
+  for _, g in ipairs(gs) do
+    local last = mg[#mg]
+    if last and g.top - last.bot - 1 <= 6 then last.bot = g.bot
+    else mg[#mg + 1] = { top = g.top, bot = g.bot } end
+  end
+  local ctop, cbot
+  for _, g in ipairs(mg) do
+    if not ctop or (g.bot - g.top) > (cbot - ctop) then ctop, cbot = g.top, g.bot end
+  end
+  if not ctop then return nil end
+  if os.getenv("WX_TRACE") then
+    for _, g in ipairs(mg) do
+      io.stderr:write(string.format("wx[trace]:   card grp %d..%d h=%d\n", Y + g.top, Y + g.bot, g.bot - g.top + 1))
+    end
+    io.stderr:write(string.format("wx[trace]:   选中卡片 %d..%d\n", Y + ctop, Y + cbot))
+  end
+
+  -- 卡片左右边界：同一行里 247 的最外两列。暗像素只在卡片内部找，
+  -- 否则窗口右侧/下方的任何深色（黑边、头像、缩略图）都会把 median 拽出去。
+  local midy = math.floor((ctop + cbot) / 2)
+  local clo, chi
+  for xx = 0, W - 1 do
+    if card(xx, midy) then clo = clo or xx; chi = xx end
+  end
+  if not clo or chi - clo < 60 then return nil end
+
+  -- 卡片内第一簇暗像素就是第一项（Copy）。
+  local first, last
+  for yy = ctop, cbot do
     local xs = {}
-    for xx = 0, W - 1 do
+    for xx = clo + 4, chi - 4 do
       local r, g, b = at(xx, yy)
       if (r + g + b) / 3 < 150 then xs[#xs + 1] = xx end
     end
     local mx = xs[math.floor(#xs / 2) + 1]
-    if #xs >= 6 and mx and card(mx, yy - 9) and card(mx, yy + 9) and card(mx + 40, yy) then
+    if #xs >= 4 and mx and card(mx, yy - 8) and card(mx, yy + 8) then
       if not first then first = yy end
-      last, gap = yy, 0
+      last = yy
     elseif first then
-      gap = (gap or 0) + 1
-      if gap > 4 then break end          -- 字的上半/下半之间会空一行，容忍 4 行
+      break                              -- 第一项的上下沿之间不会断开
     end
   end
   if not first then return nil end
-  return Y + math.floor((first + last) / 2)
+  if os.getenv("WX_TRACE") then
+    io.stderr:write(string.format("wx[trace]:   卡片 x %d..%d，第一项 y %d..%d\n",
+      X + clo, X + chi, Y + first, Y + last))
+  end
+  return Y + math.floor((first + last) / 2), X + math.floor((clo + chi) / 2)
 end
 
 -- 返回正文（失败返回 nil）。多行消息保留原样，不做 trim 之外的改动。
@@ -515,10 +587,10 @@ function M.copy_last()
   -- 菜单是异步画的，不是点完就在。实测 150ms 时 grim 抓到的还是旧画面
   -- （PPM 甚至没写完整），250ms 才稳定命中，固定 sleep 就是在赌机器快慢。
   -- 改成轮询抓，直到真的看见卡片里的第一项，最多约 1.6s。
-  local cy
+  local cy, cx
   for _ = 1, 8 do
     ffi.C.usleep(150000)
-    cy = menu_first_item(x, y)
+    cy, cx = menu_first_item(x, y)
     if cy then break end
   end
   if not cy then
@@ -526,9 +598,9 @@ function M.copy_last()
     M.key("ESC")
     return nil
   end
-  trace("菜单 Copy 行 y=%d", cy)
+  trace("菜单 Copy 行 %d,%d", cx, cy)
 
-  M.click(x, cy)
+  M.click(cx, cy)
   ffi.C.usleep(300000)
 
   local t = clip_get()
