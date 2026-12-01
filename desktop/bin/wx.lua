@@ -28,6 +28,7 @@
 --   wx.lua say   <会话名> <文字> 同上，旧名字
 --   wx.lua type  <文字>          只输入不发
 --   wx.lua clear                 清空输入框
+--   wx.lua copy                  复制最末一条消息正文（右键 -> 菜单第一项 Copy）
 --   wx.lua click X Y             点一下（排错用）
 --   wx.lua shot  OUT.png [x y w h]
 --   wx.lua map                   打印坐标表
@@ -156,6 +157,7 @@ local M = {}
 function M.click(x, y)   return vm(string.format("click %d %d", x, y)) end
 function M.key(name)     return vm("key " .. name:upper()) end
 function M.dclick(x, y)  return vm(string.format("dclick %d %d", x, y)) end
+function M.right(x, y)   return vm(string.format("right %d %d", x, y)) end
 function M.alt(name)     return vm("alt " .. name:upper()) end
 
 -- 拖拽：按下 → 分步移动 → 抬起。截图选区就是这么划出来的，
@@ -340,6 +342,10 @@ end
 -- 区域只取 x>=88（左栏工具栏那个绿图标在 x=40，必须排除），y 只到 336（下拉高）。
 local ROW_X, ROW_Y, ROW_W, ROW_H = 88, 96, 270, 240
 
+-- P6 头是 "P6\n<w> <h>\n<max>\n"，第四个头字段（maxval）后面还有「一个」空白
+-- 才是像素数据。find 循环结束时 i 已经落在那个空白上，必须再 +1 跳过它。
+-- 少跳这一字节的后果不是小偏移：每行都错 1 个像素、且整体偏 1 字节，绿色判据
+-- 恒为 0，last_bubble 永远返回 nil（copy 一直报「聊天区没找到气泡」的死因）。
 local function ppm_body(d)
   local i, n = 1, 0
   while n < 4 do
@@ -347,7 +353,7 @@ local function ppm_body(d)
     if not e then return nil end
     i, n = e + 1, n + 1
   end
-  return i
+  return i + 1
 end
 
 local function is_green(r, g, b)
@@ -379,6 +385,158 @@ local function find_local_row()
   end
   if not first then return nil end
   return ROW_Y + math.floor((first + last) / 2)
+end
+
+--------------------------------------------------------------------- 读消息正文
+
+-- 读最末一条消息的正文：右键气泡 -> 点菜单第一项 Copy（英文版就是 Copy）
+-- -> 从 Wayland 剪贴板读回来。不用 OCR，不碰 SQLCipher 库。
+--
+-- 两个位置都不写死：
+--   · 最末气泡：抓聊天区下半屏，从底部往上找第一段「绿色/纯白」行（绿=我方，
+--     255 白=对方；背景是 249，差 6，能分开），点它的水平和竖直中点；
+--   · Copy 那一行：右键菜单贴着气泡往上弹，顶边随右键点漂（实测差 12px）。
+--     判据不是坐标而是「颜色上下文」—— 菜单文字的背景是卡片白(≈247)，
+--     聊天气泡里文字的背景是绿色或纯白，所以「有暗像素 + 上下 9px 是 247」
+--     只可能是菜单行；第一处命中的簇就是第一项 Copy。
+--
+-- 复制前先往剪贴板塞哨兵，读回来还是哨兵就等于「没复制成功」，
+-- 不靠「看起来点了」下结论。
+local CLIP_SENTINEL = "wx-copy-sentinel"
+
+local function clip_get()
+  local p = io.popen(WAYLAND_ENV .. " timeout 3 wl-paste -n 2>/dev/null")
+  local t = p:read("*a") or ""
+  p:close()
+  return t
+end
+
+local function clip_set(s)
+  return popen_ok(WAYLAND_ENV .. " wl-copy -n " .. shq(s))
+end
+
+-- 聊天区：避开右侧头像列和底部输入框（输入框 y≈1360 起）
+local CHAT = { 900, 980, 1600, 370 }
+
+local function last_bubble()
+  local X, Y, W, H = CHAT[1], CHAT[2], CHAT[3], CHAT[4]
+  local out = "/tmp/wx-last.ppm"
+  if not grab(X, Y, W, H, out) then return nil end
+  local d = slurp(out)
+  if not d then return nil end
+  local i = ppm_body(d)
+  if not i then return nil end
+
+  local rowbytes = W * 3
+  local function row(yy)
+    local cnt, sx = 0, 0
+    for xx = 0, W - 1 do
+      local o = i + yy * rowbytes + xx * 3
+      local r, g, b = d:byte(o), d:byte(o + 1), d:byte(o + 2)
+      if is_green(r, g, b) or (r > 251 and g > 251 and b > 251) then
+        cnt = cnt + 1; sx = sx + xx
+      end
+    end
+    return cnt, (cnt > 0) and math.floor(sx / cnt) or nil
+  end
+
+  local top, bottom, midx, gap
+  for yy = H - 1, 0, -1 do
+    local cnt, mx = row(yy)
+    if cnt >= 60 then
+      if not bottom then bottom, midx = yy, mx end
+      top, gap = yy, 0
+    elseif bottom then
+      gap = (gap or 0) + 1
+      if gap > 8 then break end          -- 气泡之间的空档，不是同一个气泡了
+    end
+  end
+  if not bottom then return nil end
+  return X + midx, Y + math.floor((top + bottom) / 2)
+end
+
+-- 右键菜单第一项（Copy）的 y。x 沿用右键点的 x —— 菜单一定盖住它。
+local function menu_first_item(x, y)
+  local W, H = 300, 360
+  local X, Y = x - 160, y - H
+  if X < 0 then X = 0 end
+  if Y < 0 then Y = 0 end
+
+  local out = "/tmp/wx-menu.ppm"
+  if not grab(X, Y, W, H, out) then return nil end
+  local d = slurp(out)
+  if not d then return nil end
+  local i = ppm_body(d)
+  if not i then return nil end
+
+  local rowbytes = W * 3
+  local function at(xx, yy)
+    local o = i + yy * rowbytes + xx * 3
+    return d:byte(o), d:byte(o + 1), d:byte(o + 2)
+  end
+  local function card(xx, yy)
+    if xx < 0 or xx >= W or yy < 0 or yy >= H then return false end
+    local r, g, b = at(xx, yy)
+    return r >= 243 and r <= 251 and g >= 243 and g <= 251 and b >= 243 and b <= 251
+  end
+
+  local first, last, gap
+  for yy = 0, H - 1 do
+    local xs = {}
+    for xx = 0, W - 1 do
+      local r, g, b = at(xx, yy)
+      if (r + g + b) / 3 < 150 then xs[#xs + 1] = xx end
+    end
+    local mx = xs[math.floor(#xs / 2) + 1]
+    if #xs >= 6 and mx and card(mx, yy - 9) and card(mx, yy + 9) and card(mx + 40, yy) then
+      if not first then first = yy end
+      last, gap = yy, 0
+    elseif first then
+      gap = (gap or 0) + 1
+      if gap > 4 then break end          -- 字的上半/下半之间会空一行，容忍 4 行
+    end
+  end
+  if not first then return nil end
+  return Y + math.floor((first + last) / 2)
+end
+
+-- 返回正文（失败返回 nil）。多行消息保留原样，不做 trim 之外的改动。
+function M.copy_last()
+  local x, y = last_bubble()
+  if not x then
+    trace("聊天区没找到气泡")
+    return nil
+  end
+  trace("最末气泡 %d,%d", x, y)
+
+  clip_set(CLIP_SENTINEL)
+  M.right(x, y)
+
+  -- 菜单是异步画的，不是点完就在。实测 150ms 时 grim 抓到的还是旧画面
+  -- （PPM 甚至没写完整），250ms 才稳定命中，固定 sleep 就是在赌机器快慢。
+  -- 改成轮询抓，直到真的看见卡片里的第一项，最多约 1.6s。
+  local cy
+  for _ = 1, 8 do
+    ffi.C.usleep(150000)
+    cy = menu_first_item(x, y)
+    if cy then break end
+  end
+  if not cy then
+    trace("右键菜单第一项没找到")
+    M.key("ESC")
+    return nil
+  end
+  trace("菜单 Copy 行 y=%d", cy)
+
+  M.click(x, cy)
+  ffi.C.usleep(300000)
+
+  local t = clip_get()
+  if t == "" or t:find(CLIP_SENTINEL, 1, true) then
+    trace("剪贴板还是哨兵，复制没生效")
+    return nil
+  end
+  return (t:gsub("\n$", ""))
 end
 
 -- 进会话。2026-12-01 16:40 实测（别再改回去）：
@@ -538,6 +696,14 @@ elseif sub == "snap" then
   end
   local ok = M.screenshot(name, region)
   print(ok and "snap ok" or "snap 未确认（message 库没写）")
+elseif sub == "copy" then
+  local t = M.copy_last()
+  if t then
+    print(t)
+  else
+    io.stderr:write("wx: 没复制到正文\n")
+    os.exit(1)
+  end
 elseif sub == "type" then
   print(M.type(argv[2] or "") and "type ok" or "type 失败")
 elseif sub == "key" then
@@ -592,6 +758,7 @@ else
   wx.lua type  <文字>           只输入
   wx.lua clear                  清空输入框
   wx.lua key   DOWN|ENTER|ESC   按键
+  wx.lua copy                   复制最末一条消息正文（右键 -> 菜单第一项 Copy）
   wx.lua pin   [hide]           看/收起置顶组
   wx.lua click X Y              点一下
   wx.lua dclick X Y             双击
