@@ -37,14 +37,17 @@ local WAYLAND_ENV = "XDG_RUNTIME_DIR=/run/user/0 WAYLAND_DISPLAY=wayland-1"
 local VM_CMD  = os.getenv("VM_CMD") or "/tmp/vmouse.cmd"
 local TMP     = os.getenv("WX_TMP") or "/tmp/wx-lua.ppm"
 
--- 坐标表：优先读 wx-calib.lua 生成的 wx-map.lua（屏幕换了就重跑校准），
--- 读不到才退回下面这组手写兜底值。
+-- 坐标表：优先读 wx-calib.lua 生成的 wx-map.lua（屏幕换了就重跑校准）。
+-- 下面这组是 2026-12-01T13:54 那次校准在 2560x1440 上的快照，故意跟 wx-map.lua
+-- 完全一致 —— 它只是「校准表丢了/读不到」时的等价替身，不是另一套手量数。
+-- 以前这里是手量的 164,54 / 150,136 / 215,104，和校准表是两套数，
+-- 一次都没被真正用过，还容易让人以为有两组真值在打架。
 local MAP = {
-  search     = { 164,   54 },   -- 搜索框
-  first_hit  = { 150,  136 },   -- 搜索结果首行
-  input      = { 1163, 1394 },  -- 聊天输入框
-  send       = { 2518, 1414 },  -- Send 按钮（绿色那个）
-  pin_header = { 215,  104 },   -- 置顶组标题行（点它收起）
+  search     = { 110,   57 },   -- 搜索框
+  first_hit  = { 167,  126 },   -- 搜索结果首行
+  input      = { 1152, 1403 },  -- 聊天输入框
+  send       = { 2513, 1409 },  -- Send 按钮（绿色那个）
+  pin_header = { 140,  103 },   -- 置顶组标题行（点它收起）
 }
 
 do

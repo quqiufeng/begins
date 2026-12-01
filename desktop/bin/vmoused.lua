@@ -1,4 +1,4 @@
-#!/opt/reader/bin/luajit
+#!/usr/bin/env luajit
 -- vmoused.lua —— 常驻虚拟鼠标/键盘（LuaJIT + FFI，取代 vmoused.py）
 --
 -- 为什么必须常驻：这台机器上「每次新建 uinput 设备再点」会被 wlroots 当成新设备

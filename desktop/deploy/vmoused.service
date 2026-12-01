@@ -6,7 +6,7 @@ Wants=systemd-udevd.service
 
 [Service]
 Type=simple
-ExecStart=/opt/reader/bin/luajit /opt/desktop/bin/vmoused.lua
+ExecStart=/usr/local/bin/luajit /opt/desktop/bin/vmoused.lua
 Restart=always
 RestartSec=2
 # 设备建好就绪后，任何 seat 都能立刻用；日志进 journal 方便回看 exec 行
