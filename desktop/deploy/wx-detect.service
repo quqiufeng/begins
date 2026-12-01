@@ -1,12 +1,12 @@
 [Unit]
-Description=WeChat new-message detect (db page-body diff, no OCR)
+Description=WeChat new-message detect (db page-body diff, no OCR) [luajit ffi]
 After=multi-user.target
 # 微信库还不存在时不启动，免得开局就 watch FAILED
 ConditionPathExists=/root/xwechat_files/quqiufeng272097579_1782/db_storage/message/message_0.db-wal
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 /root/wx-detect.py
+ExecStart=/opt/reader/bin/luajit /root/wx-detect.lua
 Restart=always
 RestartSec=5
 # 面板 socket（/run/x98h-vfd.sock）属于 vfdd，本服务只连不占屏

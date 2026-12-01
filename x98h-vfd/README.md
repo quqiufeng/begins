@@ -148,7 +148,8 @@ back to driving the pins directly.
 WeChat 4.x **never** emits `org.freedesktop.Notifications` — installing
 `libnotify4` changes nothing (zero `Notify` on the session bus over minutes of
 watching, confirmed against a database write). So there is no notification
-signal to intercept. `desktop/bin/wx-detect.py` instead watches the message
+signal to intercept. `desktop/bin/wx-detect.lua` (LuaJIT + FFI, no Python)
+instead watches the message
 database itself:
 
 ```
@@ -164,11 +165,14 @@ watched, and a change only counts when the hash of everything past the 32-byte
 header moves. The main `.db` files are deliberately **not** watched: they only
 change at checkpoint, when the same pages get copied in, so watching them
 counted every message twice (arrival, then checkpoint ~10s later).
-Knobs: `DEBOUNCE` (1.5s merge window), `FILES`, `LOG` (`/tmp/wx-detect.log`),
-`EVENTS` (`/run/wx-newmsg.jsonl`, one JSON line per message),
-`STATE` (`/run/wx-detect.state`, keeps the counter across restarts).
+Knobs: `DEBOUNCE` (1.5s merge window), `FILES`, and the same four paths as env
+overrides — `WX_LOG` (`/tmp/wx-detect.log`), `WX_EVENTS`
+(`/run/wx-newmsg.jsonl`, one JSON line per message), `WX_STATE`
+(`/run/wx-detect.state`, keeps the counter across restarts), `WX_VFD`
+(`/run/x98h-vfd.sock`); plus `WX_BASE` / `WX_EXTRA` for pointing it at a copy
+while testing. MD5 comes from `libcrypto.so.3`.
 
-Install: `/root/wx-detect.py` + `desktop/deploy/wx-detect.service` →
+Install: `/root/wx-detect.lua` + `desktop/deploy/wx-detect.service` →
 `/etc/systemd/system/`, `systemctl enable --now wx-detect.service`.
 `wechat.conf` no longer execs anything for this beyond `wx-layout.py`.
 
