@@ -1,4 +1,4 @@
-#!/opt/reader/bin/luajit
+#!/usr/bin/env luajit
 -- wxmouse.lua —— 单发虚拟鼠标/键盘（LuaJIT + FFI，取代 wxmouse.py）
 --
 -- 两条路径，自动挑：

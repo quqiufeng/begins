@@ -1,4 +1,4 @@
-#!/opt/reader/bin/luajit
+#!/usr/bin/env luajit
 -- wx-layout.lua —— 微信窗口摆位：登录框居中，主界面全屏（LuaJIT + FFI，零子进程）
 --
 -- 取代已被删掉的 wx-layout.py：老版每条命令 fork 一次 `swaymsg`，一轮轮询要 3~4 个

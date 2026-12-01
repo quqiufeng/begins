@@ -6,7 +6,7 @@ ConditionPathExists=/root/xwechat_files/quqiufeng272097579_1782/db_storage/messa
 
 [Service]
 Type=simple
-ExecStart=/opt/reader/bin/luajit /root/wx-detect.lua
+ExecStart=/usr/local/bin/luajit /root/wx-detect.lua
 Restart=always
 RestartSec=5
 # 面板 socket（/run/x98h-vfd.sock）属于 vfdd，本服务只连不占屏

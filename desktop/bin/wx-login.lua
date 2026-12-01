@@ -1,4 +1,4 @@
-#!/opt/reader/bin/luajit
+#!/usr/bin/env luajit
 -- wx-login.lua —— 微信登录状态机：认状态、该点就点、然后等人、直到主界面。
 -- （LuaJIT + FFI 版，取代 wx-login.py：零 Python，零 ffmpeg，零 swaymsg 子进程）
 --

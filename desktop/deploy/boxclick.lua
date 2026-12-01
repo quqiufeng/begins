@@ -1,4 +1,4 @@
-#!/opt/reader/bin/luajit
+#!/usr/bin/env luajit
 -- boxclick.lua —— 盒上点击 + 截图的唯一可用通路
 --
 -- 背景（反复踩过的坑，别再重试）：

@@ -1,4 +1,4 @@
-#!/opt/reader/bin/luajit
+#!/usr/bin/env luajit
 -- 微信新消息检测（LuaJIT + FFI 版，零 Python）—— 只认数据库页内容变化，
 -- 不靠 OCR、不靠截图、不靠 D-Bus 通知（微信 4.x 根本不发 Notifications）。
 --

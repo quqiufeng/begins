@@ -23,7 +23,7 @@ if [ -x /opt/desktop/lib/kmsflip.so ] && [ -n "${KMSFLIP}" ]; then
 	export LD_PRELOAD=/opt/desktop/lib/kmsflip.so
 	export KMSFLIP_LOG=${KMSFLIP_LOG:-/tmp/kmsflip.log}
 fi
-export LUAJIT=${LUAJIT:-/opt/reader/bin/luajit}
+export LUAJIT=${LUAJIT:-/usr/local/bin/luajit}
 # 「更新Key」二维码里装的是 http://<本机IP>:8080/ —— IP 是 DHCP 分的，换网、
 # 续租换段就变，而 assets/icons/qr.png 是预生成文件，写死了当时的地址。每次起
 # 桌面按当前地址重出一遍（gen_qr.lua FFI 直调 libqrencode + zlib，528² 几毫秒），
