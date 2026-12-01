@@ -362,7 +362,8 @@ set("search", 164, 54, "default")
 set("first_hit", 150, 136, "default")
 set("input", 1163, 1394, "default")
 set("send", 2518, 1414, "default")
-set("pin_header", 215, 104, "default")
+set("pin_title", 140, 104, "default")
+set("pin_hide", 167, 1302, "default")
 
 -- 0.5 残留状态复位：只点搜索框、清空，不许按 ESC。
 -- ESC 在微信里不是"关搜索框"，是退出登录：实测按两下 ESC 弹出了
@@ -404,10 +405,38 @@ if first_row then
   pinned_open = not find_text({ first_row }, "official accounts")
   log("列表首行 '%s' @ %d,%d -> 置顶组%s",
     first_row.text, first_row.gx, first_row.gy, pinned_open and "展开" or "已收起")
-  set("pin_header", first_row.gx, first_row.gy, "ocr")
-  SRC.pin_header = "ocr"
 else
   log("列表首行没读到，置顶状态未知")
+end
+
+-- 置顶这一排控件只跟搜索框的相对位置有关，跟列表首行是谁无关：
+-- 收起态顶部那行 "NN pinned chats" 实测 search+(30,47)（110,57 -> 140,104）。
+-- 展开态底下那行 "Hide pinned chats" 在列表底部，y 随列表高度漂（实测 1302 与 1397
+-- 都出现过），所以不写死，抓底部一条带从下往上找灰字行。
+set("pin_title", MAP.search[1] + 30, MAP.search[2] + 47, "derived")
+log("pin_title   %d,%d  (derived: search+(30,47))", MAP.pin_title[1], MAP.pin_title[2])
+
+-- 落点扫描复用 wx-pin.lua：wx.lua 运行时用的是同一份实现。
+-- 这里再抄一遍的话，改一边忘一边就又变成两套真值（以前吃过这个亏）。
+-- 扫描区域固定 {20,1300,340,130}，所以抓图也照它抓。
+local PIN = dofile(os.getenv("WX_PIN") or "/opt/desktop/bin/wx-pin.lua")
+
+local function scan_pin_hide()
+  local r = PIN.SCAN
+  local p = string.format("%s-hidescan.ppm", OUT_PNG)
+  if not shok(string.format("%s grim -t ppm -g '%d,%d %dx%d' %s",
+       WAYLAND_ENV, r[1], r[2], r[3], r[4], shq(p))) then return nil end
+  local f = io.open(p, "rb")
+  if not f then return nil end
+  local d = f:read("*a"); f:close()
+  return PIN.find_hide(d, r)
+end
+local hx, hy = scan_pin_hide()
+if hx then
+  set("pin_hide", hx, hy, "scan")
+  log("pin_hide    %d,%d  (scan: 底部灰字行)", hx, hy)
+else
+  log("pin_hide    底部没扫到灰字行，用默认 %d,%d", MAP.pin_hide[1], MAP.pin_hide[2])
 end
 
 -- 3. 点搜索框、清空、输入
@@ -492,12 +521,12 @@ local stamp = os.date("%Y-%m-%dT%H:%M:%S")
 local lines = {
   "-- wx-map.lua —— 由 wx-calib.lua 自动生成，勿手改",
   string.format("-- 生成时间：%s   屏幕：%dx%d", stamp, SW, SH),
-  "-- 字段来源：ocr=该块 OCR 命中；derived=按结构推导；default=兜底值（说明没校准上）",
+  "-- 字段来源：ocr=该块 OCR 命中；derived=按结构推导；scan=底部像素扫描；default=兜底值（说明没校准上）",
   "return {",
   string.format("  w = %d, h = %d,", SW, SH),
   string.format("  generated = %q,", stamp),
 }
-for _, name in ipairs({ "search", "first_hit", "input", "send", "pin_header" }) do
+for _, name in ipairs({ "search", "first_hit", "input", "send", "pin_title", "pin_hide" }) do
   local p = MAP[name]
   lines[#lines + 1] = string.format("  %-9s = { %d, %3d },  -- %s", name, p[1], p[2], SRC[name])
 end
@@ -514,7 +543,7 @@ else
   log("已写 %s", MAP_OUT)
 end
 
-for _, n in ipairs({ "search", "first_hit", "input", "send", "pin_header" }) do
+for _, n in ipairs({ "search", "first_hit", "input", "send", "pin_title", "pin_hide" }) do
   print(string.format("%-10s %5d %5d  %s", n, MAP[n][1], MAP[n][2], SRC[n]))
 end
 
