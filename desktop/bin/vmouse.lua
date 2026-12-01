@@ -101,6 +101,7 @@ local KC = {
 }
 V.KC = KC
 V.KC_LEFTCTRL, V.KC_LEFTSHIFT, V.KC_ENTER = 29, 42, 28
+V.KC_LEFTALT = 56
 
 -- 需要按住 shift 的字符 -> 本体
 local SHIFTED = {
@@ -169,7 +170,7 @@ function V.device(opts)
     for _, code in pairs(KC) do
       if not seen[code] then seen[code] = true C.ioctl(fd, UI_SET_KEYBIT, code) end
     end
-    for _, code in ipairs({ V.KC_LEFTCTRL, V.KC_LEFTSHIFT, 15, 1, 14, 111 }) do
+    for _, code in ipairs({ V.KC_LEFTCTRL, V.KC_LEFTSHIFT, V.KC_LEFTALT, 15, 1, 14, 111 }) do
       if not seen[code] then seen[code] = true C.ioctl(fd, UI_SET_KEYBIT, code) end
     end
   end
@@ -258,6 +259,44 @@ end
 function Dev:right(x, y)
   self:move(x, y, 0.10)
   self:press(V.BTN_RIGHT)
+end
+
+-- 拖拽要按下和抬起分开，中间才谈得上移动。
+function Dev:down(button)
+  button = button or V.BTN_LEFT
+  self:ev(V.EV_KEY, button, 1) syn(self)
+end
+
+function Dev:up(button)
+  button = button or V.BTN_LEFT
+  self:ev(V.EV_KEY, button, 0) syn(self)
+end
+
+-- 按下 -> 移到终点 -> 抬起。中间多给几帧，微信截图层的选区跟得上。
+function Dev:drag(x1, y1, x2, y2)
+  self:move(x1, y1, 0.15)
+  self:down(V.BTN_LEFT)
+  sleep(0.15)
+  local steps = 8
+  for i = 1, steps do
+    local t = i / steps
+    self:move(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, 0.04)
+  end
+  sleep(0.20)
+  self:up(V.BTN_LEFT)
+  sleep(0.15)
+end
+
+-- Alt+某键：微信截图是 Alt+A，别拿 Shift 的逻辑套
+function Dev:alt(code)
+  self:ev(V.EV_KEY, V.KC_LEFTALT, 1) syn(self)
+  sleep(0.04)
+  self:ev(V.EV_KEY, code, 1) syn(self)
+  sleep(0.06)
+  self:ev(V.EV_KEY, code, 0) syn(self)
+  sleep(0.04)
+  self:ev(V.EV_KEY, V.KC_LEFTALT, 0) syn(self)
+  sleep(0.04)
 end
 
 -- n>0 向下滚 n 格，n<0 向上

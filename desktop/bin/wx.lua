@@ -126,6 +126,14 @@ local M = {}
 
 function M.click(x, y)   return vm(string.format("click %d %d", x, y)) end
 function M.key(name)     return vm("key " .. name:upper()) end
+function M.dclick(x, y)  return vm(string.format("dclick %d %d", x, y)) end
+function M.alt(name)     return vm("alt " .. name:upper()) end
+
+-- 拖拽：按下 → 分步移动 → 抬起。截图选区就是这么划出来的，
+-- 一步跳到终点会被微信截图层当成「点了一下」，出不来选框。
+function M.drag(x1, y1, x2, y2)
+  return vm(string.format("drag %d %d %d %d", x1, y1, x2, y2), 6000)
+end
 
 -- 中文/任意文本：交给 wtype（zwp_virtual_keyboard_v1）
 -- wtype 没有 -f，只认参数，所以按单引号规则转义后拼进命令。
@@ -343,6 +351,28 @@ end
 M.file = M.send_file
 M.image = M.send_file
 
+-- 发截图：Alt+A 唤起微信截图 → 拖出选区 → 双击确认 → 图片落进输入框 → 点 Send。
+-- 和发文件是两条完全不同的通路，别混：
+--   · 发文件走 GTK FileChooser（回车挂草稿，写 session 库）；
+--   · 截图走微信自己的截图层（不需要文件，双击直接把整屏塞进输入框），
+--     只有点 Send 才写 message 库 —— 所以判据仍然只看 message 库。
+--
+-- 全屏双击，不划选区：微信窗口是独占的（wlroots 全屏 + 独占输入 grab），
+-- 在截图层上拖拽划选区实测不生效（松手后选框退回 "Select" 提示），
+-- 双击任意点 = 选中整个屏幕，这条路稳。
+function M.screenshot(name)
+  M.open(name)
+  ffi.C.usleep(500000)                   -- 会话切换动画收尾
+
+  M.alt("A")                             -- 唤起微信截图
+  ffi.C.usleep(1200000)                  -- 等截图层铺满全屏，太早点下去是在选会话
+
+  M.dclick(1280, 720)                    -- 双击 = 全屏，图片直接进输入框
+  ffi.C.usleep(1500000)                  -- 等缩略图挂进输入框、Send 变绿
+
+  return act_and_wal(function() M.click(MAP.send[1], MAP.send[2]) end, 15000, "发截图")
+end
+
 M.map = MAP
 M.region = REGION
 
@@ -364,6 +394,11 @@ elseif sub == "file" or sub == "image" then
   if not (name and path) then die("用法: wx.lua " .. sub .. " <会话名> <绝对路径>") end
   local ok = M.send_file(name, path)
   print(ok and (sub .. " ok") or (sub .. " 未确认（session 库没动）"))
+elseif sub == "snap" then
+  local name = argv[2]
+  if not (name and name ~= "") then die("用法: wx.lua snap <会话名>") end
+  local ok = M.screenshot(name)
+  print(ok and "snap ok" or "snap 未确认（message 库没写）")
 elseif sub == "type" then
   print(M.type(argv[2] or "") and "type ok" or "type 失败")
 elseif sub == "clear" then
@@ -399,6 +434,7 @@ else
   wx.lua say   <会话名> <文字>  同 send
   wx.lua file  <会话名> <路径>  搜索进会话并发文件/图片
   wx.lua image <会话名> <路径>  同 file
+  wx.lua snap  <会话名>         搜索进会话，Alt+A 双击全屏截图发过去
   wx.lua type  <文字>           只输入
   wx.lua clear                  清空输入框
   wx.lua click X Y              点一下
