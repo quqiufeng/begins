@@ -380,9 +380,7 @@ function M.send_file(name, path)
 
   M.open(name)
 
-  -- 第一段：挑文件。GTK 对话框回车只是把文件挂进输入框（草稿），
-  -- 这一步写的是 session 库，**不代表发出**。别拿它当成功。
-  local sbase = M.session_wal_state()
+  -- 第一段：挑文件。GTK 对话框回车只是把文件挂进输入框（草稿），**不代表发出**。
   M.click(MAP.tool_file[1], MAP.tool_file[2])   -- 文件夹图标
   ffi.C.usleep(2500000)                         -- 等 GTK 对话框画完（实测 1.2s 不够，会点空）
   M.click(MAP.dlg_name[1], MAP.dlg_name[2])     -- File name 输入框
@@ -392,18 +390,11 @@ function M.send_file(name, path)
   ffi.C.usleep(400000)                          -- 等自动补全，太早回车会吃半截路径
   M.key("ENTER")
 
-  local spent = 0
-  local attached = false
-  while spent < 8000 do
-    local cur = M.session_wal_state()
-    if cur and cur ~= sbase then attached = true break end
-    ffi.C.usleep(150000)
-    spent = spent + 150
-  end
-  if not attached then
-    io.stderr:write("wx: 文件没挂上（session 库没动，检查 dlg_name 坐标）\n")
-    return false
-  end
+  -- 不再拿 session 库当"挂上了"的判据：实测挂附件根本不写它
+  -- （16:32 发 tbl.md，session.db-wal 的 size|mtime 一动没动，文件却已经躺在
+  -- 输入框里、Send 已变绿）。这个软检查只会把成功报成失败，误杀整条流程。
+  -- 真正的判据只有一个：点完 Send 后 message 库写没写。
+  ffi.C.usleep(2500000)                         -- GTK 关窗 + 缩略图挂进输入框
 
   -- 第二段：点 Send 才是真发。判据换成 message 库（挂草稿不写它）。
   return act_and_wal(function() M.click(MAP.send[1], MAP.send[2]) end, 15000, "发文件")
