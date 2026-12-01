@@ -143,6 +143,34 @@ nothing ever collides with the clock:
 Text length is unlimited (it scrolls). If the daemon isn't running, the CLI falls
 back to driving the pins directly.
 
+## WeChat notifications (wx-notify)
+
+The box used to have **no notification daemon at all**, so WeChat's
+`org.freedesktop.Notifications.Notify()` calls simply failed and a new message
+was invisible unless you were staring at the screen. `desktop/bin/wx-notify.py`
+claims that name on the **session bus** and forwards each notification to vfdd:
+
+```
+wechat → (session bus) org.freedesktop.Notifications → wx-notify.py
+       → /run/x98h-vfd.sock {"op":"show",...} → vfdd → panel
+```
+
+Install: the script goes to `/opt/desktop/bin/wx-notify.py`, and
+`desktop/deploy/org.freedesktop.Notifications.service` to
+`/usr/share/dbus-1/services/org.freedesktop.Notifications.service` — that makes
+dbus-daemon **start it on demand**, so WeChat's start order no longer matters
+and nothing has to be added to `wechat.conf`. It needs `python3-dbus-next`
+(pure-python asyncio D-Bus — dbus-python would need an attached GLib main loop,
+i.e. python3-gi, and a callback loop we do not otherwise have).
+
+The panel is 4 digits of 7-segment, so only ASCII lights up: a Chinese sender
+name is unrepresentable, hence the fallback `WX1`, `WX2`, … — how many
+notifications in the last `WX_NOTIFY_MERGE` (90 s) window, which is what you
+want at a glance anyway. An ASCII summary (English contact name) scrolls
+instead. Knobs: `WX_NOTIFY_DURATION` (20 s), `WX_NOTIFY_PRIORITY` (10, so it
+still loses to the failed-unit `ERRn` alert at 20), `WX_NOTIFY_LOG`
+(`/tmp/wx-notify.log`).
+
 ## Pushing messages from the fleet
 
 `vfdd` also listens on **TCP 8781**, so any host can post without SSH:

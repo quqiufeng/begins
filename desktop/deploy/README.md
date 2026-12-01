@@ -94,8 +94,8 @@ keybd：
 | `desktop/assets/browser-home.html` | `/root/browser-home.html`（浏览器首页卡片，配置里是绝对路径 `file:///root/browser-home.html`） |
 | `desktop/tools/cdp.py` | `/root/cdp.py`（调 9222 的 CDP 小工具；页面线程卡死时 `Runtime.evaluate` 会超时，判活先看 `curl 127.0.0.1:9222/json/list`） |
 | `desktop/deploy/desktop.service` | `/etc/systemd/system/desktop.service`（含 `XDG_RUNTIME_DIR=/run/user/0`、`LIBSEAT_BACKEND=seatd`，cage/sway 缺前者立即 exit 1） |
-| `desktop/wechat.conf` | `/opt/desktop/wechat.conf`（微信专用 **sway** 配置：**不写死 `mode`**，用 output 的 preferred（123=2560x1440 / 121=3840x2160）+ 壁纸 `bg … fill` + 全窗口 floating + `exec wx-center.py` + 微信退出即 `swaymsg exit`） |
-| `desktop/bin/wx-center.py` | `/opt/desktop/bin/wx-center.py`（`chmod +x`；等 `sway-ipc` socket，`swaymsg` 把微信 resize 1280×720 并居中。只用 python3 标准库） |
+| `desktop/wechat.conf` | `/opt/desktop/wechat.conf`（微信专用 **sway** 配置：**不写死 `mode`**，用 output 的 preferred（123=2560x1440 / 121=3840x2160）+ 壁纸 `bg … fill` + 全窗口 floating + `exec wx-layout.py` + 微信退出即 `swaymsg exit`） |
+| `desktop/bin/wx-layout.py` | `/opt/desktop/bin/wx-layout.py`（`chmod +x`；轮询 `sway-ipc`，按窗口尺寸分流：小窗=登录页 → `fullscreen disable` + 按自身尺寸居中，大窗=主界面 → `fullscreen enable`。不 resize，纯 python3 标准库） |
 | `desktop/assets/wallpaper.png` | `/opt/desktop/assets/wallpaper.png`（swaybg 的背景图，6.0MB。**主机**上用 `desktop/tools/bgra2png.py` 从同目录 `wallpaper.bgra` 转，盒上没 PIL） |
 | `keybord/*.lua`、`keybord/apps/`、`keybord/keys/`、`keybord/maps/` | `/opt/keybord/` 同名 |
 
