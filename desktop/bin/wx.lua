@@ -47,7 +47,8 @@ local MAP = {
   first_hit  = { 167,  148 },   -- 会话列表首行（ESC 关掉搜索下拉之后）
   input      = { 1152, 1403 },  -- 聊天输入框
   send       = { 2513, 1409 },  -- Send 按钮（绿色那个）
-  pin_header = { 140,  103 },   -- 置顶组标题行（点它收起）
+  pin_title  = { 140,  104 },   -- 收起态顶部 "NN pinned chats" 标题行（点它展开）
+  pin_hide   = { 167, 1302 },   -- 展开态底部 "Hide pinned chats"（点它收起）
   tool_file  = { 503,  1409 },  -- 工具栏第三个图标：文件夹（发文件/图片）
   dlg_name   = { 1220,  872 },  -- GTK 选择框底部 File name 输入框
 }
@@ -187,6 +188,30 @@ local function snap(region, out)
 end
 M.snap = snap
 
+-- 一块区域里「彩色像素」占比：max(R,G,B)-min(R,G,B) > 28 就算彩色。
+-- 只用来判置顶组展开/收起，不参与任何「事情有没有做成」的确认（那是 WAL 的活）。
+-- 实测 2026-12-01 2560x1440，顶部 (60,90 260x30)：
+--   收起 = "NN pinned chats" 灰字  color=0.0000
+--   展开 = 第一条置顶的彩色头像  color=0.0179
+local function color_ratio(region)
+  local d = snap(region, TMP)
+  if not d then return nil end
+  local w, h, off = d:match("^P6%s+(%d+)%s+(%d+)%s+%d+%s()")
+  if not w then return nil end
+  w, h, off = tonumber(w), tonumber(h), tonumber(off)
+  local n = w * h
+  if n <= 0 or #d < off + n * 3 - 1 then return nil end
+  local col, i = 0, off
+  for _ = 1, n do
+    local r, g, b = d:byte(i, i + 2)
+    local mx = r > g and (r > b and r or b) or (g > b and g or b)
+    local mn = r < g and (r < b and r or b) or (g < b and g or b)
+    if mx - mn > 28 then col = col + 1 end
+    i = i + 3
+  end
+  return col / n
+end
+
 --------------------------------------------------------------------- 写库判据
 
 -- 为什么不拿截图当判据：画面静止时 sway 不提交新帧，grim 的 screencopy 永远等
@@ -253,9 +278,92 @@ end
 --------------------------------------------------------------------- 动作
 
 -- 进入会话：点搜索框 → 清空 → 打字 → 下键高亮 → 回车
+-- 置顶组必须先收起，否则整个左侧列表被第一组撑满：
+-- 展开时常用会话（File Transfer）被挤到屏幕最底 y≈1356，只剩半行，
+-- 后面所有「点会话首行」的坐标全部落空。2026-12-01 用户两次指出这一点。
+-- 判据只抓顶部那一行（PIN_TOP）：展开=彩色头像，收起="NN pinned chats" 灰字。
+-- 判据拿不到就返回 nil、不点 —— 宁可不收，也不能在不知道状态时乱点
+-- （展开态下点 pin_title 位置会切到某条会话，就是以前「没执行还报 ok」的翻版）。
+local PIN_TOP  = {  60,   90, 260,  30 }
+local PIN_HIDE = 0.008
+
+-- "Hide pinned chats" 的 y 不能写死：它贴着列表底部，列表滚一动它就跟着动。
+-- 2026-12-01 实测同一个会话集，y 一次在 1302、一次在 1397，写死就是碰运气。
+-- 这一行只有灰色图标+灰字（没有彩色头像），所以扫 dark（sum<140）而不是 color：
+-- 底部那块区域内，从下往上第一个 dark 明显抬头的横带就是它。
+-- 实测 y=1300..1430 逐 10px：1330..1359 = 最后一条置顶(dark .09，但有彩色)，
+-- 1410..1419 = Hide 行(dark .0665)，中间 1370..1389 是空白(dark 0)。
+local PIN_SCAN = {  20, 1300, 340, 130 }
+local PIN_DARK = 0.030
+
+local function find_pin_hide()
+  local d = snap(PIN_SCAN, TMP)
+  if not d then return nil end
+  local w, h, off = d:match("^P6%s+(%d+)%s+(%d+)%s+%d+%s()")
+  if not w then return nil end
+  w, h, off = tonumber(w), tonumber(h), tonumber(off)
+  if #d < off + w * h * 3 - 1 then return nil end
+
+  local BAND = 10
+  local function dark_at(y0, y1)
+    local dark = 0
+    for y = y0, y1 - 1 do
+      local base = off + y * w * 3
+      for x = 0, w - 1, 2 do
+        local i = base + x * 3
+        local r, g, b = d:byte(i, i + 2)
+        local mx = r > g and (r > b and r or b) or (g > b and g or b)
+        if mx < 140 then dark = dark + 1 end
+      end
+    end
+    return dark / (math.floor((w + 1) / 2) * (y1 - y0))
+  end
+
+  for y = h - BAND, 0, -BAND do          -- 从下往上，第一个「有灰字」的带
+    if dark_at(y, y + BAND) >= PIN_DARK then
+      return PIN_SCAN[2] + y + BAND / 2, PIN_SCAN[1] + math.floor(w / 2)
+    end
+  end
+  return nil
+end
+
+function M.pin_state()
+  local r = color_ratio(PIN_TOP)
+  if not r then return nil end
+  return r <= PIN_HIDE and "collapsed" or "expanded", r
+end
+
+function M.hide_pinned()
+  local st, r = M.pin_state()
+  if not st then
+    trace("置顶组状态判不出来（抓图失败），跳过收起")
+    return nil
+  end
+  if st == "collapsed" then
+    trace("置顶组已收起 (color=%.4f)", r)
+    return true
+  end
+  local hy, hx = find_pin_hide()
+  if not hy then
+    die("找不到 \"Hide pinned chats\" 那一行（底部扫描没有灰字）")
+    return false
+  end
+  trace("Hide pinned chats 落点 %d,%d", hx, hy)
+  M.click(hx, hy)
+  ffi.C.usleep(700000)
+  local st2, r2 = M.pin_state()
+  if st2 == "collapsed" then
+    trace("置顶组已收起 (color %.4f -> %.4f)", r, r2)
+    return true
+  end
+  die(string.format("置顶组没收起（color %.4f -> %s）", r, st2 and string.format("%.4f", r2) or "?"))
+  return false
+end
+
 function M.open(name)
   if not name or name == "" then die("open 需要一个会话名") end
 
+  M.hide_pinned()                           -- 置顶组先收起，否则列表首行坐标全落空
   M.click(MAP.search[1], MAP.search[2])     -- 搜索框
   ffi.C.usleep(200000)
   M.clear()                                 -- 清掉上次残留的搜索词
@@ -402,8 +510,16 @@ elseif sub == "snap" then
   print(ok and "snap ok" or "snap 未确认（message 库没写）")
 elseif sub == "type" then
   print(M.type(argv[2] or "") and "type ok" or "type 失败")
+elseif sub == "key" then
+  local k = argv[2] or ""
+  if k == "" then die("用法: wx.lua key DOWN|ENTER|ESC|TAB|...") end
+  print(M.key(k) and ("key " .. k .. " ok") or ("key " .. k .. " 超时"))
 elseif sub == "clear" then
   print(M.clear() and "clear ok" or "clear 失败")
+elseif sub == "dclick" then
+  local x, y = tonumber(argv[2]), tonumber(argv[3])
+  if not (x and y) then die("用法: wx.lua dclick X Y") end
+  print(M.dclick(x, y) and "dclick ok" or "dclick 超时")
 elseif sub == "click" then
   local x, y = tonumber(argv[2]), tonumber(argv[3])
   if not (x and y) then die("用法: wx.lua click X Y") end
@@ -416,6 +532,13 @@ elseif sub == "shot" then
       WAYLAND_ENV, w, h, x, y, out)) and ("shot " .. out) or "shot 失败")
   else
     print(popen_ok(WAYLAND_ENV .. " grim -o HDMI-A-1 " .. out) and ("shot " .. out) or "shot 失败")
+  end
+elseif sub == "pin" then
+  local st, r = M.pin_state()
+  print(string.format("置顶组 %s (color=%s)", st or "判不出",
+    r and string.format("%.4f", r) or "?"))
+  if argv[2] == "hide" then
+    print(M.hide_pinned() and "已收起" or "未收起")
   end
 elseif sub == "map" then
   if MAP._source then print("来源 " .. MAP._source) else print("来源 内置兜底") end
@@ -438,7 +561,10 @@ else
   wx.lua snap  <会话名>         搜索进会话，Alt+A 双击全屏截图发过去
   wx.lua type  <文字>           只输入
   wx.lua clear                  清空输入框
+  wx.lua key   DOWN|ENTER|ESC   按键
+  wx.lua pin   [hide]           看/收起置顶组
   wx.lua click X Y              点一下
+  wx.lua dclick X Y             双击
   wx.lua shot  OUT.png [x y w h]
   wx.lua map                    打印坐标表]])
 end
