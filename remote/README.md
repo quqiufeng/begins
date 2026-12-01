@@ -39,6 +39,9 @@ OpenResty 进程里的两层 Lua**：
   装下去的 `www/index.html` + `lua/feed.lua`，装了 openresty 站点就有了。
 
 8081 那个手机遥控页只是这套控制面的**一个客户端**（见第 4 节），能力是它的子集。
+不过它现在已经不只是遥控器了：能直接输一句话敲进 lite（`/api/send`，4.2），
+再用执行过程流（`/api/feed`，4.1）看 lite 每一步在干什么、最后回了什么。
+两条都不需要额外服务 —— 就是 `install.sh` 装下去的 `www/index.html` + `lua/*.lua`。
 
 ---
 
@@ -241,7 +244,8 @@ HOST=192.168.1.121 ./install.sh     # 装到 121
 
 脚本做的事（一次装齐两个站点 + 控制面）：
 
-1. 传页面 `www/index.html`、`www/setup.html`
+1. 传页面 `www/index.html`、`www/setup.html` 和字体 `www/fonts/tsanger.woff2`
+   （页面自包含、不引 CDN，中文字形就靠这个字体文件）
 2. 传 Lua：`lua/remote.lua`（8081 页面）、`lua/feed.lua`（8081 执行过程流）、
    `lua/setup.lua`（8080 配置页）、`lua/qr.lua`（二维码）、
    `lua/bridge.lua` + `lua/api.lua`（控制面）
@@ -301,27 +305,43 @@ http {
 ## 4. 8081 页面接口（白名单）
 
 手机页走的是 `remote.lua`，跟第 1 节的 `/api/` 连的是同一批 socket，只是把能力收敛成
-固定几个动作（键名表 + 写死的 mpv 语义），页面**发不出任意命令**。唯一例外是
-`/api/feed`（见 4.1）：它不连任何 socket，只读 lite 的会话文件，所以和盒子上的
-app 在不在跑无关。
+固定几个动作（键名表 + 写死的 mpv 语义），页面**发不出任意 socket 命令**。两个例外：
+
+- `/api/feed`（4.1）不连 socket，只读 lite 的会话文件，所以和 app 在不在跑无关；
+- `/api/send`（4.2）往 lite 的 tty 敲字，等于在盒子上打字 —— 能力上限就是键盘，
+  仍不是「发任意命令给某个 app」。
 
 | 接口 | 作用 |
 | --- | --- |
 | `GET /api/state` | keybd 焦点 + mpv 曲目/进度/音量/歌单位置 |
 | `POST /api/key {name,count}` | 发一个遥控键（名字限定在 `KEYS` 表） |
 | `POST /api/media {action,delta,value,dir}` | 语义动作：`toggle` `pause` `resume` `next` `prev` `mute` `stop` `volup` `voldn` `volume` `seek` `sel` |
-| `GET /shot.png` | 当前屏：桌面在跑走 `app.capture`；mpv 占屏走 mpv 自己 `screenshot-to-file` |
+| `POST /api/send {text,enter}` | **把一句话敲进 lite**（TIOCSTI 注入 tty，lite 没在跑会自动拉起，见 4.2） |
+| `GET /shot.png` | 当前屏：桌面在跑走 `app.capture`；播放器占 DRM 走 `grabplane` 读平面；mpv 走 mpv 自己 `screenshot-to-file` |
 | `GET /api/feed?file=&off=&t_off=` | **执行过程流**：lite 这一轮都干了什么（见 4.1），返回 `{events,off,t_events,t_off}` |
 | `GET /healthz` | `ok` |
 
 `sel` 的 `dir` 只认 `up`/`down`/`play`，转成 `script-message music-select`，
 交给 `pl-osd.lua` 挪光标 / 换曲。非白名单 action 直接 `unknown action`。
 
+页面（`www/index.html`）自带的块，按从上到下：
+
+| 块 | 行为 |
+| --- | --- |
+| 状态条 | keybd 焦点 + 连接点，1s 轮询 `/api/state` |
+| 媒体卡 | 曲名 / 歌单位置 / 进度 / 音量，点进度条 seek |
+| 上排 5 键 + 方向盘 | 位置与实体遥控器一致，长按连发（`bindHold`） |
+| 指令框 | 输一句话 → `/api/send`；最近 6 条存 `localStorage`，点历史可直接重发 |
+| 执行过程卡 | 发送后用返回的 `feed{file,off}` 起轮询，逐步长出每步工具调用（带转圈/耗时，点开看全量输出） |
+| 回复卡 | 只显示 `say` 正文（简易 md 渲染），右上角「复制」 |
+| 屏幕 | 手动「看屏幕」或「自动刷新」，点小图开大图查看器（适应/1:1，可新标签打开） |
+
 自测（盒子上）：
 
 ```sh
 curl -s 127.0.0.1:8081/api/state | head -c 400
 curl -s -XPOST 127.0.0.1:8081/api/media -d '{"action":"toggle"}'
+curl -s -XPOST 127.0.0.1:8081/api/send  -d '{"text":"现在几点"}'
 curl -s 127.0.0.1:8081/shot.png -o /tmp/shot.png
 ```
 
@@ -357,6 +377,11 @@ curl -s 127.0.0.1:8081/shot.png -o /tmp/shot.png
 单次上限：256 KB / 200 条 / 单段正文 1500 字（`say` 放宽到 6000）；
 `more:true` 表示批次被上限截断，接着用返回的 `off` 再取。
 
+返回里还有 `newest`（当前最新会话名，不传 `file` 时就是它）：lite 重启会新建会话，
+前端发现 `newest != file` 就切过去从 `off=0` 重读，不用自己扫目录。
+`file`/`off` 也不用自己算 —— `POST /api/send` 的成功返回里直接给了发送那一刻的
+`feed{file,off}`，页面拿它起轮询，正好只看到这条指令之后发生的事。
+
 自测（盒子上，先取签名再增量）：
 
 ```sh
@@ -369,12 +394,84 @@ curl -s "127.0.0.1:8081/api/feed?file=<id>.jsonl&off=0&t_off=0" | head -c 300
 > 一抛就把按键/进度刷新全带停。`feed.lua` 三个提前返回分支和正常返回都统一用
 > `cjson.empty_array`，前端另有 `Array.isArray` 兜底。
 
+### 4.2 敲字进 lite `/api/send`（页面指令框的后端）
+
+其它 app 都有 socket，唯独 lite 是个**占着终端的前台进程**：它的 stdin 是 fbterm
+pty 的对端，不在 worker 手里，没法直接写。所以这里用 `TIOCSTI` 把字符塞进 tty 的
+输入队列，fbterm 读出来再喂给 lite —— 等价于在盒子上敲键盘。
+
+```sh
+curl -s -XPOST 127.0.0.1:8081/api/send -d '{"text":"把音乐换成周杰伦"}'
+curl -s -XPOST 127.0.0.1:8081/api/send -d '{"text":"/status","enter":false}'
+```
+
+| 入参 | 说明 |
+| --- | --- |
+| `text` | 要敲的一行，**≤ 300 字节**，不许含控制字符（换行靠 `enter` 加） |
+| `enter` | 默认 `true` 会在末尾补 `\r`（lite 认回车提交）；`false` 只填字不提交 |
+
+返回：
+
+| 字段 | 含义 |
+| --- | --- |
+| `ok` / `error` | 成败；失败会带原因（没 tty、打不开、ioctl 被拒…） |
+| `tty` | 实际注入的 tty（`/dev/pts/N` 或 `/dev/ttyN`） |
+| `via` | `lite` 直注 / `fbterm`（lite 刚起、还没 exec 的窗口期）/ `lite(新起)` |
+| `lite_pid` | 目标进程 pid |
+| `sent` | 成功注入的字节数 |
+| `launched` | 本次为发这条指令把 lite 拉起来时，走了哪条路（见下）；没拉就是空 |
+| `foreground` / `active` | 注入是否真的显示在当前 VT 上（`active` 是此刻的 `/sys/class/tty/tty0/active`） |
+| `feed` | `{file,off}`，**发送那一刻**最新会话的末尾游标，直接拿去轮询 4.1 |
+
+**找 tty 的顺序**（`lite_tty()`）：
+
+1. `pgrep -f lua/main.lua` 里取第一个 stdin 真是 tty 的 pid（`/proc/<pid>/fd/0`
+   → `/dev/pts/N` 或 `/dev/ttyN`）。不能只取第一个 pid：`pgrep -f` 会匹配到
+   `io.popen` 自己那条 `sh -c`，命令行里带着同样的串。
+2. 退到 `fbterm` 的 stdin（lite 刚起、还没 exec 到 luajit 的几百毫秒）。
+3. 都没有 → **不假装成功**：先把 lite 拉起来，再重试注入（见下）。
+
+**lite 没在跑会自动拉起**（遥控「返回」把 lite 退掉之后，手机上再发指令不应该
+石沉大海）：
+
+- 桌面在跑 → 发 `{"cmd":"click","id":"open.lite"}`，让它按用户点图标同一条路起
+  （它先 suspend 让出 DRM master、绑 fbcon，再 `/root/lite.sh`）。列表里没有
+  lite（桌面停在某个目录/预览里）就 `app.goto` 回首页重试一次。
+- 桌面没在跑 → 没人和 lite.sh 抢 master，直接 `setsid /root/lite.sh`。
+- 起完轮询等 stdin 变成 tty，最多 25s；超时回 504 并说明「已让桌面起 lite，但没等到 tty」。
+- **借桌面的手起**，不自己 `openvt`：桌面此刻还握着 DRM master 在画自己那层，
+  直接起就是两边抢主 plane —— 现象是「指令发出去了，屏幕上没反应」。
+
+**两个必须记住的坑**：
+
+- **payload 里绝不能带 ESC。** lite 在电视端是 `LITE_ESC_QUIT=1` 起的，空闲时 ESC
+  就是退出键；先来一个 ESC 等于每发一条指令替用户按一次「返回」，lite 直接退掉，
+  字符堆进没人读的队列，屏幕上看什么都没有。
+- **`ioctl(fd, TIOCSTI, &c)` 第三参数是指针，不是字符值。** 内核走 `get_user(ch, p)`；
+  早先直接传 `cast("char", byte)` → 从那个小地址取字节 → `EFAULT`，被误判成
+  「内核没开 legacy_tiocsti」。
+
+**前置条件**：`dev.tty.legacy_tiocsti = 1`（6.2 之后内核把它当安全后门关掉了；123 上
+实测已是 1）+ worker 能拿到 `CAP_SYS_ADMIN`（现在是 `user root`）。为 0 时注入回
+`EPERM`，可临时 `sysctl -w dev.tty.legacy_tiocsti=1`。
+
+注入只保证「字符进了输入队列」，不保证 lite 一定执行 —— 所以返回里给了
+`foreground`：为 `false` 说明 tty 存在但不在当前 VT（比如用户在播放器里），
+页面会提示「已送入 /dev/pts/3（当前前台是 tty1）」，后续到底跑没跑，看 `feed`。
+
 ---
 
 ## 5. 已知边界
 
-- 桌面被外部 app（音乐 / 播放器 / 阅读器）占着时它不答 `app.capture`：
-  音乐、播放器有 mpv 兜底截图；**阅读器占屏时截不到**，`/shot.png` 回 503 并说明。
+- 桌面被外部 app（音乐 / 播放器 / 阅读器）占着时它不答 `app.capture`。
+  `/shot.png` 是**四级回退**：桌面 `app.capture` → mpv `screenshot-to-file` →
+  播放器占 DRM 时 `grabplane` 读上屏平面再转 jpg → lite TUI 期间直接 `dd /dev/fb0`
+  一屏。全失败才 503，且四种原因分开列（以前把 mpv 的错算到桌面上）。
+  阅读器是 kmsdrm 直画、不经过 fbcon，最后一级未必跟得上，那一档可能真截不到。
+- `/api/send` 只保证「字符进了 tty 输入队列」：lite 正在跑别的命令、或 tty 不在当前
+  VT（`foreground:false`）时会排队/看不见。要确认到底执行没执行，看 `/api/feed`。
+- `/api/send` 依赖 `dev.tty.legacy_tiocsti=1` + root worker；关掉这个 sysctl 注入一律
+  `EPERM`。它也是这个站点唯一的「写」能力：能敲字就能敲命令，所以 8081 只该在内网。
 - keybd 焦点靠 400ms 内的探测缓存，偶尔回空；页面侧在 mpv 有曲目时兜底显示 `music`。
 - 端口 8081 是写死的（`listen 8081 default_server`），和 8080（配置页）/ 8765（lite serve）错开。
 - 只监听全地址、无鉴权，仅限内网。要外网必须自己套 TLS + 认证。
