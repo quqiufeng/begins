@@ -143,33 +143,36 @@ nothing ever collides with the clock:
 Text length is unlimited (it scrolls). If the daemon isn't running, the CLI falls
 back to driving the pins directly.
 
-## WeChat notifications (wx-notify)
+## WeChat new-message detection (wx-detect)
 
-The box used to have **no notification daemon at all**, so WeChat's
-`org.freedesktop.Notifications.Notify()` calls simply failed and a new message
-was invisible unless you were staring at the screen. `desktop/bin/wx-notify.py`
-claims that name on the **session bus** and forwards each notification to vfdd:
+WeChat 4.x **never** emits `org.freedesktop.Notifications` — installing
+`libnotify4` changes nothing (zero `Notify` on the session bus over minutes of
+watching, confirmed against a database write). So there is no notification
+signal to intercept. `desktop/bin/wx-detect.py` instead watches the message
+database itself:
 
 ```
-wechat → (session bus) org.freedesktop.Notifications → wx-notify.py
-       → /run/x98h-vfd.sock {"op":"show",...} → vfdd → panel
+wechat writes db_storage/message/message_0.db* → inotify → body-hash diff
+       → /run/x98h-vfd.sock {"op":"show","text":"WX n","priority":20} → vfdd → panel
 ```
 
-Install: the script goes to `/opt/desktop/bin/wx-notify.py`, and
-`desktop/deploy/org.freedesktop.Notifications.service` to
-`/usr/share/dbus-1/services/org.freedesktop.Notifications.service` — that makes
-dbus-daemon **start it on demand**, so WeChat's start order no longer matters
-and nothing has to be added to `wechat.conf`. It needs `python3-dbus-next`
-(pure-python asyncio D-Bus — dbus-python would need an attached GLib main loop,
-i.e. python3-gi, and a callback loop we do not otherwise have).
+Why a **body** hash and not the file mtime/size: WAL checkpointing rewrites the
+32-byte header (salt/seq) without changing a single page, so `biz_message_0.*`
+and `session.*` fire every ~10s of pure background noise. Only
+`message_0.db{,-wal}` are watched (idle: 95s and 30 samples, zero events), and
+a change only counts when the hash of everything past the 32-byte header moves.
+Knobs: `DEBOUNCE` (1.5s merge window), `FILES`, `LOG` (`/tmp/wx-detect.log`),
+`EVENTS` (`/run/wx-newmsg.jsonl`, one JSON line per message),
+`STATE` (`/run/wx-detect.state`, keeps the counter across restarts).
+
+Install: `/root/wx-detect.py` + `desktop/deploy/wx-detect.service` →
+`/etc/systemd/system/`, `systemctl enable --now wx-detect.service`.
+`wechat.conf` no longer execs anything for this beyond `wx-layout.py`.
 
 The panel is 4 digits of 7-segment, so only ASCII lights up: a Chinese sender
-name is unrepresentable, hence the fallback `WX1`, `WX2`, … — how many
-notifications in the last `WX_NOTIFY_MERGE` (90 s) window, which is what you
-want at a glance anyway. An ASCII summary (English contact name) scrolls
-instead. Knobs: `WX_NOTIFY_DURATION` (20 s), `WX_NOTIFY_PRIORITY` (10, so it
-still loses to the failed-unit `ERRn` alert at 20), `WX_NOTIFY_LOG`
-(`/tmp/wx-notify.log`).
+name is unrepresentable, hence the counter `WX 1`, `WX 2`, … — how many new
+messages since 00:00, which is what you want at a glance. Priority `20` beats
+the clock (`0`) and equals the failed-unit alert.
 
 ## Pushing messages from the fleet
 
