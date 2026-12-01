@@ -44,7 +44,7 @@ local TMP     = os.getenv("WX_TMP") or "/tmp/wx-lua.ppm"
 -- 一次都没被真正用过，还容易让人以为有两组真值在打架。
 local MAP = {
   search     = { 110,   57 },   -- 搜索框
-  first_hit  = { 167,  126 },   -- 搜索结果首行
+  first_hit  = { 167,  148 },   -- 会话列表首行（ESC 关掉搜索下拉之后）
   input      = { 1152, 1403 },  -- 聊天输入框
   send       = { 2513, 1409 },  -- Send 按钮（绿色那个）
   pin_header = { 140,  103 },   -- 置顶组标题行（点它收起）
@@ -262,15 +262,16 @@ function M.open(name)
   M.type(name)
   ffi.C.usleep(600000)                      -- 等候选列表刷出来
 
-  -- 选结果只能点，不能按键。实测（2026-12-01，微信 4.x）：
-  --   · 直接 ENTER  → 什么都不发生，标题不变
-  --   · DOWN+ENTER → DOWN 把高亮跳到「Internet search results」，
-  --                  ENTER 仍是空动作，结果进错/不进
-  --   · 点首条结果 → 立刻进会话
-  -- 另外搜索词必须是会话名原文（"File Transfer" 带空格）；
-  -- 少个空格就变成搜 Weixin ID，首条会变成「Search Weixin ID: xxx」。
-  -- 进会话不写 WAL（实测：切会话、点搜索都不动库），所以这步没法用库判据确认，
-  -- 只能靠调用方接着动作时库有没有动来间接验证。
+  -- 关键：搜索词一敲下去，微信会弹出一整列「搜索建议」大下拉，
+  -- 它把左侧会话列表整个盖住。此时点 MAP.first_hit 命中的是建议行
+  -- （"Internet search results" 下面那条绿字放大镜），点了不进会话，
+  -- 症状就是 open 返回 true 但右侧仍是空占位图。2026-12-01 实测。
+  -- 所以先 ESC 把下拉收掉，露出真实会话列表，再点列表首行。
+  -- 只能按一次：下拉开着时 ESC = 关下拉（2026-12-01 实测，按完列表恢复、
+  -- 后续发送正常）；但 ESC 连按两下会弹退出登录框（wx-calib.lua 也记着这条），
+  -- 所以这里绝不放循环、不做重试。
+  M.key("ESC")
+  ffi.C.usleep(400000)
   M.click(MAP.first_hit[1], MAP.first_hit[2])
   ffi.C.usleep(600000)
   return true
