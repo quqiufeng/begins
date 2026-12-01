@@ -48,6 +48,8 @@ local MAP = {
   input      = { 1152, 1403 },  -- 聊天输入框
   send       = { 2513, 1409 },  -- Send 按钮（绿色那个）
   pin_header = { 140,  103 },   -- 置顶组标题行（点它收起）
+  tool_file  = { 503,  1409 },  -- 工具栏第三个图标：文件夹（发文件/图片）
+  dlg_name   = { 1220,  872 },  -- GTK 选择框底部 File name 输入框
 }
 
 do
@@ -228,6 +230,18 @@ local function act_and_wal(fn, timeout_ms, label)
 end
 M.act_and_wal = act_and_wal
 
+-- 发文件/图片不吃这套判据：实测 2026-12-01 15:06 发图成功后，
+-- message_0.db-wal 纹丝不动（还停在 15:03:57），真正被写的是
+-- session/session.db-wal。文字消息写 message 库，附件写 session 库，
+-- 两个库分开盯，别混用一个判据。
+local SESSION_WAL = WX_HOME .. "/*/db_storage/session/session.db-wal"
+
+function M.session_wal_state()
+  local out = sh("stat -c '%s|%y' " .. SESSION_WAL .. " 2>/dev/null")
+  if out == "" then return nil end
+  return out
+end
+
 --------------------------------------------------------------------- 动作
 
 -- 进入会话：点搜索框 → 清空 → 打字 → 下键高亮 → 回车
@@ -279,6 +293,56 @@ end
 
 M.say = M.send   -- say 是 send 的旧名字，保留兼容
 
+-- 发文件 / 发图片：同一个入口，微信按扩展名自己决定出图片气泡还是文件气泡。
+-- 流程（2026-12-01 实测走通）：
+--   点工具栏第三个图标（文件夹）→ GTK3 FileChooser 起来 → 点底部 File name
+--   输入框 → 清空 → 打绝对路径 → 回车。
+-- 为什么按回车不点 Open：回车跟 Open 等价，而且不受主题尺寸/按钮位置影响；
+-- 为什么先点 File name：对话框刚起来时焦点在文件列表，直接打字会被
+-- 列表的「按首字母跳转」吃掉。
+-- 路径必须绝对：FileChooser 的 File name 认绝对路径，相对路径会落到 /root 下找不到。
+function M.send_file(name, path)
+  if not (name and name ~= "") then die("send_file 需要会话名（每次都要走搜索）") end
+  if not (path and path ~= "") then die("send_file 需要文件路径") end
+  if path:sub(1, 1) ~= "/" then die("send_file 只收绝对路径：" .. path) end
+  local fh = io.open(path, "rb")
+  if not fh then die("文件读不到（不存在或没权限）：" .. path) end
+  fh:close()
+
+  M.open(name)
+
+  -- 第一段：挑文件。GTK 对话框回车只是把文件挂进输入框（草稿），
+  -- 这一步写的是 session 库，**不代表发出**。别拿它当成功。
+  local sbase = M.session_wal_state()
+  M.click(MAP.tool_file[1], MAP.tool_file[2])   -- 文件夹图标
+  ffi.C.usleep(1200000)                         -- 等 GTK 对话框画完
+  M.click(MAP.dlg_name[1], MAP.dlg_name[2])     -- File name 输入框
+  ffi.C.usleep(200000)
+  M.clear()
+  M.type(path)
+  ffi.C.usleep(400000)                          -- 等自动补全，太早回车会吃半截路径
+  M.key("ENTER")
+
+  local spent = 0
+  local attached = false
+  while spent < 8000 do
+    local cur = M.session_wal_state()
+    if cur and cur ~= sbase then attached = true break end
+    ffi.C.usleep(150000)
+    spent = spent + 150
+  end
+  if not attached then
+    io.stderr:write("wx: 文件没挂上（session 库没动，检查 dlg_name 坐标）\n")
+    return false
+  end
+
+  -- 第二段：点 Send 才是真发。判据换成 message 库（挂草稿不写它）。
+  return act_and_wal(function() M.click(MAP.send[1], MAP.send[2]) end, 15000, "发文件")
+end
+
+M.file = M.send_file
+M.image = M.send_file
+
 M.map = MAP
 M.region = REGION
 
@@ -295,6 +359,11 @@ elseif sub == "say" or sub == "send" then
   if not (name and text) then die("用法: wx.lua " .. sub .. " <会话名> <文字>（每次都走搜索）") end
   local ok = M.send(name, text)
   print(ok and (sub .. " ok") or (sub .. " 未确认（库没写）"))
+elseif sub == "file" or sub == "image" then
+  local name, path = argv[2], argv[3]
+  if not (name and path) then die("用法: wx.lua " .. sub .. " <会话名> <绝对路径>") end
+  local ok = M.send_file(name, path)
+  print(ok and (sub .. " ok") or (sub .. " 未确认（session 库没动）"))
 elseif sub == "type" then
   print(M.type(argv[2] or "") and "type ok" or "type 失败")
 elseif sub == "clear" then
@@ -328,6 +397,8 @@ else
   wx.lua open  <会话名>         搜索并进入会话
   wx.lua send  <会话名> <文字>  搜索进会话并发送（每次都走搜索）
   wx.lua say   <会话名> <文字>  同 send
+  wx.lua file  <会话名> <路径>  搜索进会话并发文件/图片
+  wx.lua image <会话名> <路径>  同 file
   wx.lua type  <文字>           只输入
   wx.lua clear                  清空输入框
   wx.lua click X Y              点一下
