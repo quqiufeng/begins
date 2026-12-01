@@ -20,8 +20,8 @@
 --
 -- 用法：
 --   wx.lua open  <会话名>        搜索并进入会话
---   wx.lua say   <会话名> <文字> 进入会话并发送一条
---   wx.lua send  <文字>          在当前会话直接发（不搜索）
+--   wx.lua send  <会话名> <文字> 搜索进会话并发送（唯一发消息入口，必搜）
+--   wx.lua say   <会话名> <文字> 同上，旧名字
 --   wx.lua type  <文字>          只输入不发
 --   wx.lua clear                 清空输入框
 --   wx.lua click X Y             点一下（排错用）
@@ -254,10 +254,10 @@ function M.open(name)
   return true
 end
 
--- 只发不搜：点输入框 → 清空 → 打字 → 点 Send
+-- 内部：把字打进「当前」会话并点 Send。不搜索，不对外。
 -- 判据：点完 Send 后库被写 = 消息真的落到会话里了（不是「输入框看起来空了」）
-function M.send(text)
-  if not text or text == "" then die("send 需要文字") end
+local function send_here(text)
+  if not text or text == "" then die("发消息需要文字") end
 
   M.click(MAP.input[1], MAP.input[2])       -- 聊天输入框
   ffi.C.usleep(200000)
@@ -267,11 +267,17 @@ function M.send(text)
   return act_and_wal(function() M.click(MAP.send[1], MAP.send[2]) end, 4000, "发消息")
 end
 
--- 搜 + 发
-function M.say(name, text)
+-- 发消息 = 先搜索进会话，再打开发。没有「当前会话直接发」这条捷径：
+-- 用户明确要求每次发消息都走完整搜索流程（点搜索框 → 清空 → 输入会话名 →
+-- 点首条结果 → 点输入框 → 清空 → 输入 → 点 Send）。
+-- 「会话已经开着所以不用搜」看着省事，实际省掉的正是最容易出错、也最该验的那段。
+function M.send(name, text)
+  if not (name and name ~= "") then die("send 需要会话名（每次都要走搜索）") end
   M.open(name)
-  return M.send(text)
+  return send_here(text)
 end
+
+M.say = M.send   -- say 是 send 的旧名字，保留兼容
 
 M.map = MAP
 M.region = REGION
@@ -284,15 +290,11 @@ local sub = argv[1]
 if sub == "open" then
   local ok = M.open(argv[2] or "")
   print(ok and "open ok" or "open 未确认（标题未变）")
-elseif sub == "say" then
+elseif sub == "say" or sub == "send" then
   local name, text = argv[2], argv[3]
-  if not (name and text) then die("用法: wx.lua say <会话名> <文字>") end
-  M.open(name)
-  local ok = M.send(text)
-  print(ok and "say ok" or "say 未确认（输入框未清空）")
-elseif sub == "send" then
-  local ok = M.send(argv[2] or "")
-  print(ok and "send ok" or "send 未确认")
+  if not (name and text) then die("用法: wx.lua " .. sub .. " <会话名> <文字>（每次都走搜索）") end
+  local ok = M.send(name, text)
+  print(ok and (sub .. " ok") or (sub .. " 未确认（库没写）"))
 elseif sub == "type" then
   print(M.type(argv[2] or "") and "type ok" or "type 失败")
 elseif sub == "clear" then
@@ -324,8 +326,8 @@ else
   print([[
 用法:
   wx.lua open  <会话名>         搜索并进入会话
-  wx.lua say   <会话名> <文字>  进入会话并发送
-  wx.lua send  <文字>           当前会话直接发
+  wx.lua send  <会话名> <文字>  搜索进会话并发送（每次都走搜索）
+  wx.lua say   <会话名> <文字>  同 send
   wx.lua type  <文字>           只输入
   wx.lua clear                  清空输入框
   wx.lua click X Y              点一下
