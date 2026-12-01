@@ -207,11 +207,11 @@ HOST=192.168.1.121 desktop/deploy/install-music.sh
 
 | 仓库文件 | 盒子落点 | 权限 |
 | --- | --- | --- |
-| `desktop/bin/wx-detect.py` | `/root/wx-detect.py` | 755 |
+| `desktop/bin/wx-detect.lua` | `/root/wx-detect.lua` | 755 |
 | `desktop/deploy/wx-detect.service` | `/etc/systemd/system/wx-detect.service` | 644 |
 
 ```sh
-install -m 755 desktop/bin/wx-detect.py         /root/wx-detect.py
+install -m 755 desktop/bin/wx-detect.lua        /root/wx-detect.lua
 install -m 644 desktop/deploy/wx-detect.service /etc/systemd/system/
 systemctl daemon-reload && systemctl enable --now wx-detect.service
 ```
@@ -219,9 +219,19 @@ systemctl daemon-reload && systemctl enable --now wx-detect.service
 它**只是 inotify 监听 + 往 vfdd 推一行字**，不占屏、不抓图、不做 OCR、不碰 D-Bus
 通知（微信 4.x 根本不发 `org.freedesktop.Notifications`，见 `../../x98h.md` §18.1）。
 
+实现是 **LuaJIT + FFI，零 Python/零子进程**：`inotify_init1/inotify_add_watch` 走
+libc，`poll` 等事件，`open+lseek+read` 取 body，md5 走 `libcrypto.so.3` 的 `MD5()`
+（与 python `hashlib.md5` 对同一文件逐字节一致，已交叉验证），面板那截自己
+`AF_UNIX/socket/connect/send/recv`。运行时依赖只有 `/opt/reader/bin/luajit` 和
+`/lib/aarch64-linux-gnu/libcrypto.so.3`——后者由 openssl 带进来，`luajit -e
+'require("ffi").load("libcrypto.so.3")'` 能加载即可。
+
 依赖与硬编码，换机/换号时必须一起改：
 
-- `wx-detect.py` 第 18 行 `BASE = "/root/xwechat_files/<wxid>/db_storage/message"`，
+- `wx-detect.lua` 里的 `BASE = "/root/xwechat_files/<wxid>/db_storage/message"`
+  （也可用环境变量 `WX_BASE` 覆盖，`WX_LOG/WX_STATE/WX_EVENTS/WX_VFD` 同理，
+  `WX_EXTRA` 可追加监听文件——自测时把 `WX_BASE` 指向 `/tmp` 里的副本，
+  **绝不要拿真实 WAL 做 body 变化实验，写它就是损坏微信库**），
   以及 `wx-detect.service` 里的 `ConditionPathExists=…/message/message_0.db-wal`。
   换微信号后这两处路径都要跟着改，否则服务因条件不满足而**静默不启动**（
   `systemctl status` 只显示 `condition failed`）。
@@ -234,7 +244,12 @@ systemctl daemon-reload && systemctl enable --now wx-detect.service
 ```sh
 systemctl is-enabled wx-detect.service && systemctl is-active wx-detect.service
 tail -5 /tmp/wx-detect.log        # 期望 start watching 2/2 files / baseline body hashes recorded
+# 想立刻看到进程形态：pgrep -af wx-detect.lua 应只有一条 luajit（多一条＝有残留）
 ```
+
+`touch` 一下真实的 `message_0.db-wal`（只改 mtime，安全）应当只落一行
+`event(s) settled but body unchanged (checkpoint) -> ignored`——既不误报，也证明
+watch 和 body 读取都活着。
 
 `watch + ...` 只有 2 行（`message_0.db-wal`、`message_fts.db-wal`）。**主 `.db` 故意不监听**：
 checkpoint 会把 WAL 的页真拷进主库，`<db,db>` 事件会紧跟 `<wal,wal>` 10 秒后到，
