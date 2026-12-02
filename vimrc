@@ -95,7 +95,8 @@ set undolevels=1000
 nnoremap <S-Tab> :bp<CR>
 nnoremap <leader>bn :bn<CR>
 nnoremap <leader>bp :bp<CR>
-" <C-f>/<C-t>/<C-x> 是 Vim 自带的翻页/跳转栈/递减数字，别再抢
+" <C-f>/<C-x> 是 Vim 自带的翻页/递减数字，别再抢；
+" <C-t> 原本是 tag 栈回退，本机不用 ctags 跳转栈，改成开树（见下方 NERDTree 段）
 
 " ========== 缩进参考线 ==========
 " 插件默认不随 vim 启动启用，不写这行参考线根本不会出现
@@ -172,6 +173,7 @@ let g:bufExplorerSortBy='mru'
 
 " ========== 快捷键（leader 前缀，全部非递归，leader=逗号 见文件头） ==========
 nnoremap <leader>n :NERDTreeToggle<CR>
+nnoremap <C-t> :NERDTreeToggle<CR>
 nnoremap <leader>t :TlistToggle<CR>
 nnoremap <leader>b :BufExplorer<CR>
 
