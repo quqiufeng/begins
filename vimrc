@@ -121,6 +121,12 @@ let g:SuperTabMappingForward="<c-j>"
 let g:SuperTabMappingBackward="<c-k>"
 
 " ========== fzf.vim ==========
+" 两条腿缺一不可，少一个 :Files 就废：
+"   1) start/fzf   —— junegunn/fzf 本体，提供 autoload 里的 fzf#run
+"   2) start/fzf.vim —— 包装层，提供 :Files :Buffers :BLines 和 fzf#wrap
+"   3) /usr/local/bin/fzf —— 二进制，包装层启动时校验版本（要 ≥0.63），
+"      Debian trixie 的 apt fzf 只有 0.60.3 → 报 "You need to upgrade fzf"，
+"      所以从 GitHub release 装 arm64 包到 /usr/local/bin（盖过 /usr/bin）
 " 插件本身不配键位，命令是 :Files :Buffers :BLines 等；
 " 机器上没有 rg/fd，所以不映射 :Rg（会报错），只用 vim 自己能算的
 nnoremap <leader>f :Files<CR>

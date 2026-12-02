@@ -243,7 +243,10 @@ x98h-vfd/           前面板 6 位数码管守护（纯用户态三线串行 SM
 vim/ vimrc          盒上终端用的精简 vim 与配置（看脚本/改配置）
                     tools/pack-vim.sh 打包 → dist/vim-config-<日期>.tar.gz，
                     包内已改名 .vimrc/.vim，解到 /root 即用；
-                    前置：apt-get install -y vim-nox（UltiSnips 要 +python3）
+                    前置：apt-get install -y vim-nox（UltiSnips 要 +python3）；
+                    fzf 要两条腿：pack 里的 fzf 本体+fzf.vim 包装层（已打进去），
+                    外加二进制 ≥0.63（apt 的 0.60.3 不够，从 GitHub release
+                    取 fzf-*-linux_arm64.tar.gz 装到 /usr/local/bin）
 tools/trim/         lint_includes.py（找彻底缺失的头文件）
                     clean-build.sh（真·全新构建+计时，绕开不删 .o 的 make clean）
                     verify-boot.sh（QEMU 真启动 + ext4 挂载断言）
