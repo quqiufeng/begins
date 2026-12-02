@@ -241,6 +241,9 @@ reader/             阅读器（LuaJIT + MuPDF）：pdf/epub/txt/md 全屏直出
 remote/             盒子控制面（OpenResty）：8080 /api/ + 8081 手机页，把各 app 的 socket 收敛成一条 HTTP
 x98h-vfd/           前面板 6 位数码管守护（纯用户态三线串行 SM1628，只吃 /dev/gpiochip1）
 vim/ vimrc          盒上终端用的精简 vim 与配置（看脚本/改配置）
+                    tools/pack-vim.sh 打包 → dist/vim-config-<日期>.tar.gz，
+                    包内已改名 .vimrc/.vim，解到 /root 即用；
+                    前置：apt-get install -y vim-nox（UltiSnips 要 +python3）
 tools/trim/         lint_includes.py（找彻底缺失的头文件）
                     clean-build.sh（真·全新构建+计时，绕开不删 .o 的 make clean）
                     verify-boot.sh（QEMU 真启动 + ext4 挂载断言）
