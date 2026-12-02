@@ -10,6 +10,12 @@ let mapleader=","
 "         到上游重新下载覆盖，或者删了重新解压。
 " 删除:   rm -rf ~/.vim/pack/vendor/start/<name>
 " 插件在 vimrc 之后由 Vim 自动加载，所以下面的 let g: 设置会先就位
+"
+" 前置要求：UltiSnips 需要 +python3，Debian 的 vim-basic 没有（会弹
+" "Python 3 is not available; UltiSnips is disabled" 满屏红字）。
+" 装 vim-nox，它是 alternatives 里 priority 40 的 vim：
+"   apt-get install -y vim-nox && update-alternatives --set vim /usr/bin/vim.nox
+"   vim --version | tr ' ' '\n' | grep python3   →  +python3
 filetype plugin indent on
 
 " ========== 主题 ==========
