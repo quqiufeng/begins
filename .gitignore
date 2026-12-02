@@ -78,3 +78,6 @@ desktop/assets/icons/qr.png
 
 # ctags 生成的索引（vim 里 <C-f> taglist 用）；每个目录各生成一份，绝不入库
 tags
+
+# vim 发布包产物（tools/pack-vim.sh 生成）
+dist/
