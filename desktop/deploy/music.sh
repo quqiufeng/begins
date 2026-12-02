@@ -37,6 +37,22 @@ VOL=${MUSIC_VOL:-50}
 
 say() { echo "music.sh: $*" >&2; }
 
+# USB 小尾巴（LC2100 这类 UAC 声卡）的硬件音量出厂是压着的：47/63 = -16dB，
+# 掉电重插又回默认值。mpv 的 --volume 是软件音量，抵不过这个衰减，
+# 听着就是「在播但没声/声音发闷」。起播前把它推到 0dB 并解静音。
+# 控件名各声卡不同，失败就放过，别拦着起播。
+card_of_dev() {
+	printf '%s' "$1" | sed -n 's/.*CARD=\([^,]*\).*/\1/p'
+}
+raise_usb_vol() {
+	_c=$(card_of_dev "$DEV")
+	[ -n "$_c" ] || return 0
+	for _s in 'PCM' 'PCM Playback' 'Speaker' 'Master'; do
+		amixer -c "$_c" sset "$_s" 100% unmute >/dev/null 2>&1 && { say "硬件音量 $_c/$_s -> 100%"; return 0; }
+	done
+	return 0
+}
+
 # 上一轮留下的 socket：mpv 启动时自己会 unlink，别提前删（可能正在播）
 rm -f "$SOCK.stale" 2>/dev/null || true
 
@@ -90,6 +106,7 @@ fi
 # 正常退出（桌面 IPC quit / 歌单放完 loop）退出码 0，不进重启分支。
 tries=0
 while :; do
+raise_usb_vol
 mpv --no-config --vo=gpu --gpu-context=drm $GPU_FLAGS --fs --osc=no \
 	--scale="$SCALE" \
 	--ao=alsa --audio-device="$DEV" --volume="$VOL" \
