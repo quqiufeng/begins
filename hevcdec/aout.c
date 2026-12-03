@@ -20,7 +20,10 @@
  *   status | pause | resume | toggle | vol <0..100> | vol +N | vol -N | quit
  *
  * 环境变量：
- *   AOUT_DEV     默认 /dev/snd/pcmC0D0p
+ *   AOUT_DEV     默认 /dev/snd/pcmC0D0p。只当"起点"用：起播时记下这张卡的
+ *                身份（usbid / id），热插拔换了 card 号也能按身份找回并自动
+ *                重开（见下面的"声卡热插拔自愈"）；插拔期间静默消费 PCM，
+ *                画面和上游 ffmpeg 都不受影响。
  *   AOUT_RATE    默认 48000          AOUT_CH  默认 2
  *   AOUT_FMT     s16le|s32le|s24le   AOUT_BUFFER 默认 8192 帧
  *   AOUT_PERIOD  默认 2048 帧        AOUT_SOCK 默认 /tmp/aout.sock
@@ -54,7 +57,8 @@ static int   pcmfd = -1;
 static unsigned int g_rate = 48000, g_ch = 2, g_fmt = SNDRV_PCM_FORMAT_S16_LE;
 static unsigned int g_frame_bytes = 4;
 static snd_pcm_uframes_t g_buf = 8192, g_period = 2048;
-static const char *g_dev = "/dev/snd/pcmC0D0p";
+static char g_dev_path[128] = "/dev/snd/pcmC0D0p";
+static const char *g_dev = g_dev_path;
 #ifndef AOUT_EMBED
 static const char *g_sock = "/tmp/aout.sock";	/* 只有独立模式有控制口 */
 #endif
@@ -200,6 +204,131 @@ static int hw_setup(void)
 	return 0;
 }
 
+/* ---------- 声卡热插拔自愈 ----------
+ * USB 声卡拔了再插，card 号会变（3→5），死记的 /dev/snd/pcmC3D0p 立刻 ENODEV。
+ * 与其让人手动改设备、重开播放器，不如记住这张卡的"身份"：
+ *   usbid —— /proc/asound/cardN/usbid，同一颗 UAC 卡换号换口都不变
+ *   id    —— /proc/asound/cardN/id（板载 codec、HDMI 靠它）
+ * 掉线后按身份重新找节点，找到就 hw_setup 续上；没找到就按采样率静默消费
+ * ring（内容时钟照走，上游 ffmpeg 不会堵住视频），每 500 ms 再试一次。
+ */
+static char g_dev_id[64], g_dev_usbid[32];
+static int    g_dev_offline;   /* 1 = 现在没有可用的 pcm 节点 */
+static double g_retry_t;       /* 上次尝试重开的墙钟（限频 0.5 s） */
+static double g_silent_t0;     /* 静默消费的基准时刻 */
+static long   g_silent_n;      /* 静默消费累计帧（相对基准） */
+static long   g_dev_delay;     /* 掉线瞬间 ALSA 缓冲里还压着多少帧没播 */
+
+static long pcm_delay(void);
+
+static int card_of(const char *path)
+{
+	const char *p = strstr(path, "pcmC");
+
+	if (!p) return -1;
+	return atoi(p + 4);
+}
+
+static int read_attr(int card, const char *name, char *out, size_t n)
+{
+	char f[64], b[64];
+	ssize_t r;
+	int fd;
+
+	snprintf(f, sizeof f, "/proc/asound/card%d/%s", card, name);
+	fd = open(f, O_RDONLY);
+	if (fd < 0) return -1;
+	r = read(fd, b, sizeof b - 1);
+	close(fd);
+	if (r <= 0) return -1;
+	b[r] = 0;
+	while (r > 0 && (b[r - 1] == '\n' || b[r - 1] == '\r')) b[--r] = 0;
+	snprintf(out, n, "%s", b);
+	return 0;
+}
+
+/* 记下当前设备的身份：热插拔后靠它认人，不认 /dev 里的编号 */
+static void dev_identify(void)
+{
+	int card = card_of(g_dev);
+
+	g_dev_id[0] = g_dev_usbid[0] = 0;
+	if (card < 0) return;
+	read_attr(card, "id", g_dev_id, sizeof g_dev_id);
+	read_attr(card, "usbid", g_dev_usbid, sizeof g_dev_usbid);
+}
+
+/* 扫一遍 /proc/asound，找符合要求的节点。
+ *   want = 0  按身份匹配（usbid 优先，其次 id）
+ *   want = 1  任意 USB 卡（UAC 的 usbid 只在 USB 卡下出现）
+ *   want = -1 任意有 pcmC*D0p 的卡
+ * 找到 0 并写路径，找不到 -1。 */
+static int dev_scan(int want, char *out, size_t n)
+{
+	int c;
+
+	for (c = 0; c < 32; c++) {
+		char id[64], usb[32], p[64];
+		struct stat st;
+		int is_usb;
+
+		if (read_attr(c, "id", id, sizeof id) < 0) continue;
+		is_usb = read_attr(c, "usbid", usb, sizeof usb) == 0;
+		if (want >= 0 && (want ? !is_usb : is_usb)) continue;
+		if (want == 0) {
+			/* 有 usbid 就只认 usbid：同一颗 USB 卡换卡号/换口都追得上 */
+			if (g_dev_usbid[0]) {
+				if (!is_usb || strcmp(usb, g_dev_usbid)) continue;
+			} else if (g_dev_id[0] && strcmp(id, g_dev_id)) {
+				continue;
+			}
+		}
+		snprintf(p, sizeof p, "/dev/snd/pcmC%dD0p", c);
+		if (stat(p, &st) < 0) continue;
+		snprintf(out, n, "%s", p);
+		return 0;
+	}
+	return -1;
+}
+
+/* 按身份找"这个节点现在叫什么"。找到 0，设备不在 -1。
+ * 只在"同一个身份"里找回，不会因为 USB 卡拔掉就把声音甩到 HDMI 上——
+ * 用户的预期是"插回来接着响"，不是"自己换一个设备出声"。 */
+static int dev_locate(char *out, size_t n)
+{
+	if (!g_dev_id[0] && !g_dev_usbid[0])
+		/* 起播时就没有任何声卡身份（默认路径本来就不存在）：谁先出现就用谁 */
+		return dev_scan(1, out, n) == 0 ? 0 : dev_scan(-1, out, n);
+	return dev_scan(0, out, n);
+}
+
+/* USB 声卡（UAC）自带硬件音量，重新插上时只有 40% 左右：重开必须再推一次，
+ * 否则"插回去声音变小"又变成一个新的怪现象。 */
+static void dev_hw_volume(void)
+{
+	char cmd[160];
+	int card = card_of(g_dev);
+
+	if (card < 0 || !g_dev_usbid[0]) return;   /* 只有 USB 卡有这一档 */
+	snprintf(cmd, sizeof cmd,
+		 "amixer -c %d sset PCM 100%% unmute >/dev/null 2>&1", card);
+	if (system(cmd) != 0)
+		errno = 0;   /* 没有 amixer / 没 PCM 控件：本地增益还在，不影响出声 */
+}
+
+/* 设备掉线：记下还没播完的那一截，关 fd，进离线态。之后由 play_thread 重开。 */
+static void dev_gone(const char *why)
+{
+	g_dev_delay = pcmfd >= 0 ? pcm_delay() : 0;
+	if (pcmfd >= 0) { close(pcmfd); pcmfd = -1; }
+	if (g_dev_offline) return;
+	g_dev_offline = 1;
+	g_silent_n = 0;
+	g_retry_t = 0;                     /* 下一轮马上试一次 */
+	fprintf(stderr, "aout: 声卡掉线（%s）—— 画面继续，%s插回来自动续上\n",
+		why, g_dev_usbid[0] ? "USB 声卡" : "设备");
+}
+
 /* 已写但还没播出去的帧。
  * SNDRV_PCM_IOCTL_DELAY 是 _IOR（内核 put_user 到你给的指针），arg 传 NULL 会 -EFAULT，
  * 于是 delay 恒 0、played_ms 虚高——x86 上就是这么暴露的。 */
@@ -220,6 +349,72 @@ static long played_frames(void)
 	pthread_mutex_unlock(&lk);
 	d = pcm_delay();
 	return w - d < 0 ? 0 : w - d;
+}
+
+/* 重开：成功 0（音频无缝续上），设备还不在一律 -1。每 0.5 s 最多试一次。 */
+static int dev_reopen(void)
+{
+	char path[128];
+	double now = now_s();
+	int card;
+
+	if (now - g_retry_t < 0.5) return -1;
+	g_retry_t = now;
+
+	if (dev_locate(path, sizeof path) < 0) return -1;
+	if (strcmp(path, g_dev))
+		snprintf(g_dev_path, sizeof g_dev_path, "%s", path);
+	if (hw_setup() < 0) {
+		if (pcmfd >= 0) { close(pcmfd); pcmfd = -1; }
+		return -1;
+	}
+	dev_identify();
+	dev_hw_volume();
+	/* 掉线那一刻缓冲里还压着 g_dev_delay 帧没播；新 fd 的 delay 是 0，
+	 * 不扣掉这一截，played_ms 会往回跳一个 buffer 深度（≈340 ms），
+	 * 画面侧（aclk 慢环）会跟着错一小段。 */
+	pthread_mutex_lock(&lk);
+	g_written -= g_dev_delay;
+	if (g_written < 0) g_written = 0;
+	pthread_mutex_unlock(&lk);
+	g_dev_delay = 0;
+	g_silent_n = 0;
+	g_dev_offline = 0;
+	/* 掉线时正在硬件暂停：新 fd 是 PREPARED，得把暂停补回去 */
+	if (g_paused && g_pause_mode == 1)
+		ioctl(pcmfd, SNDRV_PCM_IOCTL_PAUSE, AOUT_PAUSE_ON);
+	card = card_of(g_dev);
+	if (!g_quiet)
+		fprintf(stderr, "aout: 声卡回来了 → %s（card%d %s %s），音频续上\n",
+			g_dev, card, g_dev_id[0] ? g_dev_id : "?",
+			g_dev_usbid[0] ? g_dev_usbid : "");
+	return 0;
+}
+
+/* 没设备的这段时间：ring 照吃、内容时钟照走。
+ * 不这么做的话 ring 1 s 就满 → 读线程停 → 上游 ffmpeg 卡死在 write(fifo) 上，
+ * 视频那条管道一起停，等于拔一次声卡把整部片子冻住。 */
+static void silent_consume(unsigned int frames)
+{
+	double target, w;
+
+	if (g_silent_n == 0) g_silent_t0 = now_s();
+	g_silent_n += frames;
+	target = g_silent_t0 + (double)g_silent_n / g_rate;
+	w = target - now_s();
+	if (w > 0) {
+		struct timespec ts;
+
+		ts.tv_sec = (time_t)w;
+		ts.tv_nsec = (long)((w - (double)ts.tv_sec) * 1e9);
+		nanosleep(&ts, NULL);
+	} else if (w < -1.0) {          /* 落后超过 1 s（暂停/卡顿之后）：重设基准 */
+		g_silent_t0 = now_s();
+		g_silent_n = 0;
+	}
+	pthread_mutex_lock(&lk);
+	g_written += frames;             /* 内容位置照涨，重开后 played_ms 才连续 */
+	pthread_mutex_unlock(&lk);
 }
 
 /* ---------- 音量：本地整数增益，0..200 ----------------------------------
@@ -278,21 +473,26 @@ static int write_all_frames(const void *buf, unsigned int frames)
 				}
 				continue;
 			}
-			if (errno == EINVAL || errno == ENODEV) {
-				/* 参数被硬件拒了：把现场打出来，别静默退出 */
-				struct snd_pcm_status st;
-				memset(&st, 0, sizeof st);
-				ioctl(pcmfd, SNDRV_PCM_IOCTL_STATUS, &st);
-				fprintf(stderr, "aout: writei EINVAL: 要写 %u 帧(period=%lu buffer=%lu "
-					"fmt=%u rate=%u ch=%u) 状态=%d result=%ld\n",
-					frames - done, (unsigned long)g_period,
-					(unsigned long)g_buf, g_fmt, g_rate, g_ch,
-					st.state, (long)xf.result);
-				return -1;
-			}
 			if (errno == ESTRPIPE || errno == EBADFD) {
-				ioctl(pcmfd, SNDRV_PCM_IOCTL_PREPARE, 0);
-				continue;
+				/* USB 卡 resume 后常见：补一次 prepare 就能继续 */
+				if (ioctl(pcmfd, SNDRV_PCM_IOCTL_PREPARE, 0) == 0) continue;
+				return -2;             /* prepare 都失败 → 按掉线处理 */
+			}
+			if (errno == EINVAL || errno == ENODEV || errno == EBADF) {
+				/* 设备被拔了：节点消失报 ENODEV，缓冲在飞的时候断开报 EINVAL。
+				 * 不是"参数配错了该退出"，交给 play_thread 重开。 */
+				if (!g_quiet) {
+					struct snd_pcm_status st;
+
+					memset(&st, 0, sizeof st);
+					ioctl(pcmfd, SNDRV_PCM_IOCTL_STATUS, &st);
+					fprintf(stderr, "aout: writei %s：要写 %u 帧(period=%lu "
+						"buffer=%lu fmt=%u rate=%u ch=%u) 状态=%d result=%ld\n",
+						strerror(errno), frames - done,
+						(unsigned long)g_period, (unsigned long)g_buf,
+						g_fmt, g_rate, g_ch, st.state, (long)xf.result);
+				}
+				return -2;
 			}
 			return -1;
 		}
@@ -503,9 +703,23 @@ static void *play_thread(void *arg)
 					scale_s32((int *)buf, frames, vol);
 			}
 		}
+
+		if (pcmfd < 0) {
+			/* 声卡不在（拔了/还没插回来）：静默消费这一块，别让上游堵住。
+			 * 每次最多试重开一次（内部限频），插回来就接着出声。 */
+			if (dev_reopen() == 0) {
+				if (write_all_frames(buf, frames) < 0)
+					dev_gone("重开后 writei");
+			} else {
+				silent_consume(frames);
+			}
+			g_last_ok = now_s();
+			continue;
+		}
+
 		if (write_all_frames(buf, frames) < 0) {
-			fprintf(stderr, "aout: writei: %s\n", strerror(errno));
-			break;
+			dev_gone(errno ? strerror(errno) : "writei 失败");
+			continue;              /* 下一轮起走"静默消费 + 重开" */
 		}
 		g_last_ok = now_s();
 	}
@@ -703,7 +917,8 @@ int main(int argc, char **argv)
 			"  命令: status pause resume toggle vol N|+N|-N quit\n", g_sock);
 		return 0;
 	}
-	if ((e = getenv("AOUT_DEV")))    g_dev = e;
+	if ((e = getenv("AOUT_DEV")) && *e)
+		snprintf(g_dev_path, sizeof g_dev_path, "%s", e);
 	if ((e = getenv("AOUT_SOCK")))   g_sock = e;
 	if ((e = getenv("AOUT_RATE")))   g_rate = (unsigned)atoi(e);
 	if ((e = getenv("AOUT_CH")))     g_ch = (unsigned)atoi(e);
@@ -721,8 +936,15 @@ int main(int argc, char **argv)
 	if (g_period == 0) g_period = g_buf / 4;
 	if (g_buf < g_period * 2) g_buf = g_period * 2;
 
-	if (hw_setup() < 0)
-		die("hw_params（声卡被占用？拼 AOUT_BUFFER/AOUT_PERIOD 太大？）");
+	dev_identify();
+	if (hw_setup() < 0) {
+		/* 起播时就没有声卡：别退出，进离线态，插上自动续（见 dev_reopen） */
+		if (pcmfd >= 0) { close(pcmfd); pcmfd = -1; }
+		g_dev_offline = 1;
+		g_retry_t = 0;
+		fprintf(stderr, "aout: 起播时没有可用的声卡 %s —— 先静默，插上自动续\n",
+			g_dev);
+	}
 
 	if (!g_quiet)
 		fprintf(stderr, "aout: %s %u Hz %uch %s buffer=%.0f ms(%lu 帧) period=%.0f ms(%lu 帧)\n",
@@ -787,7 +1009,8 @@ int aout_open(int rate, int ch, const char *fmt, int buf, int period,
 	/* 设备可以被环境变量改：card 号是驱动加载顺序决定的，写死会翻车。
 	 * 2026-11-27：x98h 上 HDMI 卡抢了 index 0，H616 模拟 codec 变成 card1，
 	 * 写死的 pcmC0D0p 于是把声音灌进没接通的 HDMI —— 从头到尾没声，快进重开也没声。 */
-	if ((e = getenv("AOUT_DEV")) && *e) g_dev = e;
+	if ((e = getenv("AOUT_DEV")) && *e)
+		snprintf(g_dev_path, sizeof g_dev_path, "%s", e);
 	if (rate > 0)   g_rate = (unsigned)rate;
 	if (ch > 0)     g_ch = (unsigned)ch;
 	if (buf > 0)    g_buf = (snd_pcm_uframes_t)buf;
@@ -817,9 +1040,17 @@ int aout_open(int rate, int ch, const char *fmt, int buf, int period,
 	}
 	signal(SIGPIPE, SIG_IGN);
 
+	dev_identify();
 	if (hw_setup() < 0) {
+		/* 起播时声卡不在（USB 卡正在插拔）：先离线，play_thread 里每 0.5 s 试一次，
+		 * 插上就自动出声——不用重开播放器。 */
 		if (pcmfd >= 0) { close(pcmfd); pcmfd = -1; }
-		return -1;
+		g_dev_offline = 1;
+		g_retry_t = 0;
+		if (!g_quiet)
+			fprintf(stderr, "aout: 起播时没有可用的声卡 %s —— 先静默，插上自动续\n",
+				g_dev);
+		return 0;
 	}
 	if (!g_quiet)
 		fprintf(stderr, "aout: 内嵌 %s %u Hz %uch buffer=%.0f ms(%lu 帧) period=%.0f ms\n",
