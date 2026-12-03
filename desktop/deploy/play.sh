@@ -565,13 +565,6 @@ subkill() {
 	fi
 }
 
-# 连同「PID 文件丢了的老进程」一起清。只在上字幕抽取之前调一次 ——
-# cleanup_old 在它后面跑，那儿再清就会把刚起的这条一起杀掉（抽出来 0 字节）。
-subkill_all() {
-	subkill
-	pkill -9 -f 'map 0:.*-c:s ass' 2>/dev/null
-}
-
 # ── 清场 ─────────────────────────────────────────────────────
 # 旧实例不杀干净会两个进程抢同一个 DRM master，后起的那条永远不上屏。
 cleanup_old() {
@@ -823,61 +816,105 @@ do_play() {
 		esac
 	fi
 
-	# ── 字幕：抽第一条文本字幕轨，交给播放器用 libass 叠在画面上 ──────────
-	# 为什么抽成文件而不是让播放器自己读容器：播放器只认一个 .ass 路径，
-	# 而片源在 NAS 上（dav:// 是 http），边播边解字幕轨等于把片源再拉一遍，
-	# 还会跟主解码抢带宽。抽一次到 /tmp 最省事，抽不出来就静默没有字幕。
-	# 只认文本轨：PGS/DVD 是位图字幕，盒子上的 libass 没带位图解码（没编
-	# libavcodec），抽出来也是空文件 —— 直接说清楚，别让人等一个不存在的字幕。
+	# ── 外挂字幕：视频同目录的同名 .ass/.ssa/.srt/.vtt 优先 ──────────────
+	# 为什么先看同目录：容器里的文本字幕轨要整片解封装才抽得出来（NAS 百兆
+	# 口要跑几分钟，还跟主解码抢带宽）；同目录丢一份 sidecar 只下几十 KB，
+	# 时间轴和容器轨完全一致，改样式也不用重抽。PLAY_SIDE=0 回到旧行为。
+	_side_norm() { printf '%s' "$1" | tr 'A-Z' 'a-z'; }
+	# 在一个目录里找和片名匹配的字幕 sidecar，命中就打印**文件名**（已解码）。
+	# $1=目录（http URL 或本地路径） $2=片名
+	_side_scan() {
+		_sd=$1; _sb=$2
+		case "$_sd" in
+		http://*|https://*)
+			_ls=$(curl -s -m 8 ${NAS_USER:+-u "$NAS_USER:$NAS_PASS"} \
+				-X PROPFIND -H 'Depth: 1' "$_sd/" 2>/dev/null) || _ls=
+			_ls=$(printf '%s\n' "$_ls" | grep -oE 'href>[^<]+' | sed 's/^href>//')
+			;;
+		*) _ls=$(ls -1 "$_sd" 2>/dev/null) || _ls= ;;
+		esac
+		[ -n "$_ls" ] || return 0
+		_sbn=$(_side_norm "$(url_decode "$_sb")")
+		_sbn=${_sbn%.*}
+		_rank=-1; _h2=
+		for _h in $_ls; do
+			_h=${_h%/}; _h=${_h##*/}
+			_h=$(url_decode "$_h")
+			case "$_h" in
+			*.ass|*.ASS|*.ssa|*.SSA|*.srt|*.SRT|*.vtt|*.VTT) ;;
+			*) continue ;;
+			esac
+			_hb=$(_side_norm "${_h%.*}"); _he=${_h##*.}
+			case "$_hb" in
+			"$_sbn"|"$_sbn".*) ;;
+			*) continue ;;
+			esac
+			_s=0
+			case "$_he" in ass|ASS|ssa|SSA) _s=$((_s + 4)) ;; esac
+			case "$_hb" in *zh*|*chs*|*chi*|*cn*|*中*|*简*) _s=$((_s + 3)) ;; esac
+			if [ "$_s" -gt "$_rank" ]; then _rank=$_s; _h2=$_h; fi
+		done
+		[ -n "$_h2" ] && printf '%s' "$_h2"
+		return 0
+	}
+	pick_side_sub() {
+		case "$SRC" in
+		http://*|https://*) _sdir=${SRC%/*}; _sbase=${SRC##*/} ;;
+		*) _sdir=$(dirname "$SRC"); _sbase=$(basename "$SRC") ;;
+		esac
+		# 同目录优先；没有再往上找两级（整季/整剧的字幕包常丢在上一级）。
+		# 命中就整份下载下来 —— 比从容器轨里抽整片快得多，时间轴还一致。
+		_up=${_sdir%/*}
+		_up2=${_up%/*}
+		_hit=; _sdl=
+		for _try in "$_sdir" "$_up" "$_up2"; do
+			[ -n "$_try" ] || continue
+			_hit=$(_side_scan "$_try" "$_sbase")
+			if [ -n "$_hit" ]; then _sdl=$_try; break; fi
+		done
+		[ -n "$_hit" ] || return 0
+		_so=/tmp/play.sub.ass
+		rm -f "$_so"
+		case "$_sdl" in
+		http://*|https://*)
+			curl -s -m 60 ${NAS_USER:+-u "$NAS_USER:$NAS_PASS"} -o "$_so" \
+				"$_sdl/$(url_enc "$_hit")" ;;
+		*) cp -f "$_sdl/$_hit" "$_so" ;;
+		esac
+		if [ ! -s "$_so" ]; then
+			rm -f "$_so"
+			say "提示：$_sdl 下的 $_hit 拉不下来，退回容器字幕轨"
+			return 0
+		fi
+		case "$_hit" in
+		*.srt|*.SRT|*.vtt|*.VTT)
+			_conv=/tmp/play.sub.a.ass
+			rm -f "$_conv"
+			ffmpeg -y -v error -i "$_so" -c:s ass -f ass "$_conv" >/dev/null 2>&1 ||
+				/usr/bin/ffmpeg -y -v error -i "$_so" -c:s ass -f ass "$_conv" >/dev/null 2>&1 ||
+				true
+			[ -s "$_conv" ] && mv -f "$_conv" "$_so"
+			;;
+		esac
+		SUB=$_so
+		if [ "$_sdl" = "$_sdir" ]; then
+			say "字幕：外挂同目录 $_hit（$(wc -c < "$_so" | tr -d ' ') 字节）"
+		else
+			say "字幕：外挂 ${_sdl##*/}/$_hit（$(wc -c < "$_so" | tr -d ' ') 字节）"
+		fi
+	}
+
+	# ── 字幕：只加载同名外挂文件（存在才有）─────────────────────────────
+	# 不再从容器轨里抽：那是整片解封装一遍，NAS 上百兆口要跑几分钟，还跟
+	# 主解码抢带宽。规则就一句——片子旁边有同名 .ass/.ssa/.srt/.vtt 就读它，
+	# 没有就没字幕。要字幕就往片源目录丢一份同名文件。
 	SUB=""
 	SUB_SCALE=${SUB_SCALE:-1.0}
 	# SUBS=0 彻底关字幕（不探测、不抽、播放器也不开 libass）。排查卡顿
 	# 时能一刀切开「字幕渲染」和「上屏」两条开销。
 	SUBS=${SUBS:-1}
-	if [ "$SUBS" != 0 ] && [ -z "$SUB" ] && [ "$NAKED" = 0 ] && command -v ffprobe >/dev/null 2>&1; then
-		_sl=$(ffprobe -v error $IN_FMT $HTTP_OPT -select_streams s \
-			-show_entries stream=index,codec_name -of csv=p=0 "$SRC" 2>/dev/null)
-		_si=""; _sc=""; _bmp=""
-		while IFS=, read -r _i _c; do
-			[ -z "$_i" ] && continue
-			case "$_c" in
-			subrip|ass|ssa|mov_text|webvtt|text|microdvd|subviewer|sami|realtext)
-				_si=$_i; _sc=$_c; break ;;
-			hdmv_pgs_subtitle|dvd_subtitle|dvb_subtitle|xsub) [ -z "$_bmp" ] && _bmp=$_c ;;
-			esac
-		done <<-EOF
-		$_sl
-		EOF
-		if [ -n "$_si" ]; then
-			_so=/tmp/play.sub.ass
-			rm -f "$_so"
-			subkill_all	# 残留的抽取进程会满速拉整片抢百兆口，先清掉再起新的
-			# 为什么放后台：NAS 上的 mkv 是 http 顺序流，凑齐字幕包要把整片
-			# 解封装一遍（几分钟、几个 G）。以前这里是**同步**等它写完才起
-			# 播放器 —— 表现就是「点了没反应 / 黑屏」，而且那个 ffmpeg 在
-			# 旁边啃 44% CPU、抢 NAS 带宽，跟着一起把播放搞卡。现在丢后台：
-			# 边抽边显（-flush_packets 让它每包就落盘，播放器侧按文件大小
-			# 增量重载），nice 到 19 让播放器优先，超时兜底免得不收尾。
-			# 硬解版 ffmpeg 没编 libass，但字幕「解封装 + 转 ass」用的是自带
-			# 解码器/封装器，不吃 libass；万一是裁剪过没有 ass 封装器的版本，
-			# 再用系统 ffmpeg 补一刀。
-			(
-				timeout 600 nice -n 19 $FFMPEG -y -v error $IN_FMT $HTTP_OPT \
-					-flush_packets 1 -readrate 3 -i "$SRC" -map 0:"$_si" \
-					-c:s ass -f ass "$_so" >/dev/null 2>&1
-				if [ ! -s "$_so" ] && [ "$FFMPEG" != /usr/bin/ffmpeg ] &&
-				   [ -x /usr/bin/ffmpeg ]; then
-					timeout 600 nice -n 19 /usr/bin/ffmpeg -y -v error $IN_FMT \
-						$HTTP_OPT -flush_packets 1 -readrate 3 -i "$SRC" -map 0:"$_si" \
-						-c:s ass -f ass "$_so" >/dev/null 2>&1
-				fi
-			) &
-			echo $! > "$SUBPIDF"
-			SUB=$_so
-			say "字幕：轨 $_si（$_sc）→ $_so（后台抽，限速 3x，边抽边显）"
-		elif [ -n "$_bmp" ]; then
-			say "字幕：只有位图轨（$_bmp），libass 不支持，跳过"
-		fi
+	if [ "$SUBS" != 0 ] && [ -z "$SUB" ] && [ "${PLAY_SIDE:-1}" != 0 ]; then
+		pick_side_sub
 	fi
 	# H.264 硬解这块板子是通的（实测 2026-11-19：1080p h264 解 424 帧
 	# /14.4s ≈ 29.5 fps，gl 后端正常上屏）。2026-11-19 之前那句"H.264 解不出帧、
