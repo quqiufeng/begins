@@ -1245,6 +1245,12 @@ do_play() {
 		# （卡号随驱动加载顺序变），也不会把 HDMI 误当成 USB。
 		# 插上就默认走它；想回 HDMI 给 AUDIO_DEV=/dev/snd/pcmC<n>D0p 显式指定，
 		# 或 AUDIO_PREFER_USB=0 临时关掉这一层。
+		# 继承来的 AUDIO_DEV（env 里上一轮/上一条链留下的）可能已经失效：
+		# USB 卡拔了再插，card 号会变（3→5），死拿着旧节点只会一路 ENODEV。
+		# 存在性过不了就当没给过，下面重新扫一遍；aout 内部也有同样的兜底。
+		if [ -n "${AUDIO_DEV:-}" ] && [ ! -e "$AUDIO_DEV" ]; then
+			AUDIO_DEV=""; AUDIO_DEV_ID=""
+		fi
 		if [ -z "${AUDIO_DEV:-}" ] && [ "${AUDIO_PREFER_USB:-1}" != 0 ]; then
 			for _f in /proc/asound/card*/usbid; do
 				[ -e "$_f" ] || continue
