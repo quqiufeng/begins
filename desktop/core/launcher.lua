@@ -6,7 +6,7 @@
 --
 -- 命令模板可用环境变量覆盖，方便开发机上用假命令验证流程：
 --   DESKTOP_READER_CMD=/opt/reader/build/native-reader
---   DESKTOP_PLAY_CMD=/root/play.sh
+--   DESKTOP_PLAY_CMD=/opt/player/play.sh
 --   DESKTOP_READER_SCRIPT="luajit /opt/reader/main.lua %s"   （%s = 文件路径）
 
 local dav = require("core.dav")

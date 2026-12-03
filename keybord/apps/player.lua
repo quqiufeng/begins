@@ -1,4 +1,4 @@
--- apps/player.lua — 播放器（/root/play.sh + 内置 pctl）自动化模块
+-- apps/player.lua — 播放器（/opt/player/play.sh + 内置 pctl）自动化模块
 --
 -- 播放器进程自带控制口 /tmp/play.sock：一行文本命令，一行 JSON 应答。
 --   status | pos | pause | resume | toggle | mute | vol <±N> | seek <秒> | quit
@@ -15,7 +15,7 @@ local M = {
 }
 
 M.socket = os.getenv("PLAY_SOCK") or "/tmp/play.sock"
-M.play_sh = os.getenv("PLAY_SH") or "/root/play.sh"
+M.play_sh = os.getenv("PLAY_SH") or "/opt/player/play.sh"
 
 -- 键 → 动作名（和 play.sh keys 的动作名一致，方便对照文档）
 M.map = {

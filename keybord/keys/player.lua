@@ -1,6 +1,6 @@
 -- keys/player.lua — 【第二步·固定脚本】盒子遥控 → v4l2hevc 播放器
 --
--- 写死的键码表；动作名对齐 /root/play.sh key <动作> 与播放器控制口 /tmp/play.sock：
+-- 写死的键码表；动作名对齐 /opt/player/play.sh key <动作> 与播放器控制口 /tmp/play.sock：
 --   toggle fwd back fwdmore backmore volup voldn mute menu status quit
 --
 -- 执行：

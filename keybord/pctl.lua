@@ -24,8 +24,8 @@ local CANDIDATES = {}
 for _, p in ipairs({
 	os.getenv("PCTL_LIB") or "",
 	"/opt/keybord/libpctl.so",
-	"/root/libpctl-aarch64.so",
-	"/root/libpctl.so",
+	"/opt/desktop/bin/libpctl-aarch64.so",
+	"/opt/desktop/bin/libpctl.so",
 	"libpctl.so",
 }) do
 	if p ~= "" then CANDIDATES[#CANDIDATES + 1] = p end
@@ -232,7 +232,7 @@ function M.play(src, opts, wait)
 	end
 	-- 没有 .so：退回 play.sh
 	local cmd = ("%s play %q %s >/dev/null 2>&1 &"):format(
-		os.getenv("PLAY_SH") or "/root/play.sh", src, opts or "")
+		os.getenv("PLAY_SH") or "/opt/player/play.sh", src, opts or "")
 	return os.execute(cmd) ~= nil
 end
 
@@ -245,7 +245,7 @@ function M.run(args)
 		return true, pid
 	end
 	return os.execute(("%s %s >/dev/null 2>&1 &"):format(
-		os.getenv("PLAY_SH") or "/root/play.sh", args)) ~= nil
+		os.getenv("PLAY_SH") or "/opt/player/play.sh", args)) ~= nil
 end
 
 return M

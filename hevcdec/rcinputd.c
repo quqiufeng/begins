@@ -25,7 +25,7 @@
 
 #define MAXDEV 16
 /* play.sh 现在跟二进制一起放 /root（重启不丢），/tmp 只留临时调试的副本 */
-#define NODE_DEFAULT "/root/play.sh"
+#define NODE_DEFAULT "/opt/player/play.sh"
 #define NODE_LEGACY "/tmp/play.sh"
 #define NODE NODE_DEFAULT	/* 兼容旧引用；实际用 node_path() */
 static const char *node_path(void)
