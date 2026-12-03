@@ -1235,6 +1235,39 @@ do_play() {
 			_i=$((_i + 1)); sleep 0.2
 		done
 		[ -n "$(ls /proc/asound/card*/id 2>/dev/null)" ] || say "警告：声卡没起来，只放画面"
+		# 把指定卡上「所有」音量控件推到最大、所有开关打开，而不是死认
+		# 'PCM'/'Master' 这几个名字：板载 H616 codec 的控件叫 'Line Out
+		# Playback Volume' / 'DAC Playback Volume' / 'Speaker Switch'，USB 小尾巴
+		# 叫 'PCM Playback Volume'/'PCM Playback Switch'，耳放类还可能叫
+		# 'Headphone'。名字对不上就等于没开音量，出来就是「只有音响响、耳机不响」
+		# 或者干脆没声。capture 侧不动。
+		_mixer_open() {
+			[ -n "${1:-}" ] || return 0
+			# 按控件「类型」开，不按名字猜，也不用 sset（板载 H616 codec 的
+			# simple 名和 full 名不一致：scontrols 叫 'Line Out'，contents 里叫
+			# 'Line Out Playback Volume'，sset 'Line Out Playback Volume' 直接
+			# 报找不到 → 音量永远停在出厂 -40dB，听着就是「音响响、耳机不响」
+			# 「板载口没声」）。cset 认 numid，绕开名字差异。
+			# BOOLEAN→on，INTEGER→100%；capture/mic/反相/枚举路由不碰。
+			amixer -c "$1" contents 2>/dev/null | awk -F"'" '
+				/^numid=/ {
+					if (match($0, /numid=[0-9]+/)) id = substr($0, RSTART + 6, RLENGTH - 6)
+					n = (NF >= 2) ? $2 : ""
+					next
+				}
+				/; type=/ {
+					t = $0; sub(/.*type=/, "", t); sub(/,.*/, "", t)
+					if (n != "" && n !~ /Capture|Boost|Mic|Reversed|Source/)
+						print id "|" t
+					n = ""
+				}
+			' | while IFS='|' read -r _id _t; do
+				case "$_t" in
+				BOOLEAN) amixer -c "$1" cset numid="$_id" on >/dev/null 2>&1 ;;
+				INTEGER) amixer -c "$1" cset numid="$_id" 100% >/dev/null 2>&1 ;;
+				esac
+			done
+		}
 		# 挑出声的那张卡，别按 index 写死：card 号随驱动加载顺序变。
 		# 2026-11-27 x98h：这次 H616 模拟 codec 拿到 card0、HDMI 拿到 card1，
 		# 上次顺序反过来。所以判据既不能是卡号，也不能是「避开 HDMI」——
@@ -1251,6 +1284,19 @@ do_play() {
 		if [ -n "${AUDIO_DEV:-}" ] && [ ! -e "$AUDIO_DEV" ]; then
 			AUDIO_DEV=""; AUDIO_DEV_ID=""
 		fi
+		# 1) 统一的选择器（/opt/player/audio-dev.sh）：用户可以用
+		#    `audio-dev.sh set HDMI` 把声音切到别的卡，也可以 list 看有哪些卡，
+		#    指定哪张就哪张，没指定它自己挑（空闲 USB → 接通了的 HDMI → 板载）。
+		if [ -z "${AUDIO_DEV:-}" ] && [ -x /opt/player/audio-dev.sh ]; then
+			_ad=$(/opt/player/audio-dev.sh node 2>/dev/null)
+			if [ -n "$_ad" ] && [ -e "$_ad" ]; then
+				AUDIO_DEV=$_ad
+				_cn=$(printf '%s' "$_ad" | sed 's#.*/pcmC##; s#D.*##')
+				AUDIO_DEV_ID="$(cat "/proc/asound/card${_cn}/id" 2>/dev/null)"
+				_mixer_open "$_cn"
+			fi
+		fi
+		# 2) 没有选择器（老部署）时退回「第一张 USB 卡」
 		if [ -z "${AUDIO_DEV:-}" ] && [ "${AUDIO_PREFER_USB:-1}" != 0 ]; then
 			for _f in /proc/asound/card*/usbid; do
 				[ -e "$_f" ] || continue
@@ -1262,9 +1308,7 @@ do_play() {
 				# 播放器软件音量拧到 200% 也才 +6dB，抵不过 -20dB，听着就是"声音小"
 				# 而且声音发闷（低频被抬不起来）。起播前推到 0dB（=100%）+ 解静音。
 				# 每台 USB 声卡都可能有自己的控件名，失败直接放过，别影响起播。
-				for _c in 'PCM' 'PCM Playback' 'Speaker' 'Master'; do
-					amixer -c "$_n" sset "$_c" 100% unmute >/dev/null 2>&1 && break
-				done
+				_mixer_open "$_n"
 				break
 			done
 		fi
@@ -1284,7 +1328,8 @@ do_play() {
 						continue
 					fi
 					if [ -e "/dev/snd/pcmC${_n}D0p" ]; then
-						AUDIO_DEV="/dev/snd/pcmC${_n}D0p"; AUDIO_DEV_ID="$_cid"; break 2
+						AUDIO_DEV="/dev/snd/pcmC${_n}D0p"; AUDIO_DEV_ID="$_cid"
+						_mixer_open "$_n"; break 2
 					fi
 				done
 			done
