@@ -1,17 +1,17 @@
-#!/opt/reader/bin/luajit
+#!/usr/bin/env luajit
 -- navinject.lua — 把 browser-nav.js 注入 chromium 每个文档（方向键选 URL / OK 进入）
 --
 -- 常驻：每 2s 看一次 /json/list，对每个 page target 开一条 CDP websocket，
 -- 发 Page.addScriptToEvaluateOnNewDocument（之后每次导航自动注入）+ Runtime.evaluate
 -- （当前这只页面立刻生效）。target 变了（chromium 重启 / 新标签）就重连重注。
 --
--- 用法: luajit navinject.lua [/root/browser-nav.js] [9222]
+-- 用法: luajit navinject.lua [/opt/desktop/deploy/browser-nav.js] [9222]
 local bit  = require("bit")
 local band = bit.band
 
-local SRC_PATH = arg[1] or "/root/browser-nav.js"
+local SRC_PATH = arg[1] or "/opt/desktop/deploy/browser-nav.js"
 local PORT     = arg[2] or "9222"
-local LIB_PATH = "/root/cdplib.lua"
+local LIB_PATH = os.getenv("NAVINJECT_CDPLIB") or "/opt/desktop/deploy/cdplib.lua"
 local LOG_PATH = "/tmp/navinject.log"
 
 -- cdplib 加载时读全局 arg[3] 定 CDP 端口，先塞好
