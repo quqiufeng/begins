@@ -110,6 +110,119 @@ void sub_close(void)
 	g_lw = g_lh = 0;
 }
 
+/* ── 观感（用户口径：仓耳字体、黄色、黑边）────────────────────────────
+ * 片源自带的样式千奇百怪（有的极细白字、有的灰底框），统一盖掉：
+ *   字体 FontName=TsangerJinKai02（仓耳今楷02，盒上 /usr/share/fonts/truetype/tsanger）
+ *   字色 黄 &H0000FFFF（ASS 是 &HAABBGGRR）
+ *   边框 黑描边，宽度按 PlayResY 等比（1080p 脚本 3px，4K 脚本 6px）
+ * 两层都改：库级 style_overrides 管行内 {\c&H..} 覆盖，track->styles[] 管样式表
+ * 本身 —— 实测光改样式表，遇到行内改色的字幕（YYeTs 常见）还是花的。
+ * 环境变量可临时改回去：SUB_FONT / SUB_COLOR / SUB_OUTLINE / SUB_OUTLINE_W / SUB_LOOK=0
+ */
+static const char *look_font(void)
+{
+	const char *v = getenv("SUB_FONT");
+
+	return (v && *v) ? v : "TsangerJinKai02";
+}
+
+static unsigned look_color(void)
+{
+	const char *v = getenv("SUB_COLOR");
+
+	if (v && *v)
+		return (unsigned)strtoul(v, NULL, 16);
+	return 0x0000FFFFu;		/* 黄 */
+}
+
+static unsigned look_outline_color(void)
+{
+	const char *v = getenv("SUB_OUTLINE");
+
+	if (v && *v)
+		return (unsigned)strtoul(v, NULL, 16);
+	return 0x00000000u;		/* 黑，不透明 */
+}
+
+static double look_outline_w(int playres_y)
+{
+	const char *v = getenv("SUB_OUTLINE_W");
+	double base = 3.0;
+	double k;
+
+	if (v && *v)
+		base = atof(v);
+	if (playres_y <= 0)
+		return base;
+	k = (double)playres_y / 1080.0;
+	if (k < 1.0)
+		k = 1.0;
+	if (k > 3.0)
+		k = 3.0;
+	return base * k;
+}
+
+static int look_on(void)
+{
+	const char *v = getenv("SUB_LOOK");
+
+	return !(v && *v == '0');
+}
+
+/* 库级覆盖：必须在 ass_read_file 之前挂上，读盘时它会去盖行内标签 */
+static void look_library_overrides(void)
+{
+	static char bufs[6][96];
+	static char *list[7];
+	unsigned i = 0;
+
+	if (!look_on()) {
+		ass_set_style_overrides(g_lib, NULL);
+		return;
+	}
+	snprintf(bufs[i], sizeof bufs[i], "FontName=%s", look_font());
+	list[i] = bufs[i]; i++;
+	snprintf(bufs[i], sizeof bufs[i], "PrimaryColour=&H%08X&",
+		 look_color());
+	list[i] = bufs[i]; i++;
+	snprintf(bufs[i], sizeof bufs[i], "OutlineColour=&H%08X&",
+		 look_outline_color());
+	list[i] = bufs[i]; i++;
+	/* BorderStyle=1（描边+阴影），Shadow=0：只要黑边不要投影，
+	 * 投影在暗场等于糊了一层灰。 */
+	strcpy(bufs[i], "BorderStyle=1"); list[i] = bufs[i]; i++;
+	strcpy(bufs[i], "Shadow=0"); list[i] = bufs[i]; i++;
+	strcpy(bufs[i], "Bold=0"); list[i] = bufs[i]; i++;
+	list[i] = NULL;
+	ass_set_style_overrides(g_lib, list);
+}
+
+/* 样式表本身也改一遍：track->styles[] 是公开结构，直改比再解析一遍省事 */
+static void look_track(ASS_Track *t)
+{
+	int i;
+	double ow;
+
+	if (!t || !look_on())
+		return;
+	ass_process_force_style(t);	/* 先把库级覆盖落到样式表里 */
+	ow = look_outline_w(t->PlayResY);
+	for (i = 0; i < t->n_styles; i++) {
+		ASS_Style *st = &t->styles[i];
+
+		free(st->FontName);
+		st->FontName = strdup(look_font());
+		st->PrimaryColour = look_color();
+		st->OutlineColour = look_outline_color();
+		st->BackColour = 0x00000000u;
+		st->BorderStyle = 1;
+		st->Outline = ow;
+		st->Shadow = 0.0;
+		st->Bold = 0;
+		st->Italic = 0;
+	}
+}
+
 int sub_open(const char *path, int sw, int sh, double scale)
 {
 	const char *fdir;
@@ -139,10 +252,10 @@ int sub_open(const char *path, int sw, int sh, double scale)
 	ass_set_storage_size(g_ren, sw, sh);
 	if (scale > 0.0 && scale != 1.0)
 		ass_set_font_scale(g_ren, scale);
-	/* 第 4 个参数 dfp=1：读 fontconfig，按字形做字体回退 —— 中文靠它 */
-	ass_set_fonts(g_ren, NULL, getenv("SUB_FONT") && *getenv("SUB_FONT")
-					  ? getenv("SUB_FONT") : "sans-serif",
-		      1, NULL, 1);
+	look_library_overrides();
+	/* 第 4 个参数 dfp=1：读 fontconfig，按字形做字体回退 —— 中文靠它。
+	 * 默认字体也用仓耳：脚本里点名但盒上没有的字体，回退过来还是同一个观感。 */
+	ass_set_fonts(g_ren, NULL, look_font(), 1, NULL, 1);
 
 	g_path = strdup(path);
 	if (!g_path) {
@@ -155,6 +268,8 @@ int sub_open(const char *path, int sw, int sh, double scale)
 		g_size = (stat(g_path, &st) == 0) ? (long long)st.st_size : 0;
 	}
 	g_trk = ass_read_file(g_lib, (char *)path, NULL);
+	if (g_trk)
+		look_track(g_trk);
 	if (!g_trk && !getenv("SUB_DEBUG"))
 		fprintf(stderr, "SUB: %s 还读不出字幕（文件 %lld 字节），边播边等\n",
 			path, g_size);
@@ -184,6 +299,7 @@ static void reload_if_grown(void)
 	nt = ass_read_file(g_lib, g_path, NULL);
 	if (!nt)
 		return;		/* 抽到一半的坏尾巴：下次再试 */
+	look_track(nt);
 	if (g_trk)
 		ass_free_track(g_trk);
 	g_trk = nt;
