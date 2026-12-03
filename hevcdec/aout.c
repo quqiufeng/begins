@@ -137,8 +137,17 @@ static int hw_setup(void)
 	struct snd_pcm_hw_params p;
 	int i, r;
 
-	pcmfd = open(g_dev, O_RDWR);
+	/* 必须先 O_NONBLOCK 再清掉：
+	 * 播放 pcm 被别人握着时（"重播"最常见——上一个播放器正退没退完），
+	 * 不带 O_NONBLOCK 的 open() 会在 snd_pcm_open 里一直等下去，
+	 * 于是新进程卡死在开声卡这一步，界面上就是"重播没声音"、还没日志。
+	 * 带上它，占用立刻返回 EBUSY，走离线态，等旧进程松手由 dev_reopen 接上。 */
+	pcmfd = open(g_dev, O_RDWR | O_NONBLOCK);
 	if (pcmfd < 0) return -1;	/* 声卡被占用/不存在：由调用方决定是"没声音"还是"退出" */
+	{
+		int fl = fcntl(pcmfd, F_GETFL);
+		if (fl >= 0) fcntl(pcmfd, F_SETFL, fl & ~O_NONBLOCK);  /* 之后照旧阻塞写 */
+	}
 
 	memset(&p, 0, sizeof p);
 	for (i = 0; i <= SNDRV_PCM_HW_PARAM_LAST_MASK - SNDRV_PCM_HW_PARAM_FIRST_MASK; i++)
@@ -1063,7 +1072,11 @@ int aout_open(int rate, int ch, const char *fmt, int buf, int period,
 int aout_start(int infd)
 {
 	g_in_fd = infd;
-	if (!pcmfd) return -1;
+	/* 这里以前是 if (!pcmfd) return -1 —— 于是"重播"最容易被它坑死：
+	 * 上一个播放器刚退，USB 卡的 pcm 还被它握着（EBUSY），hw_setup 失败，
+	 * 新进程直接判定"只放画面"，而且音频线程根本没起，dev_reopen 也没人调，
+	 * 之后 0.5 s 一次的自动重开全落空 —— 表现就是"重播没声音"，一直没声。
+	 * 现在没设备也照常起线程：静默消费 + 后台重开（见 play_thread）。 */
 	if (g_th_on) return 0;
 	if (ring_init() < 0) return -1;
 	if (pthread_create(&g_rt, NULL, read_thread, NULL) != 0) return -1;
