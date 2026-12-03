@@ -53,11 +53,24 @@ $(BIN): $(PLAY_SRC) $(PLAY_HDR)
 	  -lass -lfontconfig -lfreetype
 else
 # aarch64：两个后端都在同一个二进制里，运行期 RENDER= 选
-$(BIN): $(PLAY_SRC) glout.c $(PLAY_HDR) $(GL_LIBS) $(SUB_LIB)
-	$(CC) $(GL_CFLAGS) -rdynamic -DUSE_DRM -DAOUT_EMBED -DHAVE_GLOUT -DGLOUT_NO_MAIN -pthread -o $@ \
-	  $(PLAY_SRC) glout.c \
+#
+# 还带 avdec.o：进程内 libavcodec（交叉编的 v4l2request 分支）直接解出
+# dma-buf 交给 glout 零拷贝上屏 —— 4K 唯一可行的路（CPU 下载实测 7fps）。
+# 解封装只要 file protocol + matroska，所以静态库很小。
+FFBUILD ?= $(HOME)/ffbuild
+FFSRC   ?= $(FFBUILD)/chew
+AV_LIBS := $(FFSRC)/libavformat/libavformat.a $(FFSRC)/libavcodec/libavcodec.a \
+           $(FFSRC)/libavutil/libavutil.a $(FFSRC)/libswresample/libswresample.a
+AV_DEPS := $(wildcard $(FFBUILD)/chew/libav*/libav*.a) avdec.c avdec.h
+AV_CFLAGS := -DHAVE_AVDEC -I$(FFSRC)
+
+$(BIN): $(PLAY_SRC) glout.c avdec.c $(PLAY_HDR) avdec.h $(GL_LIBS) $(SUB_LIB) $(AV_DEPS)
+	$(CC) $(GL_CFLAGS) -rdynamic -DUSE_DRM -DAOUT_EMBED -DHAVE_GLOUT -DGLOUT_NO_MAIN \
+	  -pthread $(AV_CFLAGS) -o $@ \
+	  $(PLAY_SRC) glout.c avdec.c \
 	  -idirafter /usr/include -idirafter /usr/include/libdrm -lm $(GL_LIBS) \
-	  -L$(CROSSLIB) -l:libass.so.9 -Wl,--allow-shlib-undefined
+	  -L$(CROSSLIB) -l:libass.so.9 -Wl,--allow-shlib-undefined \
+	  $(AV_LIBS) $(FFBUILD)/sysroot/lib/libz.a $(FFBUILD)/sysroot/lib/libdrm.a -lpthread -lm
 endif
 
 # 老命令的别名：drm/gl 不再是两个二进制，只是同一个二进制的两个后端

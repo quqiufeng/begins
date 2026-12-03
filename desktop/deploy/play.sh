@@ -952,6 +952,21 @@ do_play() {
 		if [ -n "$FPS" ]; then RAWFPS=$FPS; export RAWFPS; fi
 		OPIPE=1	# 只有管道模式能把 ffmpeg 的裸帧接到播放器 stdin
 		say "上屏：RAW $RAWIN（ffmpeg 硬解 → NV12 → 播放器只上屏）"
+		# 4K 绝不能过管道：cedrus 解 4K 有 54fps，可一旦把 NV12 下载到 CPU
+		# 就掉到 7fps（~90MB/s，CMA/uncached 单线程拷；降分辨率也一样慢，
+		# 因为缩放也发生在下载之后）。4K 改走播放器进程内的 v4l2request：
+		# 解出的 dmabuf 不落地，直接 import_tex 零拷贝上屏，GPU 缩到屏上。
+		# 实测 3840x2160@23.976 满帧（25s 582 帧、丢 5 帧）。
+		if [ "$((VW * VH))" -ge 6000000 ]; then
+			AVMODE=1; export AVMODE
+			# preferred 上屏会让 Mesa 去给 4K 目标分 scanout 资源（33MB
+			# 连续 CMA，实测 ENOMEM → eglSwapBuffers BAD_ALLOC，第 2 帧
+			# 就断）。gl 路径只按屏尺寸分 back buffer，跑得通。
+			VOUT_MODE=gl; export VOUT_MODE
+			# OPIPE 必须是 1：它选的这条链（pipe/spawn）才是下面那个
+			# sh -c 里 AVMODE 分支生效的地方；spawn 链没有 stdin。
+			say "4K 源：进程内硬解零拷贝上屏（AVDEC，不走 ffmpeg 管道）"
+		fi
 	fi
 	export RAWMODE VSCALE
 
@@ -1400,20 +1415,27 @@ done
 exit $rc'
 	else
 		set -- 'set -uf
+RUN() { PLAY=1 NOWRITE=1 RENDER="$RENDER" SCALE="$SCALE" PLAY_SOCK="$SOCK" "$BIN" - $VWH; }
+# 4K 那条不要带 $VWH：argv 里的片源尺寸会被当成渲染尺寸，panfrost 就得
+# 给 3840x2160 分 scanout/back buffer（33MB 连续 CMA），实测直接 ENOMEM。
+# RAWIN 已经说了尺寸，argv 只留一个 "-"。
+RUNAV() { PLAY=1 NOWRITE=1 RENDER="$RENDER" SCALE="$SCALE" PLAY_SOCK="$SOCK" "$BIN" -; }
 if [ "$NAKED" = 1 ]; then
-	cat "$SRC"
+	cat "$SRC" | RUN
+elif [ "${AVMODE:-0}" = 1 ]; then
+	AVDEC="$SRC"; export AVDEC
+	RUNAV
 elif [ "${RAWMODE:-0}" = 1 ]; then
 	"$FFMPEG" -hide_banner -loglevel warning -nostdin -y ${RE:--re} \
 		${SS:+-ss "$SS"} ${DA:-} ${HTTP_OPT:-} ${IN_FMT:-} \
 		${HW_ARGS:-} \
 		-i "$SRC" -map 0:v:0 ${VSCALE:-} \
-		-f rawvideo -pix_fmt nv12 - 2>>"$LOG"
+		-f rawvideo -pix_fmt nv12 - 2>>"$LOG" | RUN
 else
 	"$FFMPEG" -hide_banner -loglevel warning -nostdin -y ${RE:--re} \
 		${SS:+-ss "$SS"} $DA $HTTP_OPT $IN_FMT \
-		-i "$SRC" -map 0:v:0 -c:v copy -f "$VF" - $AF 2>>"$LOG"
-fi | PLAY=1 NOWRITE=1 RENDER="$RENDER" SCALE="$SCALE" PLAY_SOCK="$SOCK" \
-	"$BIN" - $VWH >>"$LOG" 2>&1'
+		-i "$SRC" -map 0:v:0 -c:v copy -f "$VF" - $AF 2>>"$LOG" | RUN
+fi >>"$LOG" 2>&1'
 	fi
 
 	# 输出模式兜底：preferred/auto 读不到 EDID 或模式表为空时，播放器会
