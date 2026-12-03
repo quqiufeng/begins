@@ -19,7 +19,7 @@
  * drmModeSetCrtc。另外三个钩子（原子提交/翻页/master）只记录，不改行为。
  *
  * 用法：
- *   KMSFLIP=fix|log  LD_PRELOAD=/opt/desktop/lib/kmsflip.so  <程序>
+ *   KMSFLIP=fix|log  LD_PRELOAD=/opt/drm/kmsflip.so  <程序>
  *   KMSFLIP_LOG=/tmp/kmsflip.log   （默认就这个）
  */
 #define _GNU_SOURCE

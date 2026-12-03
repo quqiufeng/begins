@@ -3,7 +3,8 @@
 cd /opt/desktop || exit 1
 export DESKTOP_HOME=/root
 export DESKTOP_FONT_DIR=/opt/reader/assets/fonts
-export SDL_VIDEODRIVER=${SDL_VIDEODRIVER:-kmsdrm}
+# 直投统一由 /opt/drm/direct-env.sh 决定（驱动 + LD_PRELOAD 补丁 + seat/runtime 目录）
+. /opt/drm/direct-env.sh
 # 缩略图纹理上限（张）。256x256 RGBA ≈ 256KB/张，48 张 ≈ 12MB 硬上界
 export DESKTOP_THUMB_CACHE=${DESKTOP_THUMB_CACHE:-48}
 # glibc 默认每线程一个 arena，线程多就多几份 malloc 堆；小机器收到 2 能压掉
@@ -15,13 +16,6 @@ export MALLOC_ARENA_MAX=${MALLOC_ARENA_MAX:-2}
 if [ -z "${DESKTOP_START}" ] && [ -r /run/desktop-start ]; then
 	DESKTOP_START=$(head -n 1 /run/desktop-start)
 	[ -n "$DESKTOP_START" ] && export DESKTOP_START
-fi
-# 同模式的 drmModeSetCrtc 降级成 PageFlip：一次真 modeset 在 HDMI 上就是一次
-# 信号重锁存，电视会弹信号黄条。桌面开/关阅读器一共 4 次，全是同分辨率空转。
-# KMSFLIP=fix 生效 / log 只记录不改行为 / 不设则完全旁路
-if [ -x /opt/desktop/lib/kmsflip.so ] && [ -n "${KMSFLIP}" ]; then
-	export LD_PRELOAD=/opt/desktop/lib/kmsflip.so
-	export KMSFLIP_LOG=${KMSFLIP_LOG:-/tmp/kmsflip.log}
 fi
 export LUAJIT=${LUAJIT:-/usr/local/bin/luajit}
 # 「更新Key」二维码里装的是 http://<本机IP>:8080/ —— IP 是 DHCP 分的，换网、
