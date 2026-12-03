@@ -42,6 +42,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <time.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -144,10 +145,12 @@ static int hw_setup(void)
 	 * 带上它，占用立刻返回 EBUSY，走离线态，等旧进程松手由 dev_reopen 接上。 */
 	pcmfd = open(g_dev, O_RDWR | O_NONBLOCK);
 	if (pcmfd < 0) return -1;	/* 声卡被占用/不存在：由调用方决定是"没声音"还是"退出" */
-	{
-		int fl = fcntl(pcmfd, F_GETFL);
-		if (fl >= 0) fcntl(pcmfd, F_SETFL, fl & ~O_NONBLOCK);  /* 之后照旧阻塞写 */
-	}
+	/* 打开后**不清** O_NONBLOCK：写也走非阻塞。
+	 * 清掉它（"之后照旧阻塞写"）是老写法，正是"播一半永久没声"的病根——
+	 * LC2100 这类 UAC 尾巴会突然不再接受 urb（dmesg: Unable to submit urb #6: -19），
+	 * 此时内核对阻塞 writei 的进程一直卡在 __snd_pcm_lib_xfer 里不出来：
+	 * 不报 EINVAL 也不报 ENODEV，线程就这么睡死，aout 一声不响地静音到进程结束。
+	 * 非阻塞下同样情况只是 EAGAIN，交给 write_all_frames 的看门狗判死重开。 */
 
 	memset(&p, 0, sizeof p);
 	for (i = 0; i <= SNDRV_PCM_HW_PARAM_LAST_MASK - SNDRV_PCM_HW_PARAM_FIRST_MASK; i++)
@@ -450,12 +453,13 @@ static void scale_s32(int *s, unsigned int frames, int vol)
 	}
 }
 
-/* ---------- 播放线程：阻塞写，内核按采样率节流 ---------- */
+/* ---------- 播放线程：非阻塞写 + 进度看门狗 ---------- */
 
 static int write_all_frames(const void *buf, unsigned int frames)
 {
 	struct snd_xferi xf;
 	unsigned int done = 0;
+	double last_prog = now_s();
 
 	while (done < frames && !g_quit) {
 		xf.buf = (void *)((char *)buf + (size_t)done * g_frame_bytes);
@@ -463,6 +467,29 @@ static int write_all_frames(const void *buf, unsigned int frames)
 		xf.result = 0;
 		if (ioctl(pcmfd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &xf) < 0) {
 			if (errno == EINTR) continue;
+			if (errno == EAGAIN) {
+				/* ALSA 缓冲满（上游快过声卡）才有这个，等它空出来。
+				 * 但要防"假死"：设备还在、节点还在，却一帧也塞不进去
+				 * （urb 挂不上时就是这样），一直 EAGAIN 到天荒地老。
+				 * 1.2 s 没进过一帧就按掉线处理，让 dev_reopen 重开。 */
+				struct pollfd pfd;
+				int pr;
+
+				pfd.fd = pcmfd;
+				pfd.events = POLLOUT;
+				pfd.revents = 0;
+				pr = poll(&pfd, 1, 100);
+				if (pr < 0 && errno == EINTR) continue;
+				if (pr <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+					if (now_s() - last_prog > 1.2) {
+						fprintf(stderr, "aout: writei 卡死 %.1f s 一帧没写进去（声卡假死），按掉线重开\n",
+							now_s() - last_prog);
+						errno = 0;
+						return -2;
+					}
+				}
+				continue;
+			}
 			if (errno == EPIPE) {          /* xrun：补一次 prepare 继续，别退出 */
 				pthread_mutex_lock(&lk);
 				g_xrun++;
@@ -505,6 +532,7 @@ static int write_all_frames(const void *buf, unsigned int frames)
 			}
 			return -1;
 		}
+		if (xf.result > 0) last_prog = now_s();   /* 看门狗：真的塞进去了才刷新 */
 		done += xf.result;
 		pthread_mutex_lock(&lk);
 		g_written += xf.result;
