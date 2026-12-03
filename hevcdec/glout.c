@@ -622,6 +622,15 @@ static struct {
 	 */
 	GLuint prog_osd, tex_osd;
 	unsigned osd_gen, osd_w, osd_h;
+	/* 字幕叠加层（sub.c）：RGBA 矩形，坐标是片源像素，绘制时按
+	 * 「源 → 视频矩形」的同一套缩放摆位，跟画面一起被放大。
+	 * sub_uploaded 是已传进纹理的内容版本号，一句字幕只 glTexImage2D 一次。
+	 */
+	GLuint tex_sub;
+	int sub_w, sub_h, sub_x, sub_y, sub_show;
+	unsigned long sub_gen, sub_uploaded;
+	int sub_dbg, sub_dbg_n;		/* SUB_DEBUG：确认字幕真的被画出去过 */
+	unsigned long sub_gen_dbg;
 	/* 上一帧的入参：暂停时没有新帧，但提示条要到点消失/按键要出现，
 	 * 得拿同一块 dma-buf 重画一遍（纹理按 fd 复用，不重导入）。
 	 */
@@ -1015,6 +1024,7 @@ static int make_fence(void)
 
 /* 前向声明：这一段在 flip 记账函数之前（它们贴着 legacy 上屏路径） */
 static void wait_flip_to(int ms);
+static void drain_events(void);
 static void wait_flip(void);
 static void record_flip(double t_req);
 
@@ -1089,6 +1099,11 @@ static int present_atomic(uint32_t fbr, int fence_fd)
 						  DRM_MODE_PAGE_FLIP_EVENT,
 						  &g.flip_done);
 			if (!ret) break;
+			/* ENOMEM = 事件缓冲满了（见 drain_events 的注释）：读掉再交一次 */
+			if (errno == ENOMEM) {
+				drain_events();
+				continue;
+			}
 			if (errno != EBUSY) break;
 			g.n_commit_ebusy++;
 			wait_flip_to(20);
@@ -1834,16 +1849,25 @@ void glout_perf_print(void)
 		       g.master ? "" : "（本进程不是 DRM master，见上面那行）");
 }
 
-/* 上屏前抓一帧（GLDUM=/tmp/x.ppm），用来核对色调映射对不对 */
+/* 上屏前抓一帧（GLDUM=/tmp/x.ppm），用来核对色调映射对不对。
+ * GLDUM_AT=n 抓第 n 帧（默认 0 = 首帧）：字幕、OSD 这类只在片中出现的
+ * 东西首帧看不到，抓早了等于白抓。 */
 static void dump_frame(void)
 {
 	const char *p = getenv("GLDUM");
 	static int done;
+	static long want = -1;
 	unsigned char *buf;
 	FILE *f;
 	unsigned x, y;
 
 	if (!p || done || !g.dw || !g.dh) return;
+	if (want < 0) {
+		const char *e = getenv("GLDUM_AT");
+
+		want = (e && *e) ? atol(e) : 0;
+	}
+	if (g.sub < (unsigned)want) return;
 	done = 1;
 	buf = malloc((size_t)g.vw * g.vh * 4);
 	if (!buf) return;
@@ -1868,6 +1892,34 @@ static void flip_handler(int fd, unsigned seq, unsigned sec, unsigned usec, void
 	 * 这里绝不能写 —— 一写就是段错误，整链重启闪屏。
 	 */
 	if (data) *(int *)data = 1;
+}
+
+/* 把 DRM fd 上堆积的事件（主要是 page-flip 完成）读掉、扔掉。
+ * 为什么必须有：不等 flip 时（nowait）我们从不 read 这个 fd，内核给每个
+ * file_priv 的事件缓冲（event_space，4KB）填满之后 drm_event_reserve_init
+ * 直接返回 -ENOMEM —— 表现就是「原子提交连续失败：Cannot allocate memory」，
+ * 画面定格在最后一帧、解码还在跑。实测 128 帧左右必犯，14 秒的片子后半段
+ * 全程不上屏。drain 一次就恢复，代价是几次 poll(0)。
+ */
+static void drain_events(void)
+{
+	drmEventContext ev;
+	struct pollfd p = {g.dfd, POLLIN, 0};
+	int guard = 0;
+
+	memset(&ev, 0, sizeof ev);
+	ev.version = DRM_EVENT_CONTEXT_VERSION;
+	ev.page_flip_handler = flip_handler;
+	while (guard++ < 256) {
+		p.revents = 0;
+		if (poll(&p, 1, 0) <= 0)
+			break;
+		if (p.revents & (POLLERR | POLLHUP | POLLNVAL))
+			break;
+		if (drmHandleEvent(g.dfd, &ev) != 0)
+			break;
+	}
+	g.flip_done = 0;
 }
 
 static void wait_flip_to(int ms)
@@ -2026,6 +2078,94 @@ static void osd_draw(void)
 	glDisable(GL_BLEND);
 }
 
+/* ---------- 字幕叠加 ---------- */
+
+/* sub.c 合成好的 RGBA 矩形交给这里。坐标是片源像素：贴到 glout 自己算出
+ * 的视频矩形（dx/dy/dW/dH）上，缩放比例和画面完全一致 —— 所以「输出模式
+ * 跟着片源走」「DPU 放大」两种情况下字幕都跟画面同步放大，字号不会漂。
+ * gen 是内容版本号：一句字幕只上传一次纹理，逐帧调用不花时间。
+ */
+void glout_sub(const unsigned char *rgba, int w, int h, int x, int y,
+	       unsigned long gen)
+{
+	g.sub_w = w;
+	g.sub_h = h;
+	g.sub_x = x;
+	g.sub_y = y;
+	g.sub_gen = gen;
+	if (g.sub_dbg && gen != g.sub_gen_dbg) {
+		g.sub_gen_dbg = gen;
+		printf("GLOUTSUB: gen=%lu %dx%d @%d,%d show=%d\n",
+		       gen, w, h, x, y, !!rgba);
+		fflush(stdout);
+	}
+	if (!rgba || w <= 0 || h <= 0) {
+		g.sub_show = 0;
+		return;
+	}
+	g.sub_show = 1;
+	if (!g.sub_dbg)		/* 环境只查一次：glout_sub 是逐帧热路径 */
+		g.sub_dbg = getenv("SUB_DEBUG") ? 1 : -1;
+	if (!g.tex_sub) {
+		glGenTextures(1, &g.tex_sub);
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, g.tex_sub);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		g.sub_uploaded = 0;
+	}
+	if (gen == g.sub_uploaded)
+		return;
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, g.tex_sub);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA,
+		     GL_UNSIGNED_BYTE, rgba);
+	g.sub_uploaded = gen;
+}
+
+/* 把字幕画进渲染 target。坐标换算：片源像素 → 视频矩形像素。
+ * viewport 的 y 轴是反的（GL 左下原点），所以减一次。
+ */
+static void sub_draw(void)
+{
+	double sx, sy;
+	int qx, qy_top;
+	unsigned qw, qh;
+
+	if (!g.sub_show || !g.sub_w || !g.sub_h || !g.tex_sub)
+		return;
+	if (!g.sw || !g.sh)
+		return;
+	sx = (double)g.dW / (double)g.sw;
+	sy = (double)g.dH / (double)g.sh;
+	qx = g.dx + (int)(g.sub_x * sx + 0.5);
+	qy_top = g.dy + (int)(g.sub_y * sy + 0.5);
+	qw = (unsigned)(g.sub_w * sx + 0.5);
+	qh = (unsigned)(g.sub_h * sy + 0.5);
+	if (!qw || !qh)
+		return;
+	if (!g.prog_osd) {
+		g.prog_osd = mk_prog(VS, FS_OSD);
+		if (!g.prog_osd)
+			return;
+	}
+	if (g.sub_dbg && g.sub_dbg_n++ < 4)
+		printf("GLOUTSUB2: dst %d,%d %ux%u (dxy=%d,%d dWH=%ux%u sw=%u sh=%u)\n",
+		       qx, qy_top, qw, qh, g.dx, g.dy, g.dW, g.dH, g.sw, g.sh);
+	glViewport(qx, (int)g.vh - qy_top - (int)qh, (int)qw, (int)qh);
+	glUseProgram(g.prog_osd);
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, g.tex_sub);
+	glUniform1i(glGetUniformLocation(g.prog_osd, "uTex"), 0);
+	glEnable(GL_BLEND);
+	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+	glBindVertexArray(g.vao);
+	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+	glDisable(GL_BLEND);
+}
+
 /* 暂停补画：没有新帧，但提示条要出现/到点消失。
  * 拿上一帧的同一块 dma-buf 重走一遍（纹理按 fd 命中，不重导入），
  * 所以只花一次绘制，不碰解码器也不动时间轴。
@@ -2064,6 +2204,14 @@ static int twopass_frame(unsigned w, unsigned h)
 	}
 	dx = (g.vw - dW) / 2;
 	dy = (g.vh - dH) / 2;
+	/* 存一份给 sub_draw：字幕要贴在同一个视频矩形里。以前只算局部变量，
+	 * g.dx/dW 恒为 0 → sub_draw 一进门就 return，字幕纹理传了却没画出去
+	 * （字幕不显示的根因）。
+	 */
+	g.dx = dx;
+	g.dy = dy;
+	g.dW = dW;
+	g.dH = dH;
 	{
 		/* 目标区域正好等于 pass1 的渲染尺寸时，pass2 只是把刚画好的东西
 		 * 1:1 搬一遍（整屏采样 + 写），纯浪费。这种情况 pass1 直接画到
@@ -2146,6 +2294,7 @@ static int twopass_frame(unsigned w, unsigned h)
 		glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 	}
 	tD = now_s();
+	sub_draw();		/* 字幕贴在视频矩形里，跟着画面一起缩放 */
 	osd_draw();		/* 提示条在屏幕坐标里，两 pass 之后再合成 */
 	tE = now_s();
 	gpu_done(t0);		/* twopass 也要记，别只记单 pass */
@@ -2300,6 +2449,14 @@ int glout_frame(int fd_y, int fd_c, unsigned w, unsigned h,
 	}
 	dx = (g.vw - dW) / 2;
 	dy = (g.vh - dH) / 2;
+	/* 存一份给 sub_draw：字幕要贴在同一个视频矩形里。以前只算局部变量，
+	 * g.dx/dW 恒为 0 → sub_draw 一进门就 return，字幕纹理传了却没画出去
+	 * （字幕不显示的根因）。
+	 */
+	g.dx = dx;
+	g.dy = dy;
+	g.dW = dW;
+	g.dH = dH;
 	glViewport(0, 0, g.vw, g.vh);
 	glClearColor(0, 0, 0, 1);
 	glClear(GL_COLOR_BUFFER_BIT);
@@ -2348,6 +2505,7 @@ int glout_frame(int fd_y, int fd_c, unsigned w, unsigned h,
 	{
 		double to = now_s();
 
+		sub_draw();	/* 字幕在提示条下面：黄条要压住字幕 */
 		osd_draw();
 		if (getenv("GLPHASE") && g.sub < 24)
 			printf("GLPHASE n=%ld osd=%.1f ms\n",

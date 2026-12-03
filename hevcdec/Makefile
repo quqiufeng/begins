@@ -31,11 +31,16 @@ CROSSLIB := crosslib
 GL_LIBS  := $(CROSSLIB)/libEGL.so.1 $(CROSSLIB)/libGLESv2.so.2 $(CROSSLIB)/libgbm.so.1 \
             $(CROSSLIB)/libdrm.so.2 $(CROSSLIB)/libGLdispatch.so.0 $(CROSSLIB)/libexpat.so.1
 
+# 字幕：libass（盒子自带的 libass.so.9 + fontconfig，跨板链接用）
+# 只放 libass 本身：它依赖的 fontconfig/harfbuzz/freetype/fribidi 盒上都有，
+# 链接期靠 --allow-shlib-undefined 放行，运行期由 /lib 解析。
+SUB_LIB  := $(CROSSLIB)/libass.so.9
+
 GL_CFLAGS := -O2 -Wall -Wformat
 
 # 播放器 = 主循环 + Renderer 分发 + 两个后端 + vout
-PLAY_SRC := v4l2hevc.c spscolor.c render.c render_drm.c render_gl.c vout.c vout_mode.c aout.c pctl.c osd.c
-PLAY_HDR := render.h vout.h vout_mode.h hdrcolor.inc csig.h spscolor.h aout.h pctl.h rcmap.h osd.h
+PLAY_SRC := v4l2hevc.c spscolor.c render.c render_drm.c render_gl.c vout.c vout_mode.c aout.c pctl.c osd.c sub.c
+PLAY_HDR := render.h vout.h vout_mode.h hdrcolor.inc csig.h spscolor.h aout.h pctl.h rcmap.h osd.h sub.h
 
 .PHONY: all clean modetest probe pctlffi drm gl vout voutprobe glselftest aout aoutprobe hdrselftest mpvctl rcd
 
@@ -44,13 +49,15 @@ all: $(BIN)
 # 本机：只有 drm 后端（没有 EGL/GBM 开发包），render_gl.c 编成 stub
 ifeq ($(CROSS),0)
 $(BIN): $(PLAY_SRC) $(PLAY_HDR)
-	$(CC) $(CFLAGS) -DUSE_DRM -DAOUT_EMBED -pthread -o $@ $(PLAY_SRC) $(LDLIBS)
+	$(CC) $(CFLAGS) -DUSE_DRM -DAOUT_EMBED -pthread -o $@ $(PLAY_SRC) $(LDLIBS) \
+	  -lass -lfontconfig -lfreetype
 else
 # aarch64：两个后端都在同一个二进制里，运行期 RENDER= 选
-$(BIN): $(PLAY_SRC) glout.c $(PLAY_HDR) $(GL_LIBS)
+$(BIN): $(PLAY_SRC) glout.c $(PLAY_HDR) $(GL_LIBS) $(SUB_LIB)
 	$(CC) $(GL_CFLAGS) -rdynamic -DUSE_DRM -DAOUT_EMBED -DHAVE_GLOUT -DGLOUT_NO_MAIN -pthread -o $@ \
 	  $(PLAY_SRC) glout.c \
-	  -idirafter /usr/include -idirafter /usr/include/libdrm -lm $(GL_LIBS)
+	  -idirafter /usr/include -idirafter /usr/include/libdrm -lm $(GL_LIBS) \
+	  -L$(CROSSLIB) -l:libass.so.9 -Wl,--allow-shlib-undefined
 endif
 
 # 老命令的别名：drm/gl 不再是两个二进制，只是同一个二进制的两个后端

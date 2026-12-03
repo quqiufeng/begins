@@ -531,6 +531,50 @@ do_play() {
 			say "帧率：${FPS}fps（片源报的，配速用）"
 		fi
 	fi
+	# ── 字幕：抽第一条文本字幕轨，交给播放器用 libass 叠在画面上 ──────────
+	# 为什么抽成文件而不是让播放器自己读容器：播放器只认一个 .ass 路径，
+	# 而片源在 NAS 上（dav:// 是 http），边播边解字幕轨等于把片源再拉一遍，
+	# 还会跟主解码抢带宽。抽一次到 /tmp 最省事，抽不出来就静默没有字幕。
+	# 只认文本轨：PGS/DVD 是位图字幕，盒子上的 libass 没带位图解码（没编
+	# libavcodec），抽出来也是空文件 —— 直接说清楚，别让人等一个不存在的字幕。
+	SUB=""
+	SUB_SCALE=${SUB_SCALE:-1.0}
+	if [ -z "$SUB" ] && [ "$NAKED" = 0 ] && command -v ffprobe >/dev/null 2>&1; then
+		_sl=$(ffprobe -v error $IN_FMT $HTTP_OPT -select_streams s \
+			-show_entries stream=index,codec_name -of csv=p=0 "$SRC" 2>/dev/null)
+		_si=""; _sc=""; _bmp=""
+		while IFS=, read -r _i _c; do
+			[ -z "$_i" ] && continue
+			case "$_c" in
+			subrip|ass|ssa|mov_text|webvtt|text|microdvd|subviewer|sami|realtext)
+				_si=$_i; _sc=$_c; break ;;
+			hdmv_pgs_subtitle|dvd_subtitle|dvb_subtitle|xsub) [ -z "$_bmp" ] && _bmp=$_c ;;
+			esac
+		done <<-EOF
+		$_sl
+		EOF
+		if [ -n "$_si" ]; then
+			_so=/tmp/play.sub.ass
+			rm -f "$_so"
+			# 硬解版 ffmpeg 没编 libass，但字幕「解封装 + 转 ass」用的是自带
+			# 解码器/封装器，不吃 libass；万一是裁剪过没有 ass 封装器的版本，
+			# 再用系统 ffmpeg 补一刀。
+			$FFMPEG -y -v error $IN_FMT $HTTP_OPT -i "$SRC" -map 0:"$_si" \
+				-c:s ass -f ass "$_so" >/dev/null 2>&1
+			if [ ! -s "$_so" ] && [ "$FFMPEG" != /usr/bin/ffmpeg ] && [ -x /usr/bin/ffmpeg ]; then
+				/usr/bin/ffmpeg -y -v error $IN_FMT $HTTP_OPT -i "$SRC" -map 0:"$_si" \
+					-c:s ass -f ass "$_so" >/dev/null 2>&1
+			fi
+			if [ -s "$_so" ]; then
+				SUB=$_so
+				say "字幕：轨 $_si（$_sc）→ $_so"
+			else
+				say "字幕：轨 $_si（$_sc）抽不出来，跳过"
+			fi
+		elif [ -n "$_bmp" ]; then
+			say "字幕：只有位图轨（$_bmp），libass 不支持，跳过"
+		fi
+	fi
 	# H.264 硬解这块板子是通的（实测 2026-11-19：1080p h264 解 424 帧
 	# /14.4s ≈ 29.5 fps，gl 后端正常上屏）。2026-11-19 之前那句"H.264 解不出帧、
 	# 只会黑屏"是误判，真因是播放器 spawn_argv 的切词上限只有 32 个 token：
@@ -594,15 +638,47 @@ do_play() {
 			if [ "$SCREEN_W" -gt 0 ] && [ "$SCREEN_H" -gt 0 ] &&
 			   [ "${VW:-0}" -gt 0 ] && [ "${VH:-0}" -gt 0 ] &&
 			   [ "$((VW * VH))" -lt "$((SCREEN_W * SCREEN_H))" ]; then
-				_1to1=$("$BIN" -M "${VW}x${VH}" 2>/dev/null | tail -1)
+				# 跟随目标不一定是片源尺寸：DE33 的 plane 不能缩放
+				# （scaler_mask=0，src≠dst 一律 -ERANGE），所以只有「屏
+				# 尺寸 == 渲染尺寸」才有 1:1 可言。片源 ≤1920x1080 时统一
+				# 把屏切到 1920x1080，再让 GL 把片子缩放到这个 target ——
+				# 720p 源这样能放（GL 只填 1920x1080 ≈22.8fps），按片源
+				# 尺寸切屏反而会 -ENOMEM 黑屏（见下）。
+				_fwm=1920x1080
+				if [ "${VW:-0}" -gt 1920 ] || [ "${VH:-0}" -gt 1080 ]; then
+					_fwm="${VW}x${VH}"
+				fi
+				_1to1=$("$BIN" -M "$_fwm" 2>/dev/null | tail -1)
+				# 协商成功不等于能上屏：1280x720 这个模式在这台电视/盒子上
+				# 设得下去（GLOUT: 屏幕 1280x720@60），但之后每帧 atomic
+				# commit 都 -ENOMEM，屏幕一帧没有 —— 换 v4l2hevc-aarch64.bak-gl2
+				# 老二进制同样如此，所以不是播放器的 bug，是这条模式的
+				# 显示链（crtc 时钟/带宽）撑不住。只有实测能放的尺寸才跟随，
+				# 默认就 1920x1080；别的板子/屏要加就改这个白名单。
+				#   2560x1440（屏原生）：GL 整屏 15fps，就是卡顿的根
+				#   1920x1080：plane 1:1，22.8fps ≈ 实时（实测 0 次 commit 失败）
+				#   1280x720：设得下去但 -ENOMEM，黑屏
 				case "$_1to1" in
-				"${VW}x${VH}"|"${VW}x${VH}"@*)
-					VOUT_MODE="${VW}x${VH}"
+				"$_fwm"|"$_fwm"@*) _ok=1 ;;
+				*) _ok=0 ;;
+				esac
+				if [ "$_ok" = 1 ]; then
+					case " ${VOUT_FOLLOW_MODES:-1920x1080} " in
+					*" $_fwm "*) _ok=1 ;;
+					*) _ok=2 ;;
+					esac
+				fi
+				case "$_ok" in
+				1)
+					VOUT_MODE="$_fwm"
 					export VOUT_MODE
 					say "输出模式：屏 ${SCREEN_GEO} → 片源 ${_1to1}（plane 1:1，省掉 GL 整屏放大）"
 					;;
+				2)
+					say "输出模式：${_fwm} 能协商但不在跟随白名单（${VOUT_FOLLOW_MODES:-1920x1080}），仍整屏渲染"
+					;;
 				*)
-					say "输出模式：屏 ${SCREEN_GEO} 没有 ${VW}x${VH} 模式（${_1to1:-空}），仍按 $VOUT_MODE 整屏渲染"
+					say "输出模式：屏 ${SCREEN_GEO} 没有 ${_fwm} 模式（${_1to1:-空}），仍按 $VOUT_MODE 整屏渲染"
 					;;
 				esac
 			fi
@@ -627,6 +703,12 @@ do_play() {
 	# 手动 DPUSCALE=n 仍尊重（明知会 ERANGE 还想试的人），默认不设 = 0。
 	if [ -n "${DPUSCALE:-}" ] && [ "${DPUSCALE}" != 0 ]; then
 		say "警告：DPUSCALE=${DPUSCALE} 在 DE33 上会被内核拒（scaler_mask=0，-ERANGE），整片可能黑屏"
+	else
+		# 播放器默认按「源尺寸」做渲染 target 再让 DPU 放大（autoup），
+		# 在 DE33 上必然 -ERANGE（每帧 commit 失败 = 有声音没画面）。
+		# 这里统一关掉：target 恒等于屏，放大全交给 GL。
+		DPUAUTO=${DPUAUTO:-0}
+		export DPUAUTO
 	fi
 
 	# ── 降频播放（4K 片源）────────────────────────────────────────────
@@ -786,7 +868,7 @@ do_play() {
 	unset LD_PRELOAD KMSFLIP KMSFLIP_LOG
 
 	export SRC SS DUR DA NAKED BIN LOG RENDER SCALE AFIFO_USE SOCK AUDIO HTTP_OPT
-	export VC VF VWH IN_FMT CODEC=""
+	export VC VF VWH IN_FMT SUB SUB_SCALE CODEC=""
 	[ "$VC" = h264 ] && CODEC=h264
 	export CODEC
 	if [ -n "$AFIFO_USE" ]; then export AUDIO_FIFO="$AFIFO_USE"; else unset AUDIO_FIFO; fi
