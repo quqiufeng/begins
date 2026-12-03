@@ -14,6 +14,8 @@
 
 #include <ass/ass.h>
 
+#include <ctype.h>
+
 #include "sub.h"
 
 /* glout 的叠加入口（glout.c），坐标 = 片源像素。
@@ -110,14 +112,17 @@ void sub_close(void)
 	g_lw = g_lh = 0;
 }
 
-/* ── 观感（用户口径：仓耳字体、黄色、黑边）────────────────────────────
- * 片源自带的样式千奇百怪（有的极细白字、有的灰底框），统一盖掉：
- *   字体 FontName=TsangerJinKai02（仓耳今楷02，盒上 /usr/share/fonts/truetype/tsanger）
- *   字色 黄 &H0000FFFF（ASS 是 &HAABBGGRR）
- *   边框 黑描边，宽度按 PlayResY 等比（1080p 脚本 3px，4K 脚本 6px）
- * 两层都改：库级 style_overrides 管行内 {\c&H..} 覆盖，track->styles[] 管样式表
- * 本身 —— 实测光改样式表，遇到行内改色的字幕（YYeTs 常见）还是花的。
- * 环境变量可临时改回去：SUB_FONT / SUB_COLOR / SUB_OUTLINE / SUB_OUTLINE_W / SUB_LOOK=0
+/* ── 观感 ──────────────────────────────────────────────────────────
+ * 默认（SUB_LOOK 未设）：**原样渲染**。片源里字幕组排好的字体/字号/
+ * 颜色/描边/位置/中英双语分行，libass 自己就吃行内标签，全听它的。
+ * 早前的做法是在读盘前把行内 tag 剥掉、再统一改成「仓耳 + 黄字黑边 +
+ * 固定字号」，结果是双语字幕被拉成一样大、台标和定位全丢 —— 那种字幕
+ * 没有任何人会看，已废弃。
+ *
+ * 唯一的例外是「缺字体」：盒子没装片源点的字体时，fontconfig 会回退到
+ * ass_set_fonts() 给的默认字体，这里给仓耳今楷02
+ * （/usr/share/fonts/truetype/tsanger），字形不至于掉成方框。
+ * SUB_LOOK=1 才强制把样式表字体名换成 SUB_FONT（默认仓耳）。
  */
 static const char *look_font(void)
 {
@@ -126,100 +131,44 @@ static const char *look_font(void)
 	return (v && *v) ? v : "TsangerJinKai02";
 }
 
-static unsigned look_color(void)
-{
-	const char *v = getenv("SUB_COLOR");
-
-	if (v && *v)
-		return (unsigned)strtoul(v, NULL, 16);
-	return 0x0000FFFFu;		/* 黄 */
-}
-
-static unsigned look_outline_color(void)
-{
-	const char *v = getenv("SUB_OUTLINE");
-
-	if (v && *v)
-		return (unsigned)strtoul(v, NULL, 16);
-	return 0x00000000u;		/* 黑，不透明 */
-}
-
-static double look_outline_w(int playres_y)
-{
-	const char *v = getenv("SUB_OUTLINE_W");
-	double base = 3.0;
-	double k;
-
-	if (v && *v)
-		base = atof(v);
-	if (playres_y <= 0)
-		return base;
-	k = (double)playres_y / 1080.0;
-	if (k < 1.0)
-		k = 1.0;
-	if (k > 3.0)
-		k = 3.0;
-	return base * k;
-}
-
 static int look_on(void)
 {
 	const char *v = getenv("SUB_LOOK");
 
-	return !(v && *v == '0');
+	/* 默认 0：片源怎么写就怎么渲（中英双语大小、台标位置、颜色全是
+	 * 字幕组排好的）。SUB_LOOK=1 才统一字体——只有缺字体导致方框时用。 */
+	return v && *v == '1';
 }
 
-/* 库级覆盖：必须在 ass_read_file 之前挂上，读盘时它会去盖行内标签 */
+/* 库级覆盖：只在 SUB_LOOK=1 时挂，且只换字体名 */
 static void look_library_overrides(void)
 {
-	static char bufs[6][96];
-	static char *list[7];
-	unsigned i = 0;
+	static char buf[96];
+	static char *list[2];
 
 	if (!look_on()) {
 		ass_set_style_overrides(g_lib, NULL);
 		return;
 	}
-	snprintf(bufs[i], sizeof bufs[i], "FontName=%s", look_font());
-	list[i] = bufs[i]; i++;
-	snprintf(bufs[i], sizeof bufs[i], "PrimaryColour=&H%08X&",
-		 look_color());
-	list[i] = bufs[i]; i++;
-	snprintf(bufs[i], sizeof bufs[i], "OutlineColour=&H%08X&",
-		 look_outline_color());
-	list[i] = bufs[i]; i++;
-	/* BorderStyle=1（描边+阴影），Shadow=0：只要黑边不要投影，
-	 * 投影在暗场等于糊了一层灰。 */
-	strcpy(bufs[i], "BorderStyle=1"); list[i] = bufs[i]; i++;
-	strcpy(bufs[i], "Shadow=0"); list[i] = bufs[i]; i++;
-	strcpy(bufs[i], "Bold=0"); list[i] = bufs[i]; i++;
-	list[i] = NULL;
+	snprintf(buf, sizeof buf, "FontName=%s", look_font());
+	list[0] = buf;
+	list[1] = NULL;
 	ass_set_style_overrides(g_lib, list);
 }
 
-/* 样式表本身也改一遍：track->styles[] 是公开结构，直改比再解析一遍省事 */
+/* 样式表：只换字体名，其余（字号/颜色/描边/阴影/对齐）一律用片源的 */
 static void look_track(ASS_Track *t)
 {
 	int i;
-	double ow;
 
 	if (!t || !look_on())
 		return;
-	ass_process_force_style(t);	/* 先把库级覆盖落到样式表里 */
-	ow = look_outline_w(t->PlayResY);
+	ass_process_force_style(t);
 	for (i = 0; i < t->n_styles; i++) {
 		ASS_Style *st = &t->styles[i];
 
 		free(st->FontName);
 		st->FontName = strdup(look_font());
-		st->PrimaryColour = look_color();
-		st->OutlineColour = look_outline_color();
-		st->BackColour = 0x00000000u;
-		st->BorderStyle = 1;
-		st->Outline = ow;
-		st->Shadow = 0.0;
-		st->Bold = 0;
-		st->Italic = 0;
 	}
 }
 
@@ -309,9 +258,14 @@ static void reload_if_grown(void)
 /* 把 ASS_Image 链合成成一张 RGBA 图。
  * 颜色布局实测（libass 0.17）：0xRRGGBBAA，低字节是**反相** alpha
  * （0 = 不透明，255 = 全透明，VSFilter 的老约定），bitmap 里是覆盖度。
- * 描边/阴影/字身三层可能重叠，用「alpha 取大」而不是 src-over：
- * 叠着乘两次会描边发黑，取大才对得上 VLC/mpv 的样子。
+ * 描边/阴影/字身三层必然重叠：libass 画描边时先画一张「加粗的字形」，
+ * 再把字身画在最上层。以前这里按「alpha 取大、只有更大才覆盖」合成，
+ * 字身和描边 alpha 相同时字身被整块跳过 → 屏上只剩黑边，字看着是透明的。
+ * 现在按列表顺序做 straight-alpha 的 src-over（和 ffmpeg/mpv 一致）：
+ * 后一层原地覆盖前一层，字身赢，且不会把描边乘黑。
  */
+static void compose(ASS_Image *im);
+
 static void compose(ASS_Image *im)
 {
 	int minx = 0x7fffffff, miny = 0x7fffffff, maxx = 0, maxy = 0;
@@ -372,17 +326,27 @@ static void compose(ASS_Image *im)
 			for (x = 0; x < p->w; x++) {
 				int dx = p->dst_x + x - minx;
 				int cov = src[x];
-				int a;
+				int a, da, dw, na;
+				unsigned char *d;
 
 				if (!cov || dx < 0 || dx >= maxx - minx)
 					continue;
 				a = cov * a_op / 255;
-				if (a <= dst[dx * 4 + 3])
+				if (!a)
 					continue;
-				dst[dx * 4 + 0] = (unsigned char)r;
-				dst[dx * 4 + 1] = (unsigned char)g;
-				dst[dx * 4 + 2] = (unsigned char)b;
-				dst[dx * 4 + 3] = (unsigned char)a;
+				d = dst + dx * 4;
+				da = d[3];
+				dw = da * (255 - a) / 255;	/* 底层留下多少 */
+				na = a + dw;			/* 合成后的 alpha */
+				if (na <= 0)
+					continue;
+				/* straight-alpha 的 src-over：先按覆盖度混色，
+				 * 再除回 na，输出仍是「未预乘」的，GL 用
+				 * GL_SRC_ALPHA/GL_ONE_MINUS_SRC_ALPHA 才对。 */
+				d[0] = (unsigned char)((r * a + d[0] * dw) / na);
+				d[1] = (unsigned char)((g * a + d[1] * dw) / na);
+				d[2] = (unsigned char)((b * a + d[2] * dw) / na);
+				d[3] = (unsigned char)na;
 			}
 		}
 	}
