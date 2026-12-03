@@ -112,21 +112,35 @@ static void set_paused(int on)
 
 /* ---------- 动作：能就地做的就地做，要重开链路的交给 play.sh ---------- */
 
-/* play.sh 在哪儿：以前写死 /tmp/play.sh，可 2026-11-18 起播放器落点是
- * /root（/tmp 是 tmpfs，重启即空），遥控器每个走脚本的键位（home/字幕/
- * 音轨…）都在日志里刷 "sh: cannot open /tmp/play.sh" 然后什么都不做。
- * 按二进制自己所在目录找同目录 play.sh，找不到再退回 /root、/tmp。
+/* play.sh 在哪儿 —— 这是发布约定，不是现场猜。
+ *
+ * 两个盒子是两套分包方式，落点本来就不同：
+ *   123：脚本走 tools/deploy-opt.sh → /opt/player/play.sh；
+ *        二进制走 hevcdec/deploy.sh  → /opt/drm/v4l2hevc-aarch64。
+ *        两者不在同一目录，"二进制旁边"这条规则对 123 从来不成立。
+ *   121：二进制和 play.sh 同一个包、一起落 /root，旁边就能找到。
+ *
+ * 所以显式列规范落点，顺序 = /opt/player（123）→ 二进制同目录（121）
+ * → /root（老布局）。曾经用 /opt/drm/play.sh 符号链接把缺口糊在盒子上，
+ * 那是让每个新盒子都重新踩一遍：链接是部署脚本之外的手工动作，
+ * 换机/重装就没了，seek 和遥控键位静默失效。规范落点写在代码里，
+ * deploy-opt.sh 的 verify 再检查这条约定是否成立，见 check_play_sh()。
  */
+static const char *const PLAY_SH_CANON[] = {
+	"/opt/player/play.sh",
+	"/root/play.sh",
+	NULL
+};
+
 static void resolve_play_sh(void)
 {
 	static char buf[256];
 	const char *e = getenv("PLAY_SH");
 	char exe[200];
 	ssize_t n;
-	static const char *cand[] = { "/root/play.sh", "/tmp/play.sh", NULL };
 	int i;
 
-	if (e && *e) { g_play_sh = e; return; }
+	if (e && *e) { g_play_sh = e; goto done; }
 	n = readlink("/proc/self/exe", exe, sizeof exe - 1);
 	if (n > 0) {
 		char *sl;
@@ -136,12 +150,37 @@ static void resolve_play_sh(void)
 		if (sl) {
 			*sl = 0;
 			snprintf(buf, sizeof buf, "%s/play.sh", exe);
-			if (access(buf, X_OK) == 0) { g_play_sh = buf; return; }
+			if (access(buf, X_OK) == 0) { g_play_sh = buf; goto done; }
 		}
 	}
-	for (i = 0; cand[i]; i++)
-		if (access(cand[i], X_OK) == 0) { g_play_sh = cand[i]; return; }
-	g_play_sh = "/root/play.sh";
+	for (i = 0; PLAY_SH_CANON[i]; i++)
+		if (access(PLAY_SH_CANON[i], X_OK) == 0) {
+			g_play_sh = PLAY_SH_CANON[i];
+			goto done;
+		}
+	/* 都不在：把首选规范路径留作报错话术，别退回 /root 又静默失效 */
+	g_play_sh = PLAY_SH_CANON[0];
+	{
+		FILE *f = fopen(RC_LOGF, "a");
+
+		if (f) {
+			fprintf(f, "%ld ERR play.sh 找不到（试过 %s 与二进制同目录），"
+				"遥控 seek/退出 会静默失效\n",
+				(long)time(NULL), g_play_sh);
+			fclose(f);
+		}
+	}
+	return;
+done:
+	{
+		/* 记一行：以后排查先看它，别再靠 ls 猜链接 */
+		FILE *f = fopen(RC_LOGF, "a");
+
+		if (f) {
+			fprintf(f, "%ld play.sh = %s\n", (long)time(NULL), g_play_sh);
+			fclose(f);
+		}
+	}
 }
 
 static void run_play_sh(const char *act)

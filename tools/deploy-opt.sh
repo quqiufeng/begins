@@ -100,6 +100,22 @@ verify() {
 	for s in /run/asrd.sock /run/ttsd.sock /run/ocrd.sock; do
 		ssh -n "$HOST" "[ -S $s ]" || { echo "  缺 socket $s"; bad=$((bad + 1)); }
 	done
+	# 4) 播放器 ↔ play.sh 的发布约定（pctl.c: PLAY_SH_CANON）
+	#    pctl 里首选 /opt/player/play.sh，所以清单必须真的落在那儿、且可执行；
+	#    顺手确认没有 /opt/drm/play.sh 这类手工符号链接 —— 有就说明有人又在
+	#    现场糊缺口，该改清单/代码，而不是留着链接。
+	if ssh -n "$HOST" '[ -x /opt/player/play.sh ]'; then
+		echo "  play.sh   /opt/player/play.sh 可执行"
+	else
+		echo "  失败 play.sh  /opt/player/play.sh 缺失或不可执行（pctl 的 seek/退出会静默失效）"
+		bad=$((bad + 1))
+	fi
+	lnk=$(ssh -n "$HOST" 'ls -l /opt/drm/play.sh /opt/desktop/bin/play.sh 2>/dev/null')
+	if [ -n "$lnk" ]; then
+		echo "  警告 play.sh 存在手工符号链接，应删掉并靠清单发布："
+		echo "$lnk" | sed 's/^/        /'
+		bad=$((bad + 1))
+	fi
 	echo "  健康检查：$( [ $bad -eq 0 ] && echo 通过 || echo "$bad 项异常" )"
 	return $bad
 }

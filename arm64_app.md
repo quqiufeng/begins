@@ -147,16 +147,17 @@ chromium kiosk 没有浏览器 UI，外部网站也不处理 ESC，所以：
 
 ```sh
 # ① app 活着吗？有哪些动作？什么状态？
-/opt/reader/bin/luajit -e 'dofile("/opt/keybord/explore.lua")' <app>
+luajit -e 'dofile("/opt/keybord/explore.lua")' <app>
 # ② 学码：10s 内按一遍遥控器，读回真实键名/码
-/opt/reader/bin/luajit -e 'dofile("/opt/keybord/explore.lua")' <app> --keys 10
+luajit -e 'dofile("/opt/keybord/explore.lua")' <app> --keys 10
 # ③ 当场试一个动作，看屏幕确认
-/opt/reader/bin/luajit -e 'dofile("/opt/keybord/explore.lua")' <app> --try app.toc
+luajit -e 'dofile("/opt/keybord/explore.lua")' <app> --try app.toc
 # ④ 冻结成写死键码表（之后每键只跑这一条）
-/opt/reader/bin/luajit -e 'dofile("/opt/keybord/explore.lua")' <app> --freeze
+luajit -e 'dofile("/opt/keybord/explore.lua")' <app> --freeze
 ```
 
-盒上 `luajit` 在 PATH 里（`/usr/local/bin/luajit` → `/opt/reader/bin/luajit`），直接写 `luajit`。
+盒上 `luajit` 在 PATH 里（`/usr/local/bin/luajit` → `luajit-2.1.1795966072`），直接写 `luajit`；
+`/opt/reader/bin/luajit` 是历史副本，只剩 `keybd.service` 的 `ExecStart` 还指着它。
 
 ---
 
@@ -195,8 +196,8 @@ chromium 带 `--remote-debugging-port=9222`（只监听 127.0.0.1），于是：
 | `browser-nav.js` | `/root/` | 页面内选点/进入，见 §3.4 |
 
 ```sh
-ssh x98h '/opt/reader/bin/luajit /root/inject.lua zh'          # 注入 + 验登录
-ssh x98h '/opt/reader/bin/luajit /root/cdp_do.lua - "document.title"'   # 不导航，只取当前页
+ssh x98h 'luajit /opt/desktop/deploy/navinject.lua zh'          # 注入 + 验登录
+ssh x98h 'luajit /opt/desktop/deploy/cdp_do.lua - "document.title"'   # 不导航，只取当前页
 ```
 
 站点参数（profile 目录、代理、登录判据、warm 秒数）唯一真源是 `tools/chrome3/README.md` 的表。
@@ -216,13 +217,13 @@ ssh x98h 'python3 -c "…connect socket, 发一行 JSON, 读一行…"'
 | 上屏的是谁 | 抓法 | 命令 |
 |---|---|---|
 | 桌面（A） | socket `app.capture` 落 PNG | `tools/x96-shot.sh`（默认路径） |
-| cage / cog / 微信（B） | **`grabplane`** 全量导出 DRM framebuffer | `/root/grabplane-aarch64 /dev/dri/card0 /tmp/shot.raw` |
+| cage / cog / 微信（B） | **`grabplane`** 全量导出 DRM framebuffer | `/opt/drm/grabplane-aarch64 /dev/dri/card0 /tmp/shot.raw` |
 | 兜底（app 卡死） | `drmcap` 直读 card0 | `tools/x96-shot.sh -d` |
 
 三条硬事实：
 
 - `/dev/fb0` 里**没有**桌面像素（A 走 DRM planes），fb 路径只配 dd tty 壁纸终端。
-- `/root/grabscreen-aarch64` 写死 2560×1440，在 4K 上只抓 1302 行、右下半截撕裂 —— 看图会误判成"页面崩了"。
+- `/opt/desktop/bin/grabscreen-aarch64` 写死 2560×1440，在 4K 上只抓 1302 行、右下半截撕裂 —— 看图会误判成"页面崩了"。
   `grabplane` 走 `GETRESOURCES → GETCRTC → GETFB → PRIME_HANDLE_TO_FD → mmap`，按 fb 自己的 pitch/height 导出，分辨率无关。
 - raw 是 BGRA：`ffmpeg -f rawvideo -pix_fmt bgr0 -s 2560x1440 -i shot.raw shot.png`。
   写成 `bgra` 因 alpha=0 得到**全白图**。
@@ -236,7 +237,7 @@ ssh x98h 'python3 -c "…connect socket, 发一行 JSON, 读一行…"'
 
 | 项 | 状态 |
 |---|---|
-| 桌面 / 播放器 / 阅读器（A） | 123 上日常在用；`desktop.service` active（LuaJIT 常驻 ≈102M），播放器入口 `/root/play.sh`，阅读器 `/opt/reader`，微信 `/opt/wechat` |
+| 桌面 / 播放器 / 阅读器（A） | 123 上日常在用；`desktop.service` active（LuaJIT 常驻 ≈102M），播放器入口 `/opt/player/play.sh`，阅读器 `/opt/reader`，微信 `/opt/wechat`，直投层 `/opt/drm` |
 | 浏览器（B） | cage+chromium kiosk 已跑通并进桌面卡片；遥控方向键经 uinput + `browser-nav.js` 能选点进入；BACK 走 Alt+Left / CDP 判首页 |
 | 微信（B） | **sway 1.10.1**（2026-11-27 从 cage 换过来）+ wayland 已上屏、窗口居中 1280×720、鼠标可点；**没有 `apps/wechat.lua` 条目**，遥控器按键还没进得去 |
 | 抓屏 | `grabplane` 可用；`grabscreen-aarch64` 只对 2560×1440 有效 |
@@ -269,7 +270,7 @@ ssh x98h 'cd /opt/<app> && DESKTOP_HOME=/root SDL_VIDEODRIVER=kmsdrm ./run.sh'
 # 2) 起浏览器（脚本内部会 mask desktop、等 CDP ready）
 ssh x98h 'bash /root/startcage.sh <key>'
 # 3) 注入 + 验登录
-ssh x98h '/opt/reader/bin/luajit /root/inject.lua <key>'
+ssh x98h 'luajit /opt/desktop/deploy/navinject.lua <key>'
 # 4) 抓一张确认（§5 grabplane），再决定要不要写截图判据
 # 5) 收尾：unmask + start
 ```

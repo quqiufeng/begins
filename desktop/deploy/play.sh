@@ -570,13 +570,52 @@ do_play() {
 	fi
 	export RAWMODE VSCALE
 
+	# ── 输出模式跟着片源走：小源进大屏时把屏切到片源分辨率 ──────────────
+	# 卡顿的量化根因（见下一节注释）：GL 渲染 2560x1440 只有 15.2fps，而片源
+	# 要 23.98 —— 每帧都来不及，越放越落后，观感就是"卡住/追不上"。DPU 又
+	# 不能缩放（sun50i_planes.c 的 scaler_mask=0，src!=dst 一律 -ERANGE），
+	# 所以"小 fb + 硬件放大"这条路在 DE33 上不存在，能选的只有：
+	#   ① 整屏 2560x1440 GL 放大 → 15.2fps（慢 1.6×，卡）
+	#   ② 把输出模式切到 1920x1080 → plane 1:1，GL 只画 1920x1080 → 22.8fps
+	# 播电影时屏就是播放器的屏，所以选 ② 。代价是切模式时 HDMI 会黑一下，
+	# 退出播放由桌面壳恢复 2560x1440（launcher 的 suspend→resume 本来就是这
+	# 个语义）。只在小源（面积小于当前屏）且用户没显式指定 VOUT_MODE 时生效；
+	# VOUT_FOLLOW=0 可关。
+	SCREEN_GEO=$(awk 'NR==1{print $1; exit}' /sys/class/drm/card0-HDMI-A-1/modes 2>/dev/null)
+	SCREEN_W=${SCREEN_GEO%%x*}
+	SCREEN_H=${SCREEN_GEO#*x}
+	case "$SCREEN_W" in ''|*[!0-9]*) SCREEN_W=0 ;; esac
+	case "$SCREEN_H" in ''|*[!0-9]*) SCREEN_H=0 ;; esac
+	if [ "${VOUT_FOLLOW:-1}" != 0 ]; then
+		case "${VOUT_MODE:-}" in
+		preferred|auto|"")
+			# 只有"屏上确实有这个尺寸的模式"才切：-M 是纯协商（只读，不抢
+			# master），拿它问一句最准，别自己猜 EDID 里有啥。
+			if [ "$SCREEN_W" -gt 0 ] && [ "$SCREEN_H" -gt 0 ] &&
+			   [ "${VW:-0}" -gt 0 ] && [ "${VH:-0}" -gt 0 ] &&
+			   [ "$((VW * VH))" -lt "$((SCREEN_W * SCREEN_H))" ]; then
+				_1to1=$("$BIN" -M "${VW}x${VH}" 2>/dev/null | tail -1)
+				case "$_1to1" in
+				"${VW}x${VH}"|"${VW}x${VH}"@*)
+					VOUT_MODE="${VW}x${VH}"
+					export VOUT_MODE
+					say "输出模式：屏 ${SCREEN_GEO} → 片源 ${_1to1}（plane 1:1，省掉 GL 整屏放大）"
+					;;
+				*)
+					say "输出模式：屏 ${SCREEN_GEO} 没有 ${VW}x${VH} 模式（${_1to1:-空}），仍按 $VOUT_MODE 整屏渲染"
+					;;
+				esac
+			fi
+			;;
+		esac
+	fi
+
 	# ── GPU 填充率：2560x1440 屏上 GL 整屏渲染只有 ~15fps ────────────────
 	# 实测 1080p 源（960 帧/40s）：GL 渲染 2560x1440 → 63s（15.2fps，慢 1.6×，
 	# 画面追不上音频 ⇒ 观感就是音画不同步）；渲染 1920x1080 + DPU 1.33x 放大
 	# → 42s（22.8fps，≈实时）。所以屏宽 >=2560 而片源 <=1920 时只让 GL 画源
 	# 尺寸，放大交给 DPU（DPUSCALE 是整数倍缩小因子，2 = 半宽再放大）。
-	SCREEN_W=$(awk "NR==1{split(\$0,a,\"x\"); print a[1]}" /sys/class/drm/card0-HDMI-A-1/modes 2>/dev/null)
-	case "$SCREEN_W" in ""|*[!0-9]*) SCREEN_W=0 ;; esac
+	# SCREEN_W 在上面「输出模式跟着片源走」那节就算好了（读同一份 sysfs）。
 	# 2026-11-27：**H616/DE33 的 plane 根本不能缩放**，自动放大这条路必须关掉。
 	# 内核 drivers/gpu/drm/sun4i/sun50i_planes.c 里 sun50i_h616_planes_quirks
 	# 的 .scaler_mask = 0（原注释：All planes support scaling, but driver needs
