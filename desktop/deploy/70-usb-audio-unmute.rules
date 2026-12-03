@@ -1,0 +1,5 @@
+# USB 音频设备（小尾巴/声卡/DAC）枚举完成后，把硬件 mixer 拉到最大。
+# 这些 DAC 的 volume 掉电即丢，每次重新枚举都回到出厂默认（LC2100 实测
+# 47/63 = 75% = -16dB）。接有源音箱时被音箱功放盖住，接耳机就是「没声音」。
+# 脚本内部自己重试等 mixer 控件就绪，udev 这边不用 sleep。
+ACTION=="add", SUBSYSTEM=="sound", KERNEL=="card*", RUN+="/opt/player/audio-unmute.sh"
