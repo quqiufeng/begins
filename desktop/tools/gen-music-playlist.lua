@@ -6,8 +6,8 @@
 -- 这里只做「逐层递进 + 过滤音频后缀 + 拼 URL」，全部复用 dav.list，不再写一份
 -- HTTP 客户端。盒子上没装 python3 也能跑。
 --
--- 用法（/root/music.sh 起 mpv 之前跑）：
---   luajit /root/gen-music-playlist.lua 'dav://192.168.1.53:5005/sata11-.../mp3/无损' > /root/music.m3u
+-- 用法（/opt/player/music.sh 起 mpv 之前跑）：
+--   luajit /opt/player/gen-music-playlist.lua 'dav://192.168.1.53:5005/sata11-.../mp3/无损' > /opt/player/music.m3u
 --
 -- 参数：dav:/<path> | dav://host:port/path | http(s)://host:port/path | /path
 --       全认；省略 = 取 env 的 WEBDAV_MUSIC。

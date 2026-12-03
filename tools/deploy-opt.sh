@@ -1,0 +1,107 @@
+#!/bin/sh
+# deploy-opt.sh — 把仓库里的小文件部署到盒子（123）的 /opt，并做一遍健康检查。
+#
+# 用法：
+#   tools/deploy-opt.sh                 # 推 + 校验
+#   tools/deploy-opt.sh --check         # 只比对，不动盒子
+#   tools/deploy-opt.sh --verify-only   # 只跑健康检查
+#   tools/deploy-opt.sh --host root@IP  # 换目标（默认 root@192.168.1.123）
+#
+# 设计：
+#   - 仓库是唯一源头；盒上当前的版本已回收进仓库，重复跑应当 0 变更。
+#   - 先 scp 到同目录的 .new 再 mv，避免推到一半断线留下半个文件。
+#   - 只覆盖清单里的文件，不碰 /opt/lite 运行时数据、models、memdb、xwechat_files。
+set -u
+
+HOST=root@192.168.1.123
+MODE=deploy
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--check) MODE=check ;;
+	--verify-only) MODE=verify ;;
+	--host) shift; HOST=$1 ;;
+	-h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+	*) echo "未知参数: $1" >&2; exit 2 ;;
+	esac
+	shift
+done
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+CHANGED=0
+FAILED=0
+
+# 本地路径:远端路径:权限
+MANIFEST="
+desktop/deploy/lite.sh                          /opt/desktop/deploy/lite.sh                       755
+desktop/deploy/view.sh                          /opt/desktop/deploy/view.sh                       755
+desktop/deploy/boxclick.lua                     /opt/desktop/deploy/boxclick.lua                  755
+desktop/deploy/lite-send.lua                    /opt/desktop/deploy/lite-send.lua                 644
+desktop/deploy/wx-map.lua                       /opt/desktop/deploy/wx-map.lua                    644
+desktop/deploy/music.sh                         /opt/player/music.sh                              755
+desktop/deploy/pl-osd.lua                       /opt/player/pl-osd.lua                            644
+desktop/tools/gen-music-playlist.lua            /opt/player/gen-music-playlist.lua                644
+desktop/tools/lite-send                         /usr/local/bin/lite-send                          755
+desktop/assets/browser-home.html                /opt/desktop/deploy/browser-home.html             644
+tools/chrome3/browser-nav.js                    /opt/desktop/deploy/browser-nav.js                644
+tools/chrome3/navinject.lua                     /opt/desktop/deploy/navinject.lua                 755
+tools/cdp/cdp_do.lua                            /opt/desktop/deploy/cdp_do.lua                    644
+tools/cdp/cdplib.lua                            /opt/desktop/deploy/cdplib.lua                    644
+"
+
+deploy() {
+	echo "== 推送 -> $HOST =="
+	echo "$MANIFEST" | while read -r src dst perm; do
+		[ -n "${src:-}" ] || continue
+		if [ ! -f "$ROOT/$src" ]; then
+			echo "  缺失  $src（仓库里没有）"
+			continue
+		fi
+		lmd5=$(md5sum "$ROOT/$src" | cut -d' ' -f1)
+		rmd5=$(ssh -n "$HOST" "md5sum $dst 2>/dev/null | cut -d' ' -f1")
+		if [ "$lmd5" = "$rmd5" ]; then
+			printf '  一致  %s\n' "$dst"
+			continue
+		fi
+		if [ "$MODE" = check ]; then
+			printf '  待推  %s  (%s -> %s)\n' "$dst" "${rmd5:-无}" "$lmd5"
+			continue
+		fi
+		if scp -q "$ROOT/$src" "$HOST:$dst.new" &&
+			ssh -n "$HOST" "chmod $perm $dst.new && mv -f $dst.new $dst"; then
+			printf '  更新  %s  (%s -> %s)\n' "$dst" "${rmd5:-无}" "$lmd5"
+			CHANGED=$((CHANGED + 1))
+		else
+			printf '  失败  %s\n' "$dst"
+		fi
+	done
+}
+
+verify() {
+	echo "== 校验 $HOST =="
+	bad=0
+	# 1) lua 语法
+	err=$(ssh -n "$HOST" 'for f in /opt/desktop/deploy/*.lua /opt/player/*.lua; do
+		luajit -bl "$f" /dev/null >/dev/null 2>&1 || echo "$f"; done')
+	if [ -n "$err" ]; then
+		printf '  语法错 %s\n' $err; bad=$((bad + 1))
+	fi
+	[ $bad -eq 0 ] && echo "  lua 语法 全部通过"
+	# 2) 服务
+	for s in desktop vmoused keybd wx-detect asrd ttsd ocrd; do
+		st=$(ssh -n "$HOST" "systemctl is-active $s.service 2>/dev/null")
+		printf '  %-12s %s\n' "$s" "${st:-unknown}"
+		[ "$st" = active ] || bad=$((bad + 1))
+	done
+	# 3) 套接字
+	for s in /run/asrd.sock /run/ttsd.sock /run/ocrd.sock; do
+		ssh -n "$HOST" "[ -S $s ]" || { echo "  缺 socket $s"; bad=$((bad + 1)); }
+	done
+	echo "  健康检查：$( [ $bad -eq 0 ] && echo 通过 || echo "$bad 项异常" )"
+	return $bad
+}
+
+[ "$MODE" = verify ] || deploy
+verify
+rc=$?
+[ "$MODE" = check ] && exit 0
+exit $rc
