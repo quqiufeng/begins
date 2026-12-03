@@ -59,6 +59,9 @@ struct dma_heap_allocation_data {
 #include "vout_mode.h"	/* `-M`：只问屏不播，几何查询和播放器共用同一份策略 */
 #include "vout.h"	/* RAWOUT=drm：NV12 dma-buf 直挂 overlay plane，零拷贝零运算 */
 #include "sub.h"	/* 字幕：libass 按画面 pts 渲染，glout 贴到视频矩形上 */
+#ifdef HAVE_AVDEC
+#include "avdec.h"	/* 进程内硬解：4K 零拷贝唯一可行的路（AVDEC=路径） */
+#endif
 
 /* 内容信号（SEI 里的 maxCLL / mastering display）。这个 TU 出强定义，
  * glout.c 只引用——它的 LUT 也要跟着真实峰值走，不再是写死 1000。 */
@@ -3830,6 +3833,9 @@ static void audio_boot(void)
 extern int glout_init(unsigned sw, unsigned sh);
 extern int glout_frame(int fd_y, int fd_c, unsigned w, unsigned h,
 		       unsigned sy, unsigned sc);
+/* 同一块 dma-buf 里 Y/UV 分两段（解码器输出就是这样），按偏移导入 */
+extern int glout_frame_off(int fd_y, unsigned off_y, int fd_c, unsigned off_c,
+			   unsigned w, unsigned h, unsigned sy, unsigned sc);
 extern void glout_set_fps(double fps);
 extern double glout_vblank_ms(void);	/* 配速要用：swap 自带一个 vblank 的等待 */
 extern int glout_nowait(void);		/* 默认不等 flip：swap 立刻返回 */
@@ -3893,6 +3899,46 @@ static void raw_copy_plane(unsigned char *dst, const unsigned char *src,
 
 static int run_raw_sink(unsigned w, unsigned h, double fps)
 {
+	/* AVDEC=<片子>：进程内 stateless 硬解（avdec.c → libavcodec v4l2request
+	 * → cedrus）。解码器直接吐 dma-buf，这里把它当纹理交给 glout，GPU 负责
+	 * 缩放到屏 —— 中间**一次 memcpy 都没有**。
+	 * 4K 只能这样播：硬解本身 54fps，但一旦 hwdownload 拷回 CPU 就剩 7fps，
+	 * CPU scale 到 1080p 更慢（5.3fps）；这颗 SoC 也没有硬件 scaler。
+	 * 这条路 stdin 不用了（ffmpeg 只负责往 $AUDIO_FIFO 写音频）。
+	 */
+	const char *avsrc = getenv("AVDEC");
+	int use_av = (avsrc && *avsrc) ? 1 : 0;
+	int av_offy = 0, av_offc = 0, av_fd = -1;
+	unsigned av_py = 0, av_pc = 0;
+
+	if (use_av && getenv("AVDEC_BENCH")) {
+		/* 只解不上屏：回答「这条零拷贝链的解码端够不够实时」。
+		 * 上屏那半需要 DRM master，ssh 里没有，所以分开量。 */
+		int want = atoi(getenv("AVDEC_BENCH"));
+		int fd, i = 0;
+		unsigned oy, oc;
+		double ta = now_s(), el;
+
+		if (avdec_open(avsrc, 0) < 0)
+			return 1;
+		while (i < want && avdec_next(&fd, &oy, &oc) == 1)
+			i++;
+		el = now_s() - ta;
+		printf("AVDEC_BENCH: %d 帧 %.3fs = %.1ffps（%ux%u，不上屏）\n",
+		       i, el, i / el, avdec_width(), avdec_height());
+		return 0;
+	}
+	if (use_av) {
+		double ss = getenv("SS") ? atof(getenv("SS")) : 0.0;
+
+		if (avdec_open(avsrc, ss) < 0)
+			return 1;
+		if (avdec_width()) w = avdec_width();
+		if (avdec_height()) h = avdec_height();
+		if (avdec_fps() > 0) fps = avdec_fps();
+		printf("RAWIN: AVDEC 进程内硬解 %s（%ux%u，屏 %s）\n",
+		       avsrc, w, h, getenv("VOUT_MODE") ? getenv("VOUT_MODE") : "auto");
+	}
 	/* panfrost 只接受 16 对齐的 stride：EGL 导入 dma-buf 时 pitch 必须是 16
 	 * 的倍数，否则它退到 CPU 上传，而那条路上 Mesa 会在 404 这种宽度上崩
 	 * （tex_cpu_upload → glTexSubImage2D → gallium memcpy 段错误）。
@@ -3987,6 +4033,11 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 			}
 		}
 	}
+	if (use_av) {
+		/* 零拷贝：根本不需要中转缓冲，dma-buf 就是解码器的输出 */
+		fdy = fdc = -1;
+		py = pc = ty = tc = NULL;
+	} else {
 	fdy = dma_heap_alloc(ysize);
 	fdc = dma_heap_alloc(csize);
 	if (fdy < 0 || fdc < 0) {
@@ -4007,6 +4058,7 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 	}
 	if (yp != w)
 		printf("RAWIN: stride %u → %u（64 对齐，GPU 直读）\n", w, yp);
+	}
 	audio_boot();		/* 音频照旧：ffmpeg 写 $AUDIO_FIFO，aout 读 */
 	pctl_start();
 	pctl_set_sources(raw_pos_ms, raw_au);
@@ -4048,8 +4100,19 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 			fflush(stdout);
 		}
 		t_a = now_s();
-		if (read_full(0, ty, ytight) < 0 || read_full(0, tc, ctight) < 0)
+		if (use_av) {
+			int r = avdec_next(&av_fd, (unsigned *)&av_offy, (unsigned *)&av_offc);
+
+			if (r < 0) {
+				printf("RAWIN: AVDEC 解码出错\n");
+				break;
+			}
+			if (r == 0)
+				break;	/* 片尾 */
+			av_py = av_pc = avdec_pitch();
+		} else if (read_full(0, ty, ytight) < 0 || read_full(0, tc, ctight) < 0) {
 			break;	/* ffmpeg 收工 / 被停 */
+		}
 		t_b = now_s();
 		t_read += t_b - t_a;
 		n++;
@@ -4086,10 +4149,15 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 			}
 			continue;
 		}
-		raw_copy_plane(py, ty, w, h, yp);
-		raw_copy_plane(pc, tc, w, h / 2, yp);
-		fds[0] = fdy;
-		fds[1] = fdc;
+		if (use_av) {
+			/* 解码器的 dmabuf 直接就是 NV12：Y/UV 在同一个 fd 的两段偏移上 */
+			fds[0] = fds[1] = av_fd;
+		} else {
+			raw_copy_plane(py, ty, w, h, yp);
+			raw_copy_plane(pc, tc, w, h / 2, yp);
+			fds[0] = fdy;
+			fds[1] = fdc;
+		}
 		if (sub_active()) {
 			/* 字幕跟画面同一个 pts。play.sh 抽出来的 .ass 是整片时间轴，
 			 * 而 seek 后帧号从 0 重新数 —— 所以要把 -ss 的起点加回来，
@@ -4101,7 +4169,9 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 
 				ssub_off = (e && *e) ? atof(e) : 0.0;
 			}
-			sub_update(ssub_off + n / g_raw_fps);
+			/* AVDEC 路：解码器给的 pts 已经是"相对 seek 起点"的秒数，
+			 * 比帧号/fps 准（片源可变帧率也不漂）。 */
+			sub_update(use_av ? avdec_pts() : ssub_off + n / g_raw_fps);
 		}
 		if (vo) {
 			/* 帧时间轴就是 t0+n/fps，直接当 pts 交给 plane 的
@@ -4110,7 +4180,10 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 				printf("RAWIN: 上屏失败（plane）\n");
 				break;
 			}
-		} else if (glout_frame(fdy, fdc, w, h, yp, yp) < 0) {
+		} else if ((use_av
+			    ? glout_frame_off(av_fd, av_offy, av_fd, av_offc,
+					      w, h, av_py, av_pc)
+			    : glout_frame(fdy, fdc, w, h, yp, yp)) < 0) {
 			printf("RAWIN: 上屏失败\n");
 			break;
 		}

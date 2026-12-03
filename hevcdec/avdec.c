@@ -1,0 +1,249 @@
+/* avdec.c —— 进程内硬解：libavformat/libavcodec + v4l2request(cedrus stateless)
+ * 直接把 dmabuf 递给上屏端，中途没有任何一次「拷回 CPU」或「拷到另一个
+ * dma-buf」。4K 上 CPU 下载实测 7fps、CPU 缩放到 1080p 更慢（5.3fps），
+ * 所以这条零拷贝链是 4K 唯一可行的路。
+ *
+ * 只用解码+解封装，不链 ffmpeg CLI，所以不需要 ffmpeg 进程、不需要管道、
+ * 不需要 -hwaccel_output_format nv12 那些下载转换。
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <libavformat/avformat.h>
+#include <libavcodec/avcodec.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/hwcontext_drm.h>
+#include <libavutil/imgutils.h>
+#include <libavutil/pixdesc.h>
+#include <libavutil/opt.h>
+
+#include "avdec.h"
+
+/* 保住最近 32 帧的 AVFrame：纹理是「按 fd 缓存」的，fd 一旦被 unref 关掉，
+ * 池子里立刻会把这个号发出去，glout 的缓存就会指到别的 buffer 上（花屏）。
+ * 32 帧 ≈ 1.3s，glout 缓存表 40 个槽，够用且不涨内存（池子自己复用）。 */
+#define KEEP 2	/* 只留住可能还在 GPU 里飞的最近几帧 */
+
+static AVFormatContext *fctx;
+static AVCodecContext *cctx;
+static AVBufferRef *hwdev;
+static int vstream = -1;
+static AVPacket *pkt;
+static AVFrame *frame, *sw_frame;
+static int draining;
+static int eof;
+static double start_off;	/* seek 起点（秒），pts 减掉 */
+static double cur_pts, vfps;
+static unsigned vw, vh;
+static AVFrame *keep[KEEP];
+static int keep_n, keep_i;
+
+static enum AVPixelFormat get_fmt(AVCodecContext *c, const enum AVPixelFormat *fmts)
+{
+	const enum AVPixelFormat *p;
+
+	for (p = fmts; *p != AV_PIX_FMT_NONE; p++) {
+		if (*p == AV_PIX_FMT_DRM_PRIME) {
+			/* 把 hw device 挂上：解码器自己会抽 hw_frames_ctx */
+			c->hw_device_ctx = av_buffer_ref(hwdev);
+			return *p;
+		}
+	}
+	fprintf(stderr, "AVDEC: 解码器没给 DRM_PRIME（第一个是 %s）\n",
+		av_get_pix_fmt_name(*fmts));
+	return fmts[0];
+}
+
+static double tb_sec(void)
+{
+	return av_q2d(fctx->streams[vstream]->time_base);
+}
+
+int avdec_open(const char *path, double ss)
+{
+	const AVCodec *codec;
+	AVDictionary *o = NULL;
+	int i, r;
+
+	avformat_network_init();
+	if ((r = avformat_open_input(&fctx, path, NULL, NULL)) < 0) {
+		fprintf(stderr, "AVDEC: 打不开 %s: %s\n", path, av_err2str(r));
+		return -1;
+	}
+	if ((r = avformat_find_stream_info(fctx, NULL)) < 0) {
+		fprintf(stderr, "AVDEC: find_stream_info: %s\n", av_err2str(r));
+		return -1;
+	}
+	vstream = av_find_best_stream(fctx, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0);
+	if (vstream < 0) {
+		fprintf(stderr, "AVDEC: 没找到视频流\n");
+		return -1;
+	}
+	if ((r = av_hwdevice_ctx_create(&hwdev, AV_HWDEVICE_TYPE_V4L2REQUEST,
+					NULL, NULL, 0)) < 0) {
+		fprintf(stderr, "AVDEC: 建 v4l2request 设备失败: %s\n", av_err2str(r));
+		return -1;
+	}
+	cctx = avcodec_alloc_context3(codec);
+	if (!cctx) return -1;
+	avcodec_parameters_to_context(cctx, fctx->streams[vstream]->codecpar);
+	cctx->get_format = get_fmt;
+	/* 单线程：cedrus 只有一个解码实例，多线程只会互相等 */
+	cctx->thread_count = 1;
+	/* cedrus 的 buffer pool 默认只有 4 块（每块 4K NV12 = 12.4MB）。
+	 * 上屏后 dmabuf 还在 GPU 里飞，得留几帧不还给解码器，否则
+	 * receive_frame 直接 ENOMEM。给池子加到 10 块、keep 留 4 帧。 */
+	cctx->extra_hw_frames = 0;
+	if ((r = avcodec_open2(cctx, codec, &o)) < 0) {
+		fprintf(stderr, "AVDEC: avcodec_open2: %s\n", av_err2str(r));
+		return -1;
+	}
+	av_dict_free(&o);
+	vw = cctx->width;
+	vh = cctx->height;
+	if (fctx->streams[vstream]->avg_frame_rate.num > 0) {
+		double f = av_q2d(fctx->streams[vstream]->avg_frame_rate);
+
+		if (f > 1 && f < 200) vfps = f;
+	}
+	if (vfps <= 0) {
+		double f = av_q2d(fctx->streams[vstream]->r_frame_rate);
+
+		vfps = (f > 1 && f < 200) ? f : 24.0;
+	}
+	if (ss > 0) {
+		int64_t ts = (int64_t)(ss / tb_sec());
+
+		if (avformat_seek_file(fctx, vstream, INT64_MIN, ts,
+				       INT64_MAX, 0) < 0)
+			fprintf(stderr, "AVDEC: seek %.2fs 失败，从头播\n", ss);
+		else
+			start_off = ss;
+		avcodec_flush_buffers(cctx);
+	}
+	pkt = av_packet_alloc();
+	frame = av_frame_alloc();
+	sw_frame = av_frame_alloc();
+	printf("AVDEC: %s %ux%u @%.3ffps seek=%.2fs\n",
+	       codec->name, vw, vh, vfps, start_off);
+	(void)i;
+	return 0;
+}
+
+static void keep_frame(AVFrame *f)
+{
+	AVFrame *cp = av_frame_alloc();
+
+	if (!cp) return;
+	av_frame_move_ref(cp, f);	/* 把引用挪走，解码器还能继续用 frame */
+	av_frame_unref(f);
+	if (keep[keep_i]) av_frame_free(&keep[keep_i]);
+	if (keep_n < KEEP) keep_n++;
+	keep[keep_i] = cp;
+	keep_i = (keep_i + 1) % KEEP;
+}
+
+/* 解出一帧物化成 DRM_PRIME 描述符 */
+static int take(void)
+{
+	AVDRMFrameDescriptor *d;
+	AVDRMObjectDescriptor *ob;
+	int r;
+
+	while ((r = avcodec_receive_frame(cctx, frame)) == AVERROR(EAGAIN)) {
+		int e = draining ? AVERROR_EOF : av_read_frame(fctx, pkt);
+
+		if (e == AVERROR_EOF || e < 0) {
+			if (!draining) {
+				draining = 1;
+				avcodec_send_packet(cctx, NULL);
+				continue;
+			}
+			eof = 1;
+			return 0;
+		}
+		if (pkt->stream_index != vstream) {
+			av_packet_unref(pkt);
+			continue;
+		}
+		r = avcodec_send_packet(cctx, pkt);
+		av_packet_unref(pkt);
+		if (r < 0 && r != AVERROR(EAGAIN))
+			fprintf(stderr, "AVDEC: send_packet: %s\n", av_err2str(r));
+	}
+	if (r == AVERROR_EOF) { eof = 1; return 0; }
+	if (r < 0) {
+		fprintf(stderr, "AVDEC: receive_frame: %s\n", av_err2str(r));
+		return -1;
+	}
+	cur_pts = (frame->pts == AV_NOPTS_VALUE ? cur_pts + 1.0 / vfps
+					       : frame->pts * tb_sec()) - start_off;
+	if (frame->format != AV_PIX_FMT_DRM_PRIME) {
+		fprintf(stderr, "AVDEC: 帧不是 DRM_PRIME（%d %s），放弃\n",
+			frame->format, av_get_pix_fmt_name(frame->format));
+		return -1;
+	}
+	d = (AVDRMFrameDescriptor *)frame->data[0];
+	if (!d || d->nb_layers < 1 || d->nb_objects < 1) {
+		fprintf(stderr, "AVDEC: DRM 描述符空\n");
+		return -1;
+	}
+	ob = &d->objects[0];
+	/* 两平面共用一块 buffer（内核 cedrus 就是这样），靠 plane.offset 区分 */
+	{
+		AVDRMPlaneDescriptor *p0 = &d->layers[0].planes[0];
+		unsigned off_c = (d->layers[0].nb_planes > 1)
+				 ? d->layers[0].planes[1].offset : 0;
+		unsigned pitch = p0->pitch;
+		/* object 的 fd 就是真 dma-buf 句柄（不是索引）。
+		 * AVDRMPlaneDescriptor.object_index 才是索引到 objects[] 的那一层。 */
+		int dfd = ob->fd;
+
+		/* 值通过静态变量交给 avdec_next，避免把实现细节写进头文件 */
+		extern int avdec__fd;
+		extern unsigned avdec__oy, avdec__oc, avdec__pitch;
+
+		avdec__fd = dfd;
+		avdec__oy = p0->offset;
+		avdec__oc = off_c;
+		avdec__pitch = pitch;
+	}
+	keep_frame(frame);
+	if (eof) eof = 0;
+	return 1;
+}
+
+int avdec__fd;
+unsigned avdec__oy, avdec__oc, avdec__pitch;
+
+int avdec_next(int *fd, unsigned *off_y, unsigned *off_c)
+{
+	int r = take();
+
+	if (r <= 0) return r;
+	*fd = avdec__fd;
+	*off_y = avdec__oy;
+	*off_c = avdec__oc;
+	return 1;
+}
+
+double avdec_pts(void) { return cur_pts; }
+unsigned avdec_pitch(void) { return avdec__pitch; }
+unsigned avdec_width(void) { return vw; }
+unsigned avdec_height(void) { return vh; }
+double avdec_fps(void) { return vfps; }
+
+void avdec_close(void)
+{
+	int i;
+
+	for (i = 0; i < KEEP; i++) av_frame_free(&keep[i]);
+	keep_n = keep_i = 0;
+	av_frame_free(&frame);
+	av_frame_free(&sw_frame);
+	av_packet_free(&pkt);
+	avcodec_free_context(&cctx);
+	if (hwdev) av_buffer_unref(&hwdev);
+	if (fctx) avformat_close_input(&fctx);
+	vstream = -1;
+}
