@@ -616,6 +616,83 @@ do_play() {
 	esac
 	[ -x "$BIN" ] || die "找不到播放器：$BIN（scp 到盒子上，或用 -B 指定）"
 
+	# ── 4K 片源：先找同目录的低分辨率版本 ───────────────────────────
+	# 实测（黄石 2160p 10bit，本地文件，网络不参与）：cedrus 这条路径
+	# 3840x2160 只有 7.4fps，1080p 是 33fps、像素量正好差 3 倍 —— 卡在
+	# 解码吞吐上。解码在缩放之前，所以「把输出分辨率降下来」一点忙都帮
+	# 不上（GL/DPU 那边本来就是小事）。真能变流畅的只有换低分辨率片源。
+	# NAS 上不少剧同时存了 2160p 和 1080p/SDR 两套，起播前到同目录找一遍
+	# 同名（去掉 2160p/编码这些标记后一致）的 1080p/720p，命中就播它。
+	# PLAY_4K=keep 强制原片，PLAY_4K=ask 只提示不替换（默认 auto）。
+	_norm_name() {
+		printf '%s' "$1" | tr 'A-Z' 'a-z' | sed \
+			-e 's/\.\(2160p\|1080p\|1080i\|720p\|576p\|480p\)\././g' \
+			-e 's/\.\(x265\|x264\|h\.265\|h\.264\|hevc\|avc\|10bit\|8bit\)//g' \
+			-e 's/\b\(4k\|uhd\|hdr\)\b//g' \
+			-e 's/\.\(bluray\|blu-ray\|web-dl\|webrip\|web\|nf\|amzn\|dsnp\|ddp5\.1\|ddp5\|ddp\|truehd\|atmos\|aac\|7\.1\|5\.1\|2\.0\)//g' \
+			-e 's/\.\.*/./g'
+	}
+	switch_4k_to_sd() {
+		case "$SRC" in
+		*2160p*|*2160P*|*4K*|*4k*|*UHD*|*Uhd*) ;;
+		*) return 0 ;;
+		esac
+		_sdir=; _sbase=
+		case "$SRC" in
+		http://*|https://*)
+			_hurl=${SRC%/*}; _sbase=${SRC##*/}
+			case "$_hurl" in http://*|https://*) [ "$_hurl" != "$SRC" ] && _sdir=$_hurl ;; esac
+			[ -n "$_sdir" ] || return 0
+			_list=$(curl -s -m 8 ${NAS_USER:+-u "$NAS_USER:$NAS_PASS"} \
+				-X PROPFIND -H 'Depth: 1' "$_sdir/" 2>/dev/null) || _list=
+			;;
+		*)
+			_sdir=$(dirname "$SRC"); _sbase=$(basename "$SRC")
+			_list=$(ls -1 "$_sdir" 2>/dev/null) || _list=
+			;;
+		esac
+		[ -n "$_list" ] || return 0
+		_sd=$(url_decode "$_sbase")
+		_want=$(_norm_name "$_sd")
+		_hit=
+		case "$SRC" in
+		http://*|https://*)
+			for _h in $(printf '%s' "$_list" | grep -oE 'href>[^<]+' | sed 's/^href>//'); do
+				_h=${_h%/}; _h=${_h##*/}
+				_h=$(url_decode "$_h")
+				case "$_h" in *1080p*|*1080P*|*720p*|*720P*|*1080i*) ;; *) continue ;; esac
+				case "$_h" in *2160p*|*2160P*|*4K*|*4k*) continue ;; esac
+				[ "$(_norm_name "$_h")" = "$_want" ] || continue
+				_hit=$_h
+				break
+			done
+			[ -n "$_hit" ] && SRC="$_hurl/$(url_enc "$_hit")"
+			;;
+		*)
+			for _h in $_list; do
+				case "$_h" in *1080p*|*1080P*|*720p*|*720P*|*1080i*) ;; *) continue ;; esac
+				case "$_h" in *2160p*|*2160P*|*4K*|*4k*) continue ;; esac
+				[ "$(_norm_name "$_h")" = "$_want" ] || continue
+				_hit=$_h
+				break
+			done
+			[ -n "$_hit" ] && SRC="$_sdir/$_hit"
+			;;
+		esac
+		[ -n "$_hit" ] || return 0
+		if [ "${PLAY_4K:-auto}" = ask ]; then
+			say "提示：同目录有低分辨率版本，可直接播它：$_hit"
+			return 0
+		fi
+		say "4K 片源硬解只有 ~7fps，改播同目录的低分辨率版本：$_hit"
+		PLAY_OSD="${PLAY_OSD:+$PLAY_OSD  ·  }已换 1080p"
+		export PLAY_OSD
+		return 0
+	}
+	if [ "${PLAY_4K:-auto}" != keep ]; then
+		switch_4k_to_sd
+	fi
+
 	# -D：先整段落盘，后面的探测/字幕抽取/播放全都读本地文件
 	if [ "${DOWNLOAD:-0}" = 1 ]; then
 		SRC=$(dl_fetch "$SRC") || die "下载中断：$SRC"
