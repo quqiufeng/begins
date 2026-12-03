@@ -95,6 +95,26 @@ diff ~/kernel/tvcast.sh ~/bin/tvcast.sh   # 空 = 两边一致
 1080p 及以下的片源全部走这条；4K 片子走 §1.2 的 `hevcdec` 直放（同样是盒子自己干），
 只有想省功耗 / 归档小体积时才按 §3 转成 1080p 再进来。
 
+### 1.0.1 百兆口的物理上限：高码率片源先下载再播（`play.sh -D`）
+
+盒子 eth0 是 **100baseT**（`ethtool eth0` 的 Supported 里没有 1000baseT），实测
+NAS 单流 11.7 MB/s ≈ 93 Mbps。`play.sh` 是边播边拉（HTTP Range），码率接近链路
+就会每几秒停一次等数据 —— 屏幕上表现成「卡顿」，日志里**不报错**。所以起播前
+先问一次总码率（`ffprobe -show_entries format=bit_rate`）：
+
+```
+play.sh: 码率 16Mbps / 链路安全线 75Mbps：可以直接边播边拉     ← 放行
+play.sh: 码率 96Mbps 超过本机链路安全线 75Mbps（100Mb 网口）    ← 拒绝，并给出下载命令
+```
+
+- 安全线 = 网口标称 × 75%（`/sys/class/net/eth0/speed`），可用 `NET_LIMIT_MBPS` 覆盖
+- 拒绝时按提示加 `-D`：整段下载到 `DL_DIR`（默认 `/var/tmp/play-dl`，eMMC 上）再播
+- 下载走 `curl -C -` 断点续传，先写 `.part`、下完才改名 —— 半截文件绝不当成「已下好」
+- 起播前用 HEAD 问大小并跟可用空间比，放不下直接说，不会下到一半 ENOSPC
+- 确定要硬撑一遍：`FORCE_PLAY=1 play.sh …`
+
+> `/tmp` 是 2G tmpfs，别往那儿下；`DL_DIR` 指到 eMMC（/var/tmp）或挂载的 U 盘/硬盘。
+
 ### 1.1 旧推流路径：`tvcast.sh`（可选，需要一台带 NVENC 的机器）
 
 ```bash

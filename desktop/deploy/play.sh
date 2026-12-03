@@ -252,6 +252,103 @@ resolve_src() {
 	return 0
 }
 
+# ── 整段下载到本地 ───────────────────────────────────────────
+# 百兆口跑不动的高码率片源（4K remux 之类）只能先落地：边播边拉时等数据
+# 的时间比播的时间还多。落盘在 DL_DIR（默认 /tmp/play-dl），断点续传，
+# 文件名取 URL 最后一段；已经下完的直接复用，同一部片重播不再拉一遍。
+# %XX → 字节。dash 的 printf '%b' 不认 \xHH（POSIX 只保证 \0NNN），所以
+# 每个 %XX 先算成十进制再转三位八进制。名字里混着中文时一个汉字三个字节，
+# 逐字节拼回去就是原 UTF-8。
+url_decode() {
+	_in=$1; _out=
+	while [ -n "$_in" ]; do
+		_c=${_in%"${_in#?}"}; _in=${_in#?}
+		if [ "$_c" = '%' ]; then
+			_h=${_in%"${_in#??}"}; _in=${_in#??}
+			case "$_h" in
+			[0-9A-Fa-f][0-9A-Fa-f]) _out=$_out$(printf "\\$(printf '%03o' $((0x$_h)))") ;;
+			*) _out=$_out%$_h ;;
+			esac
+		else
+			_out=$_out$_c
+		fi
+	done
+	printf '%s' "$_out"
+}
+
+# 落盘位置默认 /var/tmp（在 eMMC 上，14G 盘还剩 7G 左右）：/tmp 是 2G 的
+# tmpfs，一部 4K remux 十几 G，写进去先撑爆内存 —— 起播前就会 OOM/Killed。
+DL_DIR=${DL_DIR:-/var/tmp/play-dl}
+dl_fetch() {
+	case "$1" in
+	http://*|https://*) ;;
+	*) printf '%s' "$1"; return 0 ;;	# 本地文件不用下
+	esac
+	_dn=${1%%\?*}
+	_dn=${_dn##*/}
+	[ -n "$_dn" ] || _dn=download.mkv
+	# WebDAV 给的是百分号编码的名字（%E7%A1%85%E8%B0%B7S01E01.mkv）：落盘前
+	# 解回中文，不然 /tmp/play-dl 里全是 %E7 这种东西，人认不出是哪一集。
+	case "$_dn" in
+	*%*) _dn=$(url_decode "$_dn") ;;
+	esac
+	_dp=$DL_DIR/$_dn
+	if [ -s "$_dp" ]; then
+		say "本地已有：$_dp（$(du -h "$_dp" 2>/dev/null | cut -f1)），直接播"
+		printf '%s' "$_dp"
+		return 0
+	fi
+	[ "${DRYRUN:-0}" = 1 ] && { say "（-n 只解析：应当下载到 $_dp）"; printf '%s' "$1"; return 0; }
+	mkdir -p "$DL_DIR" || return 1
+	# 先看片子多大、盘还剩多少：eMMC 只有 14G（已用 50%），15G 的 4K remux
+	# 下到一半 ENOSPC 比不开始更糟。问不到大小（服务器不给 Content-Length）
+	# 就跳过这道，反正 curl 失败会自己报。
+	_want=$(curl -fsIL --max-time 20 "$1" 2>/dev/null | tr -d '\r' |
+		sed -n 's/^[Cc]ontent-[Ll]ength: *\([0-9][0-9]*\).*/\1/p' | tail -n 1)
+	case "$_want" in ''|*[!0-9]*) _want=0 ;; esac
+	if [ "$_want" -gt 0 ]; then
+		_avail=$(( $(df -Pk "$DL_DIR" | awk 'NR==2{print $4}') * 1024 ))
+		_hpart=0
+		[ -f "$_dp.part" ] && _hpart=$(stat -c %s "$_dp.part" 2>/dev/null || echo 0)
+		if [ $((_want - _hpart)) -gt "$_avail" ]; then
+			say "$(basename "$_dp") 要 $((_want / 1073741824))G，$DL_DIR 只剩 $((_avail / 1073741824))G —— 放不下"
+			say "先腾地方（rm -rf $DL_DIR/*），或者换个盘：DL_DIR=/挂在别处 play.sh -D …"
+			return 1
+		fi
+		say "大小 $(awk -v b="$_want" 'BEGIN{printf "%.1f", b/1073741824}')G，盘上可用 $(awk -v b="$_avail" 'BEGIN{printf "%.1f", b/1073741824}')G"
+	fi
+	# 先写 .part，下完再改名：中断留下的半截文件绝不能当成「已下好」去播，
+	# 否则片子放到一半就"播完"了，比报错还难查。有 .part 就是续传。
+	say "下载到本地：$_dp（下完自动播；中断了再跑同一条命令会续传）"
+	if command -v curl >/dev/null 2>&1; then
+		curl -fL -C - --progress-bar -o "$_dp.part" "$1" </dev/null >&2 || {
+			say "下载中断（网络断了？）：已下 $(du -h "$_dp.part" 2>/dev/null | cut -f1)，再跑一次续传"
+			return 1
+		}
+	else
+		die "本机没有 curl，没法下载"
+	fi
+	mv -f "$_dp.part" "$_dp" || return 1
+	printf '%s' "$_dp"
+}
+
+# ── 网络带宽预检 ─────────────────────────────────────────────
+# eth0 是 100baseT（ethtool Supported 里没有 1000baseT），实测 NAS 单流
+# 11.7 MB/s ≈ 93 Mbps。边播边拉要求片源码率明显低于链路：超了就是每几
+# 秒停一次等数据 —— 屏幕上表现成「卡顿」，日志里也不报错，很难猜。所以
+# 起播前先问一句总码率，超了就直说「先下载到本地」。
+# 安全线取链路标称的 75%（100Mb 口 → 75 Mbps），给协议头和字幕抽取留余量。
+net_cap_mbps() {
+	for _n in eth0 end0 wlan0; do
+		[ -r "/sys/class/net/$_n/speed" ] || continue
+		_s=$(cat "/sys/class/net/$_n/speed" 2>/dev/null)
+		case "$_s" in ''|*[!0-9]*|0) continue ;; esac
+		printf '%s' "$_s"
+		return 0
+	done
+	printf '100'
+}
+
 usage() {
 	cat <<EOF
 用法：play.sh [选项] <片源> [起播秒] [时长秒]
@@ -270,6 +367,7 @@ usage() {
   -a 0|1          是否出声（默认 $AUDIO；ffmpeg 灌 PCM 到 $AFIFO，播放器内建 aout 出声）
   -B <路径>       播放器二进制（默认 $BIN）
   -d              后台放，立即返回（配 status/pause/stop 用）
+  -D              先整段下载到本地（$DL_DIR）再播 —— 高码率片源走百兆口必卡时用
   -v              前台同时 tail 日志
   -n              只把片源解析成最终 URL/命令打出来，不播（查 .env 对不对）
   -h              本帮助
@@ -497,6 +595,12 @@ do_play() {
 	esac
 	[ -x "$BIN" ] || die "找不到播放器：$BIN（scp 到盒子上，或用 -B 指定）"
 
+	# -D：先整段落盘，后面的探测/字幕抽取/播放全都读本地文件
+	if [ "${DOWNLOAD:-0}" = 1 ]; then
+		SRC=$(dl_fetch "$SRC") || die "下载中断：$SRC"
+		SRC_REMOTE=0
+	fi
+
 	case "$SS" in ''|*[!0-9.]*) die "起播秒不是数字：$SS" ;; esac
 	case "$DUR" in ''|*[!0-9.]*) die "时长不是数字：$DUR" ;; esac
 	case "$SS" in *.*.*) die "起播秒格式不对：$SS" ;; esac
@@ -523,6 +627,13 @@ do_play() {
 		# shellcheck disable=SC2086
 		ffprobe -v error $1 $HTTP_OPT -select_streams v:0 \
 			-show_entries stream=codec_name,width,height \
+			-of csv=p=0 "$SRC" 2>/dev/null | head -n 1
+	}
+
+	# 总码率（bps）。探不到（裸流/直播流没有 Duration）就是空串。
+	probe_bitrate() {
+		# shellcheck disable=SC2086
+		ffprobe -v error $IN_FMT $HTTP_OPT -show_entries format=bit_rate \
 			-of csv=p=0 "$SRC" 2>/dev/null | head -n 1
 	}
 
@@ -582,6 +693,38 @@ do_play() {
 			say "帧率：${FPS}fps（片源报的，配速用）"
 		fi
 	fi
+	# ── 带宽闸门：码率超过链路就别边播边拉 ──────────────────────────
+	# 这一条是为了把「卡顿」翻译成人话。同样的片子：1080p 3Mbps 顺，4K
+	# remux 15~80Mbps 就每几秒停一次 —— 播放器不报错，只是等数据，屏幕
+	# 上看就是顿。与其让人对着画面猜，不如起播前直接说「先下载」。
+	if [ "$NAKED" = 0 ] && command -v ffprobe >/dev/null 2>&1; then
+		case "$SRC" in
+		http://*|https://*)
+			if [ "${FORCE_PLAY:-0}" = 1 ]; then
+				say "码率闸门：FORCE_PLAY=1，跳过检查直接边播边拉"
+			else
+				_br=$(probe_bitrate)
+				case "$_br" in
+				''|*[!0-9]*) say "码率：探不到（没有时长信息），按能播处理" ;;
+				*)
+					# NET_LIMIT_MBPS 可覆盖（换千兆口 / 走无线时手动调，也方便测闸门）
+					_lim=${NET_LIMIT_MBPS:-$(( $(net_cap_mbps) * 75 / 100 ))}	# Mbps 安全线
+					_mb=$(( (_br + 500000) / 1000000 ))	# 四舍五入到 Mbps
+					if [ "$_mb" -gt "$_lim" ]; then
+						say "码率 ${_mb}Mbps 超过本机链路安全线 ${_lim}Mbps（$(net_cap_mbps)Mb 网口）"
+						say "边播边拉会一直等数据 —— 屏幕上就是卡顿。先整段下载到本地再播："
+						say "    $0 -D '${ORIG_SRC:-$SRC}'"
+						say "  （下完自动播本地文件；确定要硬撑一遍：FORCE_PLAY=1 $0 …）"
+						die "码率过高，拒绝边播边拉"
+					fi
+					say "码率 ${_mb}Mbps / 链路安全线 ${_lim}Mbps：可以直接边播边拉"
+					;;
+				esac
+			fi
+			;;
+		esac
+	fi
+
 	# ── 字幕：抽第一条文本字幕轨，交给播放器用 libass 叠在画面上 ──────────
 	# 为什么抽成文件而不是让播放器自己读容器：播放器只认一个 .ass 路径，
 	# 而片源在 NAS 上（dav:// 是 http），边播边解字幕轨等于把片源再拉一遍，
@@ -1562,7 +1705,7 @@ pause|resume|stop|status|log|key|keys)
 esac
 
 BACKGROUND=0
-while getopts 'r:s:f:a:B:dnvHh' _o 2>/dev/null; do
+while getopts 'r:s:f:a:B:dDnvHh' _o 2>/dev/null; do
 	case "$_o" in
 	r) RENDER=$OPTARG ;;
 	s) SCALE=$OPTARG  ;;
@@ -1571,6 +1714,7 @@ while getopts 'r:s:f:a:B:dnvHh' _o 2>/dev/null; do
 	B) BIN=$OPTARG    ;;
 	n) DRYRUN=1       ;;	# 只解析片源，不播
 	d) BACKGROUND=1   ;;
+	D) DOWNLOAD=1     ;;	# -D 先下到本地再播
 	v) DEBUG=1        ;;
 	h) usage; exit 0  ;;
 	*) usage; exit 1  ;;
@@ -1579,6 +1723,7 @@ done
 shift $((OPTIND - 1))
 
 [ $# -ge 1 ] || { usage; exit 1; }
+ORIG_SRC=$1	# 原始参数（dav:// 或 NAS 路径）：带宽闸门提示下载时要给人能照抄的命令
 SRC=$1
 SS=${2:-0}
 DUR=${3:-0}
