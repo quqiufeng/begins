@@ -161,6 +161,9 @@ function M:run(label, cmd, opts)
 
 	opts = opts or {}
 	self.bgable = opts.bg and true or nil
+	-- keep_kbd：这个 app 跑在 VTx 上（lite 终端），keybd 不能停 —— 停了遥控器
+	-- 就没有任何入口回桌面（返回/主页全靠桌面 busy 口子）。跟 bg 无关。
+	self.keep_kbd = opts.keep_kbd and true or nil
 	local prev = self.bgable and self:bg_alive() or nil
 	local pid, watch
 
@@ -200,7 +203,7 @@ function M:run(label, cmd, opts)
 		os.remove(rcfile)
 		-- bg app 期间遥控器「返回」还得能打到桌面（keybd 不许停），
 		-- deploy/lite.sh 认这个变量：置位就不停 keybd，键盘不再交还 tty。
-		local env = self.bgable and "LITE_KEEP_KEYBD=1 " or ""
+		local env = (self.bgable or self.keep_kbd) and "LITE_KEEP_KEYBD=1 " or ""
 		local full = ("setsid sh -c %s </dev/null >>%s 2>&1 & echo $!"):format(
 			shq(env .. cmd .. "; echo $? >" .. shq(rcfile)), shq(cfg.launch_log))
 		local h = io.popen(full)

@@ -55,6 +55,12 @@ local CFG = {
 	learn = false,
 	scan_ms = 2000,
 	vkbd_hold_ms = 1500,
+	-- 「主页」键全局语义：不管前台是谁，一律归桌面（回初始首页，见 press）。
+	-- HOME_GLOBAL=0 关掉（排错时想按键落回各 app 自己的映射）。
+	home_global = true,
+	home_app = "desktop",
+	-- C-1 = 遥控器上那个「⌂ 主页」键（实测报 KEY_1 + Ctrl，见 keys/reader.lua）
+	home_keys = { HOME = true, HOMEPAGE = true, ["C-1"] = true },
 	hold_ms = 700,        -- app.hold 里声明的键：按住超过这个毫秒数算长按
 	-- 主循环 select 的超时：长按判定只能在这一轮 select 返回后才做，
 	-- 所以超时必须远小于 hold_ms，否则按 0.9s 也要等满 1.0s 才触发、
@@ -84,6 +90,7 @@ if os.getenv("KEYBD_SOCK") then CFG.sock = os.getenv("KEYBD_SOCK") end
 if os.getenv("DISPATCH") then CFG.dispatch = os.getenv("DISPATCH") end
 if os.getenv("GRAB") then CFG.grab = os.getenv("GRAB") ~= "0" end
 if os.getenv("LEARN") then CFG.learn = os.getenv("LEARN") == "1" end
+if os.getenv("HOME_GLOBAL") then CFG.home_global = os.getenv("HOME_GLOBAL") ~= "0" end
 env_num("DEDUP_MS", "dedup_ms")
 env_num("REPEAT_MS", "repeat_ms")
 env_num("FOCUS_TTL", "focus_ttl")
@@ -431,6 +438,15 @@ local function press(name, code, val, devname, t)
 	end
 
 	local app, why = resolve()
+	-- 主页键：前台是播放器/阅读器/浏览器/music/lite 也交给桌面 —— 那些 app 自己
+	-- 收到 HOME 只会 noop（浏览器里甚至会被页面吃掉），遥控器上就"按主页没反应"。
+	-- 桌面在外部 app 运行期间只放行 busy 口子的几条命令，nav.home 就在里面：
+	-- 它收掉 app 再回到 cfg.home_dir（desktop/main.lua busy()）。
+	if CFG.home_global and CFG.home_keys[name] then
+		local d = app_of(CFG.home_app)
+
+		if d then app, why = d, "global:home" end
+	end
 	if not app then
 		log("press %s code=%s: 没有前台 app（%s）", name, tostring(code), tostring(why))
 		return

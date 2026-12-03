@@ -19,6 +19,9 @@ M.map = {
 	LEFT = "nav.left", RIGHT = "nav.right", UP = "nav.up", DOWN = "nav.down",
 	PAGEUP = "nav.pageup", PAGEDOWN = "nav.pagedown",
 	HOME = "nav.home", END = "nav.end", HOMEPAGE = "nav.home",
+	-- 遥控器「⌂ 主页」键实测报 KEY_1+Ctrl（C-1），以前桌面这张表里没有它 →
+	-- 按下去只记一条「该 app 无此键」，看着像主页键坏了
+	["C-1"] = "nav.home",
 	ENTER = "nav.ok", KPENTER = "nav.ok", OK = "nav.ok", SELECT = "nav.ok",
 	SPACE = "nav.ok",
 	BACK = "nav.back", ESC = "nav.back",
