@@ -15,7 +15,7 @@
  *     lua 侧必须 ffi.string() 立刻拷走。
  *   - 数字返回值：>=0 成功（按函数语义），-1 失败，失败原因问 pctl_err()。
  *   - socket 路径：PCTL_SOCK > PLAY_SOCK > /tmp/play.sock（和服务端一致）。
- *   - pctl_play() 另起播：fork + setsid 跑 $PLAY_SH（默认 /root/play.sh），
+ *   - pctl_play() 另起播：fork + setsid 跑 $PLAY_SH（默认 /opt/player/play.sh），
  *     不阻塞调用方，播完/失败跟 lua 无关。
  */
 #define _GNU_SOURCE
@@ -265,7 +265,7 @@ int pctl_run(const char *args)
 	char full[1024];
 	pid_t pid;
 
-	if (!sh || !*sh) sh = "/root/play.sh";
+	if (!sh || !*sh) sh = "/opt/player/play.sh";
 	if (!args || !*args) { g_err = "空参数"; return -1; }
 	if (access(sh, X_OK) != 0) { g_err = "找不到 play.sh"; return -1; }
 	snprintf(full, sizeof full, "%s %s", sh, args);

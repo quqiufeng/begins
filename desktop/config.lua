@@ -160,11 +160,11 @@ end
 -- 打开外部 app
 M.reader_cmd = env("DESKTOP_READER_CMD", "/opt/reader/build/native-reader")
 M.reader_script = env("DESKTOP_READER_SCRIPT", "")   -- 整条命令模板，%s = 文件
-M.play_cmd = env("DESKTOP_PLAY_CMD", "/root/play.sh")
+M.play_cmd = env("DESKTOP_PLAY_CMD", "/opt/player/play.sh")
 M.play_script = env("DESKTOP_PLAY_SCRIPT", "")
 
 -- 脚本/源码/配置：桌面上用 vim 打开（view.sh 负责 VT 切换、Vim 退出把屏幕交回桌面）。
-M.view_cmd = env("DESKTOP_VIEW_CMD", "/root/view.sh")
+M.view_cmd = env("DESKTOP_VIEW_CMD", "/opt/desktop/deploy/view.sh")
 M.view_script = env("DESKTOP_VIEW_SCRIPT", "")   -- 整条命令模板，%s = 文件
 
 -- 音乐（纯音频）必须单开一条路。play.sh 是 V4L2 硬解视频链：mp3/flac/wav
@@ -214,34 +214,34 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 	-- 命令行：lite 的 TUI 跑在 VT1 上（这是台常显设备，命令行也得能遥控操作，
 	-- 所以不是 exec 一个 shell 了事，见 deploy/lite.sh 里的三条理由）。
 	-- 脚本不在就不出现，开发机上不着痕迹。
-	if exists(env("DESKTOP_TERM_APP_CMD", "/root/lite.sh")) then
+	if exists(env("DESKTOP_TERM_APP_CMD", "/opt/desktop/deploy/lite.sh")) then
 		add_app({
 			name = "lite", kind = "term", meta = "终端",
 			app = true,
 			-- bg = true：按「返回」不是退出，是把 lite 挂到后台继续跑（VT1 上的
 			-- 会话、正在跑的任务都留着），再点这个图标切回去。见 core/launcher.lua。
 			bg = true,
-			cmd = env("DESKTOP_TERM_APP_CMD", "/root/lite.sh"),
+			cmd = env("DESKTOP_TERM_APP_CMD", "/opt/desktop/deploy/lite.sh"),
 		})
 	end
 	-- 音乐：mpv 全屏（频谱 + 播放列表 OSD）放 NAS 曲库，遥控由 keybd 的
 	-- apps/music.lua 走 mpv 的 IPC 口 /tmp/m.sock（键位见那个文件）。
-	-- 脚本在 /root/music.sh（deploy/music.sh），歌单默认 /root/music.m3u。
+	-- 脚本在 /opt/player/music.sh（deploy/music.sh），歌单默认 /opt/player/music.m3u。
 	add_app({
 		name = "音乐", kind = "music", meta = "音乐",
 		app = true,
-		cmd = env("DESKTOP_MUSIC_APP_CMD", "/root/music.sh"),
+		cmd = env("DESKTOP_MUSIC_APP_CMD", "/opt/player/music.sh"),
 	})
 	-- 浏览器：cage 独占 DRM + chromium kiosk。这台盒子上 cog/WPE 已经不在系统里了
 	-- （dpkg 无 cog、全盘无 cog 二进制），cage+chromium 是还能跑通的直出路线。
 	if exists("/usr/bin/cage") and exists("/usr/bin/chromium") then
 		add_app({
 			name = "浏览器", kind = "browser", meta = "网页",
-			-- 首页：本地 /root/browser-home.html，没有这个文件就退回白页
+			-- 首页：本地 /opt/desktop/deploy/browser-home.html，没有这个文件就退回白页
 			cmd = env("DESKTOP_BROWSER_CMD",
 				-- 方向键选 URL / OK 进入：先把 navinject 拉起来（常驻，每 2s 把
-				-- /root/browser-nav.js 注入每个 page target，见该脚本头注释）
-				"(setsid nohup luajit /root/navinject.lua "
+				-- /opt/desktop/deploy/browser-nav.js 注入每个 page target，见该脚本头注释）
+				"(setsid nohup luajit /opt/desktop/deploy/navinject.lua "
 				.. ">>/tmp/navinject.log 2>&1 </dev/null &); "
 				.. "exec dbus-run-session -- cage -- chromium --kiosk --no-sandbox "
 				-- lang/translate：cage 直接起没有 locale，chromium 会判定页面是外语，
@@ -256,8 +256,8 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 				-- 只监听 127.0.0.1，不对外网暴露
 				.. "--remote-debugging-port=9222 "
 				
-				.. (exists("/root/browser-home.html")
-					and "file:///root/browser-home.html" or "about:blank")),
+				.. (exists("/opt/desktop/deploy/browser-home.html")
+					and "file:///opt/desktop/deploy/browser-home.html" or "about:blank")),
 		})
 	end
 	-- 微信：sway + wayland（不再用 cage）。cage 0.2 的 view 只能贴左上角
