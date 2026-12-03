@@ -65,14 +65,48 @@ if [ -z "$FFMPEG" ]; then
 	[ -z "$FFMPEG" ] && FFMPEG=$(command -v ffmpeg 2>/dev/null || echo ffmpeg)
 fi
 export FFMPEG
-# 硬解能力 = ffmpeg 支持 v4l2request 且有 request API 设备（/dev/media*）
+# 硬解能力 = ffmpeg 支持 v4l2request + **cedrus 那个** media 设备存在。
+# 这里踩过一个大坑：以前写的是 `ls /dev/media* | head -1`，盒子上插着 USB
+# 摄像头时 /dev/media0 是 uvcvideo，v4l2request 去开它就报
+# 「Device /dev/video0 is missing mem2mem capability」→ hwaccel 初始化失败
+# → 一路静默退回软解。而 H618 的 cedrus 软解 1080p HEVC 只有 8.7fps
+# （片源 24fps），表现就是「播着播着一直卡、配速锚点反复重设」。
+# 硬解是 24-25fps，刚够 24fps 片源 —— 所以这个设备号必须指对。
+# 认法：按 media 设备的 driver 认（media-ctl 打印的第一行 driver），
+# 不认编号（拔插摄像头就会变号）；media-ctl 没有才退回编号探测。
 HW_DEC=0
+_find_cedrus_media() {
+	for _m in /dev/media*; do
+		[ -e "$_m" ] || continue
+		if command -v media-ctl >/dev/null 2>&1; then
+			media-ctl -d "$_m" -p 2>/dev/null |
+				grep -qiE '^driver[[:space:]]+cedrus' && {
+				echo "$_m"; return 0; }
+		fi
+	done
+	for _v in /sys/class/video4linux/video*; do
+		[ "$(cat "$_v/name" 2>/dev/null)" = cedrus ] || continue
+		_p=$(readlink -f "$_v/device" 2>/dev/null) || continue
+		for _m in /sys/class/media/*; do
+			case "$(readlink -f "$_m/device" 2>/dev/null)" in
+			"$_p"*) echo "/dev/$(basename "$_m")"; return 0 ;;
+			esac
+		done
+	done
+	return 1
+}
 if "$FFMPEG" -hide_banner -hwaccels 2>/dev/null | grep -qw v4l2request; then
-	MEDIA_DEV=$(ls /dev/media* 2>/dev/null | head -1)
+	MEDIA_DEV=$(_find_cedrus_media)
 	[ -n "$MEDIA_DEV" ] && HW_DEC=1
 fi
-MEDIA_DEV=${MEDIA_DEV:-/dev/media0}
+MEDIA_DEV=${MEDIA_DEV:-}
 export HW_DEC MEDIA_DEV
+# 硬解参数只在这里拼一次：MEDIA_DEV 探不到就整串为空，绝不把空设备名
+# 传下去（-hwaccel_device "" 会让 ffmpeg 直接开不了解码器）。
+HW_ARGS=""
+[ "$HW_DEC" = 1 ] && [ -n "$MEDIA_DEV" ] &&
+	HW_ARGS="-hwaccel v4l2request -hwaccel_device $MEDIA_DEV"
+export HW_ARGS
 # ALSA 缓冲（帧数）：太大拖遥控反应，太小 4K+HDR 调色那几帧就把音频线程饿出
 # xrun（默认 8192/2048 = 170/42ms，实测一片下来几十次）。16k/4k≈340/85ms 稳得多。
 AUDIO_BUF=${AUDIO_BUF:-16384}
@@ -539,7 +573,10 @@ do_play() {
 	# libavcodec），抽出来也是空文件 —— 直接说清楚，别让人等一个不存在的字幕。
 	SUB=""
 	SUB_SCALE=${SUB_SCALE:-1.0}
-	if [ -z "$SUB" ] && [ "$NAKED" = 0 ] && command -v ffprobe >/dev/null 2>&1; then
+	# SUBS=0 彻底关字幕（不探测、不抽、播放器也不开 libass）。排查卡顿
+	# 时能一刀切开「字幕渲染」和「上屏」两条开销。
+	SUBS=${SUBS:-1}
+	if [ "$SUBS" != 0 ] && [ -z "$SUB" ] && [ "$NAKED" = 0 ] && command -v ffprobe >/dev/null 2>&1; then
 		_sl=$(ffprobe -v error $IN_FMT $HTTP_OPT -select_streams s \
 			-show_entries stream=index,codec_name -of csv=p=0 "$SRC" 2>/dev/null)
 		_si=""; _sc=""; _bmp=""
@@ -556,21 +593,28 @@ do_play() {
 		if [ -n "$_si" ]; then
 			_so=/tmp/play.sub.ass
 			rm -f "$_so"
+			# 为什么放后台：NAS 上的 mkv 是 http 顺序流，凑齐字幕包要把整片
+			# 解封装一遍（几分钟、几个 G）。以前这里是**同步**等它写完才起
+			# 播放器 —— 表现就是「点了没反应 / 黑屏」，而且那个 ffmpeg 在
+			# 旁边啃 44% CPU、抢 NAS 带宽，跟着一起把播放搞卡。现在丢后台：
+			# 边抽边显（-flush_packets 让它每包就落盘，播放器侧按文件大小
+			# 增量重载），nice 到 19 让播放器优先，超时兜底免得不收尾。
 			# 硬解版 ffmpeg 没编 libass，但字幕「解封装 + 转 ass」用的是自带
 			# 解码器/封装器，不吃 libass；万一是裁剪过没有 ass 封装器的版本，
 			# 再用系统 ffmpeg 补一刀。
-			$FFMPEG -y -v error $IN_FMT $HTTP_OPT -i "$SRC" -map 0:"$_si" \
-				-c:s ass -f ass "$_so" >/dev/null 2>&1
-			if [ ! -s "$_so" ] && [ "$FFMPEG" != /usr/bin/ffmpeg ] && [ -x /usr/bin/ffmpeg ]; then
-				/usr/bin/ffmpeg -y -v error $IN_FMT $HTTP_OPT -i "$SRC" -map 0:"$_si" \
+			(
+				timeout 600 nice -n 19 $FFMPEG -y -v error $IN_FMT $HTTP_OPT \
+					-flush_packets 1 -i "$SRC" -map 0:"$_si" \
 					-c:s ass -f ass "$_so" >/dev/null 2>&1
-			fi
-			if [ -s "$_so" ]; then
-				SUB=$_so
-				say "字幕：轨 $_si（$_sc）→ $_so"
-			else
-				say "字幕：轨 $_si（$_sc）抽不出来，跳过"
-			fi
+				if [ ! -s "$_so" ] && [ "$FFMPEG" != /usr/bin/ffmpeg ] &&
+				   [ -x /usr/bin/ffmpeg ]; then
+					timeout 600 nice -n 19 /usr/bin/ffmpeg -y -v error $IN_FMT \
+						$HTTP_OPT -flush_packets 1 -i "$SRC" -map 0:"$_si" \
+						-c:s ass -f ass "$_so" >/dev/null 2>&1
+				fi
+			) &
+			SUB=$_so
+			say "字幕：轨 $_si（$_sc）→ $_so（后台抽，边抽边显）"
 		elif [ -n "$_bmp" ]; then
 			say "字幕：只有位图轨（$_bmp），libass 不支持，跳过"
 		fi
@@ -648,7 +692,17 @@ do_play() {
 				if [ "${VW:-0}" -gt 1920 ] || [ "${VH:-0}" -gt 1080 ]; then
 					_fwm="${VW}x${VH}"
 				fi
-				_1to1=$("$BIN" -M "$_fwm" 2>/dev/null | tail -1)
+				# 先查 sysfs（纯读，不需要 DRM master），再退回 -M 协商：
+				# 这段跑在「桌面已暂停」之前，桌面还握着 master，-M 常常
+				# 一句都吐不出来（日志里表现为「没有 1920x1080 模式（空）」，
+				# 于是永远退回整屏渲染 = 卡顿）。sysfs 的 modes 列表就是
+				# 屏当前 EDID 认得的模式，够判存在性。
+				_1to1=""
+				if grep -qx "$_fwm" /sys/class/drm/card0-HDMI-A-1/modes 2>/dev/null; then
+					_1to1=$_fwm
+				else
+					_1to1=$("$BIN" -M "$_fwm" 2>/dev/null | tail -1)
+				fi
 				# 协商成功不等于能上屏：1280x720 这个模式在这台电视/盒子上
 				# 设得下去（GLOUT: 屏幕 1280x720@60），但之后每帧 atomic
 				# commit 都 -ENOMEM，屏幕一帧没有 —— 换 v4l2hevc-aarch64.bak-gl2
@@ -1003,7 +1057,7 @@ if [ "$NAKED" = 1 ]; then
 elif [ "${RAWMODE:-0}" = 1 ]; then
 	"$FFMPEG" -hide_banner -loglevel warning -nostdin -y ${RE:--re} \
 		${SS:+-ss "$SS"} ${DA:-} ${HTTP_OPT:-} ${IN_FMT:-} \
-		-hwaccel v4l2request -hwaccel_device "$MEDIA_DEV" \
+		${HW_ARGS:-} \
 		-i "$SRC" -map 0:v:0 ${VSCALE:-} \
 		-f rawvideo -pix_fmt nv12 - 2>>"$LOG"
 else
