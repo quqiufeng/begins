@@ -69,6 +69,26 @@ static void osd_pause(int on)
 	osd_show(on ? 0 : 0.8, on ? "|| 暂停" : "> 播放");
 }
 
+/* 音量落盘：seek 是整链重开（新进程），用户刚调过的音量只活在旧进程的
+ * aout.g_vol 里 → 一快进就被打回 play.sh 的起播默认值（30）。每次改音量
+ * 写一行，play.sh 起播时优先读它（PLAY_VOL_FILE 默认 /tmp/play.vol）。
+ * 静音时存静音前的音量：重开不该静悄悄，只该回到"我调过的那个响度"。
+ */
+static void vol_save(void)
+{
+	const char *p = getenv("PLAY_VOL_FILE");
+	FILE *f;
+	int v;
+
+	if (!p || !*p) p = "/tmp/play.vol";
+	v = g_mute ? g_saved_vol : aout_vol();
+	if (v < 0 || v > 200) return;
+	f = fopen(p, "w");
+	if (!f) return;
+	fprintf(f, "%d\n", v);
+	fclose(f);
+}
+
 static long (*g_pos_ms)(void);
 static int  (*g_au)(void);
 static int  (*g_seek)(int rel);
@@ -291,6 +311,7 @@ static int handle_line(int fd, char *line)
 			g_mute = 0;
 			aout_set_vol_abs(g_saved_vol);
 		}
+		vol_save();
 		osd_vol();
 		{
 			char buf[64];
@@ -310,6 +331,7 @@ static int handle_line(int fd, char *line)
 			nv = atoi(b);
 		aout_set_vol_abs(nv);
 		if (aout_vol() > 0) g_mute = 0;
+		vol_save();
 		osd_vol();
 		{
 			char buf[64];
@@ -602,9 +624,13 @@ static void *rc_thread(void *arg)
 					osd_pause(g_paused);
 				} else if (!strcmp(act, "volup")) {
 					aout_set_vol_abs(aout_vol() + 10);
+					if (aout_vol() > 0) g_mute = 0;
+					vol_save();
 					osd_vol();
 				} else if (!strcmp(act, "voldn")) {
 					aout_set_vol_abs(aout_vol() - 10);
+					if (aout_vol() > 0) g_mute = 0;
+					vol_save();
 					osd_vol();
 				}
 				else if (!strcmp(act, "mute")) {
@@ -616,6 +642,7 @@ static void *rc_thread(void *arg)
 						g_mute = 0;
 						aout_set_vol_abs(g_saved_vol);
 					}
+					vol_save();
 					osd_vol();
 				}
 				else if (!strcmp(act, "quit"))

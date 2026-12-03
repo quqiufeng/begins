@@ -111,7 +111,24 @@ export HW_ARGS
 # xrun（默认 8192/2048 = 170/42ms，实测一片下来几十次）。16k/4k≈340/85ms 稳得多。
 AUDIO_BUF=${AUDIO_BUF:-16384}
 AUDIO_PERIOD=${AUDIO_PERIOD:-4096}
-AUDIO_VOL=${AUDIO_VOL:-30}            # 起播默认软件音量(aout 线性增益 0..200,100=单位增益)
+# 软件音量(aout 线性增益 0..200，100=单位增益)。取值顺序：
+#   显式 AUDIO_VOL（外部指定的第一次起播）> 上次调过的值 > 30。
+# 为什么要"上次调过的值"：seek 只能整链重开（新进程 + 新 aout），用户刚用
+# 遥控调好的音量只活在旧进程的 aout.g_vol 里，不落盘就一快进弹回 30 ——
+# 表现就是"快进后音量恢复初始值"。pctl 每次改音量写 $PLAY_VOL_FILE。
+VOLF=${PLAY_VOL_FILE:-/tmp/play.vol}
+if [ -z "${AUDIO_VOL:-}" ] || [ -n "${AUDIO_VOL_SEEDED:-}" ]; then
+	# 只取第一行的数字（文件里就是 "55\n"）。别用 sed 's/[^0-9].*//'：
+	# 整行都是数字时替换不命中，配合 -n 的 p 就什么都不打印，永远读到空值。
+	_sv=$(head -n 1 "$VOLF" 2>/dev/null | tr -cd '0-9')
+	case "${_sv:-}" in
+	''|*[!0-9]*) ;;
+	*) [ "$_sv" -ge 0 ] && [ "$_sv" -le 200 ] && AUDIO_VOL=$_sv ;;
+	esac
+fi
+AUDIO_VOL=${AUDIO_VOL:-30}
+export AUDIO_VOL_SEEDED=1
+
 # 增益：这块板的 ALSA 主音量写不了（TDMOUT_B Lane 已是 100%，SPDIF 那路
 # 0% 是给别的输出路径的），声音大小只能在 PCM 上做。实测片源峰值只剩
 # -6.5..-18dBFS、对白 mean -28..-40dB，电视得开到 60 才够响 —— 相当于
