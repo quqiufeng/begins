@@ -843,7 +843,12 @@ static int kms_pick(void)
 	{
 		const char *e = getenv("PERF");
 
-		g.perf = e ? atoi(e) : 1;
+		/* 默认 0：逐帧 glFinish 会把 CPU 和 GPU 串成一条链——1080p 上
+		 * GPU 要 30ms，CPU 等在 glFinish 里，swap/commit 再等一次 flip，
+		 * 一帧 44ms > 41.7ms 的 24p 预算，于是每四五帧丢一帧。
+		 * fence（EGL native fence）已经把「GPU 画完」交给 KMS 等，
+		 * glFinish 只是取性能数用的，测量时再 PERF=1。 */
+		g.perf = e ? atoi(e) : 0;
 		ps_init(&g.h_draw, "draw", "ms", g.vbl_ms);
 		ps_init(&g.h_swap, "swap", "ms", g.vbl_ms);
 		ps_init(&g.h_flip, "flip", "ms", g.vbl_ms * 1.5);
@@ -976,7 +981,10 @@ static int atomic_init(void)
 		return -1;
 	}
 	g.atomic = 1;
-	g.nowait = getenv("ATOMIC_WAIT") && !atoi(getenv("ATOMIC_WAIT"));
+	/* 默认不等 flip 完成：等 = 每帧只能有一个 flip 在飞，GPU 30ms 的
+	 * 1080p 帧和 vblank 没法重叠。实测 ATOMIC_WAIT=0 时 flip 13ms→0.2ms。
+	 * 要逐帧确认上屏（排错）再 ATOMIC_WAIT=1。 */
+	g.nowait = getenv("ATOMIC_WAIT") ? !atoi(getenv("ATOMIC_WAIT")) : 1;
 	printf("GLOUT: atomic 上屏 plane=%u conn=%u in_fence=%s out_fence=%s%s\n",
 	       g.plane_id, g.conn_id, g.p_in_fence ? "有" : "无",
 	       g.c_out_fence ? "有" : "无", g.nowait ? " (不等 flip)" : "");
@@ -1161,6 +1169,23 @@ void glout_set_par(unsigned num, unsigned den)
 void glout_set_fps(double fps)
 {
 	g.src_fps = fps;
+}
+
+/* 一个 vblank 的时长（ms），init 之后才有值。
+ * 给调用方的配速用：eglSwapBuffers 的「等下一个 vblank」最多吃掉一整个
+ * 刷新周期，不把它算进睡眠目标，每帧就稳定积攒平均 vbl/2 的漂移 ——
+ * 24p@60 上五帧就攒满一个帧周期，于是「每五帧丢一帧」，阈值调多大都没用。
+ */
+double glout_vblank_ms(void)
+{
+	return g.vbl_ms > 0.0 ? g.vbl_ms : 1000.0 / 60.0;
+}
+
+/* 上屏会不会阻塞到下一个 vblank。不等 flip 时 swap 立刻返回，配速就不该
+ * 前移（前移是给"swap 自带一个 vblank 等待"留的余量）。 */
+int glout_nowait(void)
+{
+	return g.nowait;
 }
 
 /* 源在屏幕上的显示宽高比 */
@@ -2300,10 +2325,16 @@ int glout_frame(int fd_y, int fd_c, unsigned w, unsigned h,
 	glUniform1fv(glGetUniformLocation(g.prog, "uPg"), 12, poly_g);
 	glBindVertexArray(g.vao);
 	{
-		double t0 = now_s();
+		double t0 = now_s(), t1, t2;
 
 		glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 		gpu_done(t0);
+		t1 = now_s();
+		if (getenv("GLPHASE") && g.sub < 24)
+			printf("GLPHASE n=%ld setup=%.1f draw+fin=%.1f ms\n",
+			       g.sub, (t0 - tg1) * 1000.0, (t1 - t0) * 1000.0);
+		t2 = t1;
+		(void)t2;
 	}
 	DBG("DBG: draw done\n");
 	g.last_fy = fd_y;
@@ -2314,7 +2345,14 @@ int glout_frame(int fd_y, int fd_c, unsigned w, unsigned h,
 	g.last_cp = cpitch;
 	g.have_last = 1;
 	DBG("DBG: osd begin\n");
-	osd_draw();
+	{
+		double to = now_s();
+
+		osd_draw();
+		if (getenv("GLPHASE") && g.sub < 24)
+			printf("GLPHASE n=%ld osd=%.1f ms\n",
+			       g.sub, (now_s() - to) * 1000.0);
+	}
 	DBG("DBG: osd done\n");
 
 swap:
