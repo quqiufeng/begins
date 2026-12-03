@@ -57,6 +57,7 @@ struct dma_heap_allocation_data {
 #include "osd.h"	/* 音量/暂停提示条：pctl 写，gl 后端合成到画面 */
 #include "pctl.h"	/* 内置控制口 /tmp/play.sock + evdev 遥控（替代 mpvctl/rcinputd） */
 #include "vout_mode.h"	/* `-M`：只问屏不播，几何查询和播放器共用同一份策略 */
+#include "vout.h"	/* RAWOUT=drm：NV12 dma-buf 直挂 overlay plane，零拷贝零运算 */
 
 /* 内容信号（SEI 里的 maxCLL / mastering display）。这个 TU 出强定义，
  * glout.c 只引用——它的 LUT 也要跟着真实峰值走，不再是写死 1000。 */
@@ -3829,6 +3830,8 @@ extern int glout_init(unsigned sw, unsigned sh);
 extern int glout_frame(int fd_y, int fd_c, unsigned w, unsigned h,
 		       unsigned sy, unsigned sc);
 extern void glout_set_fps(double fps);
+extern double glout_vblank_ms(void);	/* 配速要用：swap 自带一个 vblank 的等待 */
+extern int glout_nowait(void);		/* 默认不等 flip：swap 立刻返回 */
 extern int glout_repaint(void);	/* 重画最后一帧（暂停时补 OSD 用） */
 
 static volatile sig_atomic_t g_raw_stop;
@@ -3913,6 +3916,11 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 	long dropped = 0;
 	long sync_ms0 = -1;
 	int sync_dbg = getenv("SYNC") ? 1 : 0;
+	const char *rawout;
+	struct vout *vo = NULL;
+	int fds[2];
+	double vbl_ms = 1000.0 / 60.0, tgt;
+	double t_read = 0, t_rend = 0, t_a, t_b;	/* 每帧耗时拆账（RAWTIME=1） */
 
 	if (fps > 0) g_raw_fps = fps;
 	/* 阈值要等 g_raw_fps 定下来才能算，所以放在这一行之后 */
@@ -3926,10 +3934,39 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 	signal(SIGHUP, raw_sig);
 	signal(SIGPIPE, SIG_IGN);
 
-	glout_set_fps(g_raw_fps);	/* 必须在 init 之前：刷新率匹配靠它 */
-	if (glout_init(w, h) < 0) {
-		printf("RAWIN: 上屏初始化失败（DRM 被占？）\n");
-		return 1;
+	/* 上屏后端：RAWOUT=drm 走 KMS overlay plane 直出（NV12 挂 plane，
+	 * 一次拷贝都没有、GPU 一次运算都没有）；默认 gl（EGL 导入 dmabuf 当
+	 * 纹理再合成）。plane 这条路要求模式 == 源尺寸 —— 这颗 SoC 的 plane
+	 * scaler_mask=0（sun50i_planes.c），src≠dst 直接 -ERANGE 黑屏。
+	 */
+	rawout = getenv("RAWOUT") ? getenv("RAWOUT") : "gl";
+	if (!strcmp(rawout, "drm")) {
+		char m[32];
+
+		snprintf(m, sizeof m, "%ux%u", w, h);
+		setenv("VOUT_MODE", m, 0);	/* 不覆盖用户显式给的 VOUT_MODE */
+		vo = vout_open(getenv("DRMDEV"));
+		if (!vo) {
+			printf("RAWIN: DRM 平面初始化失败，退回 GL 上屏\n");
+			rawout = "gl";
+		} else {
+			/* 1:1 铺满：无缩放、无黑边，plane 只做搬运 */
+			vout_set_scale(vo, VOUT_FILL);
+			vout_set_par(vo, 1, 1);
+			printf("RAWIN: 上屏 DRM 平面直出（NV12 dma-buf → overlay，零拷贝）\n");
+		}
+	}
+	if (strcmp(rawout, "drm")) {
+		glout_set_fps(g_raw_fps);	/* 必须在 init 之前：刷新率匹配靠它 */
+		if (glout_init(w, h) < 0) {
+			printf("RAWIN: 上屏初始化失败（DRM 被占？）\n");
+			return 1;
+		}
+		vbl_ms = glout_vblank_ms();	/* 配速要扣掉 swap 自带的那一跳 */
+		if (glout_nowait())
+			vbl_ms = 0.0;	/* 不等 flip：swap 不再吞一个 vblank */
+		printf("RAWIN: 配速 帧周期 %.2fms，睡眠目标前移 %.2fms（半个 vblank）\n",
+		       1000.0 / (g_raw_fps > 0 ? g_raw_fps : 24.0), vbl_ms / 2.0);
 	}
 	fdy = dma_heap_alloc(ysize);
 	fdc = dma_heap_alloc(csize);
@@ -3972,7 +4009,9 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 		if (pctl_paused()) {
 			if (!t_pause0)
 				t_pause0 = now_s();	/* 记下进暂停的时刻 */
-			if (osd_poll_dirty())
+			/* plane 后端画面在硬件层上，提示条无处可画：OSD 位照旧
+			 * 消费掉，只是不重画（画面本来就冻在最后一帧）。 */
+			if (osd_poll_dirty() && !vo)
 				glout_repaint();
 			usleep(20000);
 			continue;
@@ -3989,8 +4028,11 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 			printf("RAWIN: 恢复播放（暂停 %.2fs，配速锚点顺延）\n", el);
 			fflush(stdout);
 		}
+		t_a = now_s();
 		if (read_full(0, ty, ytight) < 0 || read_full(0, tc, ctight) < 0)
 			break;	/* ffmpeg 收工 / 被停 */
+		t_b = now_s();
+		t_read += t_b - t_a;
 		n++;
 		g_raw_frames = n;
 		/* 落后丢帧：先算这一帧该上屏的时刻（t0 + n/fps），已经晚了
@@ -4027,10 +4069,20 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 		}
 		raw_copy_plane(py, ty, w, h, yp);
 		raw_copy_plane(pc, tc, w, h / 2, yp);
-		if (glout_frame(fdy, fdc, w, h, yp, yp) < 0) {
+		fds[0] = fdy;
+		fds[1] = fdc;
+		if (vo) {
+			/* 帧时间轴就是 t0+n/fps，直接当 pts 交给 plane 的
+			 * 槽位节拍；深度 1 同步语义 → 返回即上屏，缓冲可复用。 */
+			if (vout_frame_ex(vo, fds, w, h, yp, yp, n / g_raw_fps) < 0) {
+				printf("RAWIN: 上屏失败（plane）\n");
+				break;
+			}
+		} else if (glout_frame(fdy, fdc, w, h, yp, yp) < 0) {
 			printf("RAWIN: 上屏失败\n");
 			break;
 		}
+		t_rend += now_s() - t_b;
 		if (n == 1) {
 			audio_gate(0);	/* 首帧上屏才开闸，声音不抢在画面之前 */
 			printf("RAWIN: 首帧上屏\n");
@@ -4043,21 +4095,31 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 			if (ams >= 0) {
 				if (sync_ms0 < 0) sync_ms0 = ams;
 				printf("RAWSYNC n=%lu audio_ms=%ld frame_pos=%.2f "
-				       "audio_pos=%.2f d=%+ldms drop=%ld\n",
+				       "audio_pos=%.2f d=%+ldms drop=%ld "
+				       "读=%.1fms 上屏=%.1fms\n",
 				       n, ams, (double)n / g_raw_fps,
 				       (double)(ams - sync_ms0) / 1000.0,
 				       (ams - sync_ms0) - (long)(n * 1000.0 / g_raw_fps),
-				       dropped);
+				       dropped, t_read * 1000.0 / 24, t_rend * 1000.0 / 24);
+				t_read = t_rend = 0;
 				fflush(stdout);
 			}
 		}
 		/* 节拍：睡到 t0 + n/fps。glout_frame 本身只等一个 vblank，
 		 * 不节拍的话 40fps 的解码速度会把 23.976 的片子放成 1.67 倍速。
 		 */
+		/* 配速：睡到 due **之前半个 vblank**。glout_frame 的 eglSwapBuffers
+		 * 本身要等下一个 vblank（0~一整个周期，平均半个），睡到 due 再
+		 * 等它，每帧就白攒平均 8.3ms（1080p@60），漂到一帧周期就被判
+		 * "落后"丢掉 —— 实测 480 帧丢 100 帧，且 DROP_LATE 调到 60/90
+		 * 丢的帧数一个不少（只是 late 变大），说明是稳定漂移不是抖动。
+		 * plane 后端（vo）没有这一跳：vout_frame_ex 自己按 pts 落在槽上。
+		 */
 		now = now_s();
-		if (due > now) {
+		tgt = due - (vo ? 0.0 : vbl_ms / 2000.0);
+		if (tgt > now) {
 			struct timespec ts;
-			double d = due - now;
+			double d = tgt - now;
 
 			ts.tv_sec = (time_t)d;
 			ts.tv_nsec = (long)((d - (double)ts.tv_sec) * 1e9);
@@ -4068,6 +4130,15 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 		if (g_raw_stop || pctl_want_exit()) break;
 	}
 	printf("RAWIN: 结束 %lu 帧 %s\n", n, g_raw_stop ? "（被停）" : "（流结束）");
+	if (vo) {
+		struct vout_stats vs = {0};
+
+		vout_get_stats(vo, &vs);
+		printf("RAWIN: plane 上屏 %d 丢 %d 迟到 %d(%.1fms) 模式 %ux%u@%u\n",
+		       vs.shown, vs.drops, vs.late, vs.t_late_max,
+		       vs.dw, vs.dh, vs.refresh);
+		vout_close(vo);		/* 屏上留最后一帧 */
+	}
 	return 0;
 }
 
