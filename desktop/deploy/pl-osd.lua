@@ -481,8 +481,7 @@ mp.register_event("playback-restart", draw)
 mp.add_periodic_timer(0.5, draw)
 
 -- ---- 卡死看门狗：time-pos 连续 8 秒不前进就强制下一首（2026-11-30 加）----
--- 主因（panfrost 在 1440p 渲染 showfreqs 支路 JOB_BUS_FAULT → GPU 挂住 → 音频被
--- asplit 拖慢，time-pos 0.3~0.7x 甚至倒退）已在 music.sh 用 --gpu-dumb-mode=yes 修掉；
+-- 主因（频谱把 1440p 拉不动 → 帧队列堆到 2.4G）已在 music.sh 用 --scale=bilinear 修掉；
 -- 这里兜坏文件/断流/NAS 卡顿：真停了就跳过去并记一行日志，不至于整晚钉在一首上。
 local SKIP_LOG = os.getenv("MUSIC_SKIP_LOG") or "/tmp/music-skip.log"
 local wd = { tp = nil, at = os.time() }

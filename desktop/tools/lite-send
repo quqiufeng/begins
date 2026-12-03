@@ -1,0 +1,57 @@
+#!/bin/sh
+# lite-send — 给正在跑的 lite（VT/fbterm 里那个 TUI）派一条指令。
+#
+# 用法：
+#   lite-send "今天周几"          # 参数模式，自动补回车
+#   echo "列出 /root" | lite-send  # stdin 模式（多行=多条，逐行回车）
+#   lite-send -n "半句"            # 不带回车，只填进输入框
+#
+# 原理：lite 的 stdin 是 fbterm 开的 pty（/dev/pts/N），外面写不进去；
+# 但 fbterm 自己读 /dev/tty1，所以往 tty1 的输入队列 TIOCSTI 塞字节，
+# fbterm 读走转进 pty，lite 就当成键盘输入 —— 与屏幕当前停在哪个 VT 无关，
+# 桌面占着前台时同样能发。
+#
+# 要求：root（TIOCSTI 特权）+ /proc/sys/dev/tty/legacy_tiocsti=1。
+set -u
+LJ=${LJ:-$(command -v luajit 2>/dev/null)}
+SCRIPT=${LITE_SEND_LUA:-/opt/desktop/deploy/lite-send.lua}
+MEMLOCK=${MEMLOCK_PATH:-/opt/lite/ws/mem.lock}
+
+[ -n "$LJ" ] && [ -x "$LJ" ] && [ -r "$SCRIPT" ] || { echo "lite-send: 找不到 $LJ 或 $SCRIPT" >&2; exit 1; }
+
+noenter=no
+if [ "${1:-}" = "-n" ]; then noenter=yes; shift; fi
+
+# 找 lite 的 tty：mem.lock 持有者 → 祖先链上的 fbterm/openvt → 它的 fd0
+find_tty() {
+	pid=$(cut -d' ' -f1 "$MEMLOCK" 2>/dev/null)
+	[ -n "${pid:-}" ] && [ -d "/proc/$pid" ] || pid=          # mem.lock 可能是上次残留的 pid
+	[ -n "${pid:-}" ] || pid=$(pgrep -f 'main\.lua' 2>/dev/null | head -1)
+	[ -n "${pid:-}" ] || return 1
+	d=0
+	while [ -n "$pid" ] && [ "$pid" != 0 ] && [ "$pid" != 1 ] && [ $d -lt 16 ]; do
+		case "$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)" in
+			*fbterm*|*openvt*)
+				t=$(readlink "/proc/$pid/fd/0" 2>/dev/null)
+				case "$t" in /dev/tty*) echo "$t"; return 0 ;; esac ;;
+		esac
+		pid=$(sed -n 's/^[0-9]* (.*) . \(.*\)$/\1/p' "/proc/$pid/stat" 2>/dev/null | cut -d' ' -f1)
+		d=$((d + 1))
+	done
+	# 没有 fbterm（裸 openvt）：lite 自己就挂在 tty 上
+	pid=$(cut -d' ' -f1 "$MEMLOCK" 2>/dev/null)
+	[ -n "${pid:-}" ] && [ -d "/proc/$pid" ] || pid=$(pgrep -f 'main\.lua' 2>/dev/null | head -1)
+	t=$(readlink "/proc/${pid:-0}/fd/0" 2>/dev/null)
+	case "$t" in /dev/tty*) echo "$t"; return 0 ;; esac
+	return 1
+}
+
+if [ -n "${LITE_SEND_TTY:-}" ]; then tty=$LITE_SEND_TTY
+else tty=$(find_tty) || { echo "lite-send: lite 没在跑（找不到它的 tty）" >&2; exit 1; }
+fi
+
+if [ $# -gt 0 ]; then
+	printf '%s\n' "$*" | "$LJ" "$SCRIPT" "$tty" $([ "$noenter" = yes ] && echo -n)
+else
+	"$LJ" "$SCRIPT" "$tty" $([ "$noenter" = yes ] && echo -n)
+fi

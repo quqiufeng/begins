@@ -1,8 +1,8 @@
 #!/bin/sh
-# /root/music.sh — 全屏音乐播放器（桌面「音乐」图标调它）
+# /opt/player/music.sh — 全屏音乐播放器（桌面「音乐」图标调它）
 #
 # 流程（用户 2026-11-28 定的顺序，别改回去）：
-#   1) 按配置的曲库目录扫一遍 NAS，把歌单写到 /root（默认 /root/music.m3u）
+#   1) 按配置的曲库目录扫一遍 NAS，把歌单写到 /opt/player（默认 /opt/player/music.m3u）
 #   2) 再起 mpv：独占 DRM 直出显示器，音频走 USB 声卡
 # mpv 出图是频谱条 + 左上角播放列表 OSD（pl-osd.lua）；遥控由 keybd 的
 # apps/music.lua 走下面的 IPC 控制口，不靠 evdev 抢设备：
@@ -11,7 +11,7 @@
 # 环境变量（都可覆盖，调试用）：
 #   MUSIC_DIR      曲库目录，默认 dav://192.168.1.53:5005/sata11-18072858035/mp3/无损
 #                  （也认 /sata11-... 纯路径和 http://host:port/path）
-#   MUSIC_PLAYLIST 歌单落点，默认 /root/music.m3u
+#   MUSIC_PLAYLIST 歌单落点，默认 /opt/player/music.m3u
 #   MUSIC_REGEN    0=直接用现成歌单，不重扫（默认 1=每次都重扫）
 #   MUSIC_SOCK     控制口，默认 /tmp/m.sock（要和 keybd apps/music.lua 一致）
 #   MUSIC_AO       ALSA 设备，默认 alsa/plughw:CARD=LC2100,DEV=0（USB 声卡）
@@ -26,8 +26,8 @@ if [ -z "$LUAJIT" ]; then
 		[ -x "$c" ] && LUAJIT=$c && break
 	done
 fi
-LIST=${MUSIC_PLAYLIST:-/root/music.m3u}
-GEN=${MUSIC_GEN:-/root/gen-music-playlist.lua}
+LIST=${MUSIC_PLAYLIST:-/opt/player/music.m3u}
+GEN=${MUSIC_GEN:-/opt/player/gen-music-playlist.lua}
 SOCK=${MUSIC_SOCK:-/tmp/m.sock}
 DEV=${MUSIC_AO:-alsa/plughw:CARD=LC2100,DEV=0}
 VOL=${MUSIC_VOL:-50}
@@ -113,7 +113,7 @@ mpv --no-config --vo=gpu --gpu-context=drm $GPU_FLAGS --fs --osc=no \
 	--http-header-fields="$AUTH" \
 	--lavfi-complex="$LAVFI" \
 	--osd-level=0 --osd-font="${OSD_FONT:-TsangerJinKai02}" \
-	--script=/root/pl-osd.lua \
+	--script=/opt/player/pl-osd.lua \
 	--playlist="$LIST" --shuffle --loop-playlist=inf \
 	--cache=yes --cache-secs=10 --demuxer-max-bytes=32MiB \
 	--input-ipc-server="$SOCK"
