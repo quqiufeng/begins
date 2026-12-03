@@ -21,6 +21,7 @@
 |---|---|---|---|
 | **脸（主屏）** | HDMI 直出 2560×1440，一次只有一个主人 | `desktop/` 桌面 · `hevcdec/` 播放器 · `reader/` 阅读器 · `cog` 网页 · `sway` 微信 | 日常在用 |
 | **脸（副屏）** | 前面板 6 位数码管：时间 ↔ IP 轮播，不占 HDMI | `x98h-vfd/`：纯用户态三线串行（SM1628），`vfdd` 常驻 | 已点亮 |
+| **视神经** | 直投层：KMSDRM 环境变量 + `kmsflip.so` 预载 + 硬解/抓屏二进制，谁上屏都走它 | `desktop/tools/direct-env.sh` → 盒上 `/opt/drm/` | 2026-12-03 抽出成层 |
 | **手** | 2.4G 遥控器 → evdev 独占取键 → 键位表 → 各 app 的自动化口 | `keybord/` | 日常在用 |
 | **耳** | 语音转文字（whisper.cpp 本机推理，不联网） | 盒上 `/usr/local/bin/whisper-cli`，接线在 lite 侧（本仓不含） | 已装 |
 | **嘴** | 语音合成 | — | **未做**（盒上没有 TTS 引擎） |
@@ -155,10 +156,17 @@ sock.req("/tmp/play.sock", "status")   -- 同一个函数，纯文本口也走�
 盒子（arm64 机顶盒）上没有 X11/Wayland 桌面环境，`desktop/` 是唯一的屏幕底座：
 LuaJIT + SDL2 `kmsdrm` 后端独占 `/dev/dri/card0`，一帧 = poll 事件 → 处理 → 绘制 → present。
 
+**显示直投是独立的一层**（2026-12-03 从各 app 里抽出来）：盒上 `/opt/drm/direct-env.sh`
+是唯一的显示出口，设 `SDL_VIDEODRIVER=kmsdrm`、`SDL_VIDEO_KMSDRM_REQUIRE_DRM_MASTER`、
+`LIBSEAT_BACKEND=seatd`、`XDG_RUNTIME_DIR`，`KMSFLIP=1` 时预载 `kmsflip.so`。
+桌面、阅读器、播放器都 `. /opt/drm/direct-env.sh`，差别只在要不要拿 DRM master
+（阅读器 `DRM_REQUIRE_MASTER=0`，由桌面让屏后进入）。源码 `desktop/tools/direct-env.sh`，
+同目录还有 `kmsflip.so`、`v4l2hevc-aarch64`、`grabplane-aarch64`。
+
 | 项 | 事实 |
 |---|---|
 | 代码 | `desktop/` 28 个 `.lua` / 6641 行 + `tools/kmsflip.c` 574 行，无 C++ 框架、无 Qt/GTK |
-| 显示 | SDL2 `kmsdrm` 全屏直出（开发机用 `SDL_VIDEODRIVER=dummy` 跑自动化） |
+| 显示 | SDL2 `kmsdrm` 全屏直出，环境统一由 `/opt/drm/direct-env.sh` 给（开发机用 `SDL_VIDEODRIVER=dummy` 跑自动化） |
 | 来源 | 文件网格默认就是 NAS，`core/dav.lua` 直接走 WebDAV PROPFIND（curl），不做本地同步 |
 | 交互 | 2.4G 遥控器：左右相邻、上下换行、OK/ENTER 打开、BACK/ESC 返回；图片就地预览 |
 | 外部 app | 书 → reader、影音 → player、目录/命令 → shell。打开前 `screen:suspend()`，退出后 `screen:resume()`，屏始终只有一个主人 |
@@ -235,6 +243,10 @@ src/linux-7.2.12/   ~~裁剪中的内核树~~（本地，不入库；2026-11-30 
 src-archive/        源码快照 tar.zst（两份：hwreal 68.9 MB / sandy-dbg2 77.2 MB，入库，解包即用）
 build/              构建产物与日志
 desktop/            **自研桌面**（LuaJIT + SDL2/kmsdrm）：文件网格、NAS、预览、开 app、自动化口、常驻兜底
+desktop/tools/direct-env.sh
+                    **直投层唯一出口** → 盒上 /opt/drm/direct-env.sh：kmsdrm/seatd/runtime 目录/MALLOC 都在这里
+                    （kmsflip.so、v4l2hevc-aarch64、grabplane-aarch64 同放 /opt/drm）
+tools/deploy-opt.sh 按 MANIFEST 用 md5 比对推单文件到盒上 /opt（run.sh、direct-env.sh、play.sh…）
 keybord/            遥控底座：evdev 独占取键 → apps/<app>.lua → 各 app 的自动化口
 hevcdec/            自研 V4L2 播放器（C）与 play.sh（两盒平面模式/硬解差异见 docs/box-matrix.md）
 reader/             阅读器（LuaJIT + MuPDF）：pdf/epub/txt/md 全屏直出
