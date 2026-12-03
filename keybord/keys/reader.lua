@@ -14,6 +14,8 @@ local ROOT = os.getenv("KEYBD_ROOT") or "/opt/keybord"
 
 return dofile(ROOT .. "/keys/base.lua").define("reader", {
 	-- ── 上排 5 键：Ctrl+1..5（实测）─────────────────────────
+	-- ⌂ 主页键（KEY_1+Ctrl = C-1）：keybd 里是全局主页，任何 app 下都回桌面
+	-- （CFG.home_keys）。这一行只在 HOME_GLOBAL=0 时才是「回书架」。
 	{ "C-1",   2, "C", "app.library" }, -- ⌂ 首页        KEY_1
 	{ "C-2",   3, "C", "app.dual" },    -- 🔇 单/双栏     KEY_2（阅读器没音频）
 	{ "C-3",   4, "C", "app.toc" },     -- ☰ 菜单         KEY_3
