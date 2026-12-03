@@ -218,9 +218,11 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 		add_app({
 			name = "lite", kind = "term", meta = "终端",
 			app = true,
-			-- bg = true：按「返回」不是退出，是把 lite 挂到后台继续跑（VT1 上的
-			-- 会话、正在跑的任务都留着），再点这个图标切回去。见 core/launcher.lua。
-			bg = true,
+			-- 「返回」= 退出（以前是 bg = true 挂后台继续跑，用户按返回看着像没退出：
+			-- 桌面回来了、lite 还在 VT1 上跑，再点图标又切回去）。
+			-- keep_kbd：lite 跑在 VT1 上、自己又不抓 evdev，keybd 一停遥控器就彻底
+			-- 失灵（连「返回」「主页」都打不到桌面）；留着它，桌面 busy 口子接键。
+			keep_kbd = true,
 			cmd = env("DESKTOP_TERM_APP_CMD", "/opt/desktop/deploy/lite.sh"),
 		})
 	end

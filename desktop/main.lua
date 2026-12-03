@@ -729,6 +729,17 @@ auto = automation.start(cfg.sock, {
 		local KEY_BACK = {
 			BACK = true, ESC = true, EXIT = true, QUIT = true, STOPCD = true,
 		}
+		-- 「主页」键：外部 app（播放器/阅读器/浏览器/music/lite）跑着也照样回桌面
+		-- 首页 —— 收掉它、回到 cfg.home_dir。用户在哪个 app 里按都得管用。
+		local CLICK_HOME = { ["nav.home"] = true }
+		local KEY_HOME = { HOME = true, HOMEPAGE = true }
+
+		if (how == "click" and CLICK_HOME[id]) or (how ~= "click" and KEY_HOME[id]) then
+			local stopped = launcher_:stop()
+
+			go_home()
+			return { ok = true, home = true, stopped = stopped, state = fs:state() }
+		end
 		-- 让出/收回显示器：外部 app 跑着时也必须能要（yield 幂等）
 		if how == "click" and (id == "view.yield" or id == "view.restore") then
 			return (id == "view.yield") and yield_display() or restore_display()
