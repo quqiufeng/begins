@@ -41,6 +41,7 @@ desktop/deploy/boxclick.lua                     /opt/desktop/deploy/boxclick.lua
 desktop/deploy/lite-send.lua                    /opt/desktop/deploy/lite-send.lua                 644
 desktop/deploy/wx-map.lua                       /opt/desktop/deploy/wx-map.lua                    644
 desktop/deploy/music.sh                         /opt/player/music.sh                              755
+desktop/deploy/play.sh                          /opt/player/play.sh                               755
 desktop/deploy/pl-osd.lua                       /opt/player/pl-osd.lua                            644
 desktop/tools/gen-music-playlist.lua            /opt/player/gen-music-playlist.lua                644
 desktop/tools/lite-send                         /usr/local/bin/lite-send                          755
