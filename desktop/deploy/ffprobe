@@ -1,10 +1,11 @@
 #!/bin/sh
 # ffprobe 替身 — 盒上只有静态 ffmpeg，没有 ffprobe。
-# 只实现 play.sh 用到的四种查询：
+# 只实现 play.sh 用到的五种查询：
 #   -select_streams v:0 -show_entries stream=codec_name,width,height -of csv=p=0  -> h264,1920,808
 #   -select_streams v:0 -show_entries stream=r_frame_rate     -of csv=p=0        -> 23.98
 #   -select_streams a:0 -show_entries stream=index,codec_name -of csv=p=0        -> 1,aac
 #   -select_streams s   -show_entries stream=index,codec_name -of csv=p=0        -> 2,subrip（逐行）
+#   -show_entries format=bit_rate -of csv=p=0                                    -> 15716000（bps，探不到 exit 1）
 FF=${FFMPEG:-/opt/ffmpeg-hw/ffmpeg}
 ifmt=""; sel=""; ents=""; src=""
 prev=""
@@ -18,6 +19,17 @@ for a in "$@"; do
 done
 case "$src" in -*) exit 1 ;; esac
 err=$($FF -hide_banner -nostdin $ifmt -i "$src" 2>&1)
+
+# format=bit_rate：从 "Duration: …, bitrate: 15716 kb/s" 抠总码率，输出 bps。
+# 探不到（裸流 / 直播流没有 Duration）静默 exit 1，调用方当"不知道"处理。
+case "$ents" in
+*bit_rate*)
+	br=$(printf "%s\\n" "$err" |
+		sed -n "s/.*bitrate:[[:space:]]*\([0-9]\+\)[[:space:]]*kb\/s.*/\1/p" | head -n 1)
+	[ -n "$br" ] || exit 1
+	echo $((br * 1000))
+	exit 0 ;;
+esac
 
 vline=$(printf "%s\\n" "$err" | grep -m1 "Stream #.*: Video:")
 case "$sel" in
