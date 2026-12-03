@@ -551,6 +551,27 @@ stopped() {     # 进程组是否被 SIGSTOP 冻住：看组长的 State 字段
 	[ "$_st" = "T" ]
 }
 
+# 字幕抽后台那条 ffmpeg 的进程号。它必须跟着播放器一起死：按 http 顺序流
+# 拉整片（4K 一集 5G+）会吃满百兆口，残留一条就够把正在播的那条拖卡。
+SUBPIDF=/tmp/play.sub.pid
+subkill() {
+	if [ -s "$SUBPIDF" ]; then
+		_p=$(tr -cd '0-9' < "$SUBPIDF")
+		if [ -n "$_p" ]; then
+			pkill -9 -P "$_p" 2>/dev/null
+			kill -9 "$_p" 2>/dev/null
+		fi
+		rm -f "$SUBPIDF"
+	fi
+}
+
+# 连同「PID 文件丢了的老进程」一起清。只在上字幕抽取之前调一次 ——
+# cleanup_old 在它后面跑，那儿再清就会把刚起的这条一起杀掉（抽出来 0 字节）。
+subkill_all() {
+	subkill
+	pkill -9 -f 'map 0:.*-c:s ass' 2>/dev/null
+}
+
 # ── 清场 ─────────────────────────────────────────────────────
 # 旧实例不杀干净会两个进程抢同一个 DRM master，后起的那条永远不上屏。
 cleanup_old() {
@@ -753,6 +774,7 @@ do_play() {
 		if [ -n "$_si" ]; then
 			_so=/tmp/play.sub.ass
 			rm -f "$_so"
+			subkill_all	# 残留的抽取进程会满速拉整片抢百兆口，先清掉再起新的
 			# 为什么放后台：NAS 上的 mkv 是 http 顺序流，凑齐字幕包要把整片
 			# 解封装一遍（几分钟、几个 G）。以前这里是**同步**等它写完才起
 			# 播放器 —— 表现就是「点了没反应 / 黑屏」，而且那个 ffmpeg 在
@@ -764,17 +786,18 @@ do_play() {
 			# 再用系统 ffmpeg 补一刀。
 			(
 				timeout 600 nice -n 19 $FFMPEG -y -v error $IN_FMT $HTTP_OPT \
-					-flush_packets 1 -i "$SRC" -map 0:"$_si" \
+					-flush_packets 1 -readrate 3 -i "$SRC" -map 0:"$_si" \
 					-c:s ass -f ass "$_so" >/dev/null 2>&1
 				if [ ! -s "$_so" ] && [ "$FFMPEG" != /usr/bin/ffmpeg ] &&
 				   [ -x /usr/bin/ffmpeg ]; then
 					timeout 600 nice -n 19 /usr/bin/ffmpeg -y -v error $IN_FMT \
-						$HTTP_OPT -flush_packets 1 -i "$SRC" -map 0:"$_si" \
+						$HTTP_OPT -flush_packets 1 -readrate 3 -i "$SRC" -map 0:"$_si" \
 						-c:s ass -f ass "$_so" >/dev/null 2>&1
 				fi
 			) &
+			echo $! > "$SUBPIDF"
 			SUB=$_so
-			say "字幕：轨 $_si（$_sc）→ $_so（后台抽，边抽边显）"
+			say "字幕：轨 $_si（$_sc）→ $_so（后台抽，限速 3x，边抽边显）"
 		elif [ -n "$_bmp" ]; then
 			say "字幕：只有位图轨（$_bmp），libass 不支持，跳过"
 		fi
@@ -1393,6 +1416,7 @@ do_stop() {
 		group_sig KILL "${VPID:-}"
 	fi
 	rm -f "$STATE"
+	subkill              # 字幕抽取那条 ffmpeg 必须跟着死，不然它继续满速拉整片
 	fbcon_release        # 停止后把命令行还给人
 	drm_restore          # 桌面该回来了
 	say "已停止"
