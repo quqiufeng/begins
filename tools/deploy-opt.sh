@@ -51,18 +51,60 @@ tools/chrome3/browser-nav.js                    /opt/desktop/deploy/browser-nav.
 tools/chrome3/navinject.lua                     /opt/desktop/deploy/navinject.lua                 755
 tools/cdp/cdp_do.lua                            /opt/desktop/deploy/cdp_do.lua                    644
 tools/cdp/cdplib.lua                            /opt/desktop/deploy/cdplib.lua                    644
+
+desktop/config.lua                              /opt/desktop/config.lua                           644
+desktop/main.lua                                /opt/desktop/main.lua                             644
+desktop/bin/vmoused.lua                         /opt/desktop/bin/vmoused.lua                      755
+desktop/bin/vmouse.lua                          /opt/desktop/bin/vmouse.lua                       755
+desktop/bin/wx-calib.lua                        /opt/desktop/bin/wx-calib.lua                     644
+desktop/bin/wx-layout.lua                       /opt/desktop/bin/wx-layout.lua                    755
+desktop/bin/wx-login.lua                        /opt/desktop/bin/wx-login.lua                     755
+desktop/bin/wx.lua                              /opt/desktop/bin/wx.lua                           755
+desktop/bin/wxmouse.lua                         /opt/desktop/bin/wxmouse.lua                      755
+desktop/bin/wx-pin.lua                          /opt/desktop/bin/wx-pin.lua                       644
+# 目录同步：本地目录/  远端目录/  默认权限  find -name 模式（省略=*.lua）
+desktop/core/                                   /opt/desktop/core/                               644
+desktop/ui/                                     /opt/desktop/ui/                                 644
+desktop/util/                                   /opt/desktop/util/                               644
+desktop/ffi/                                    /opt/desktop/ffi/                                644
+keybord/                                        /opt/keybord/                                    644
 "
+
+# 把 MANIFEST 展开成 "本地:远端:权限" 三列，一行一个文件。
+# 目录项（src 以 / 结尾）按 find -name 模式递归展开，远端路径 = dst + 相对路径。
+build_list() {
+	echo "$MANIFEST" | while read -r src dst perm pat; do
+		[ -n "${src:-}" ] || continue
+		case "$src" in \#*) continue ;; esac   # 清单里的注释行
+		case "$src" in
+		*/)
+			find "$ROOT/$src" -type f -name "${pat:-*.lua}" | sort | while read -r f; do
+				printf '%s %s %s\n' "${f#$ROOT/}" "$dst${f#$ROOT/$src}" "$perm"
+			done
+			;;
+		*) printf '%s %s %s\n' "$src" "$dst" "$perm" ;;
+		esac
+	done
+}
 
 deploy() {
 	echo "== 推送 -> $HOST =="
-	echo "$MANIFEST" | while read -r src dst perm; do
+	LIST=$(mktemp)
+	build_list > "$LIST"
+	# 远端 md5 一次取回：一百多个文件逐个 ssh 要几分钟（每次 ~0.4s 建连），
+	# 一条连接里 while read 全量算完。注意不能加 -n（会把 stdin 吞掉）。
+	RMAP=$(mktemp)
+	cut -d' ' -f2 "$LIST" | ssh "$HOST" \
+		'while IFS= read -r f; do md5sum "$f" 2>/dev/null; done' > "$RMAP"
+	printf '  文件 %s 个\n' "$(wc -l < "$LIST")"
+	while read -r src dst perm; do
 		[ -n "${src:-}" ] || continue
 		if [ ! -f "$ROOT/$src" ]; then
 			echo "  缺失  $src（仓库里没有）"
 			continue
 		fi
 		lmd5=$(md5sum "$ROOT/$src" | cut -d' ' -f1)
-		rmd5=$(ssh -n "$HOST" "md5sum $dst 2>/dev/null | cut -d' ' -f1")
+		rmd5=$(awk -v d="$dst" '$2==d{print $1}' "$RMAP")
 		if [ "$lmd5" = "$rmd5" ]; then
 			printf '  一致  %s\n' "$dst"
 			continue
@@ -78,14 +120,19 @@ deploy() {
 		else
 			printf '  失败  %s\n' "$dst"
 		fi
-	done
+	done < "$LIST"
+	rm -f "$LIST" "$RMAP"
+	echo "  变更 $CHANGED 个文件"
 }
 
 verify() {
 	echo "== 校验 $HOST =="
 	bad=0
 	# 1) lua 语法
-	err=$(ssh -n "$HOST" 'for f in /opt/desktop/deploy/*.lua /opt/player/*.lua; do
+	err=$(ssh -n "$HOST" 'for f in /opt/desktop/*.lua /opt/desktop/deploy/*.lua \
+		/opt/desktop/core/*.lua /opt/desktop/ui/*.lua /opt/desktop/util/*.lua \
+		/opt/desktop/ffi/*.lua /opt/desktop/bin/*.lua /opt/player/*.lua \
+		$(find /opt/keybord -name "*.lua"); do
 		luajit -bl "$f" /dev/null >/dev/null 2>&1 || echo "$f"; done')
 	if [ -n "$err" ]; then
 		printf '  语法错 %s\n' $err; bad=$((bad + 1))
