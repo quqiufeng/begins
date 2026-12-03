@@ -48,6 +48,8 @@ M.map = {
 	["5"] = "chapter5", ["6"] = "chapter6", ["7"] = "chapter7", ["8"] = "chapter8",
 	["9"] = "chapter9",
 	-- 遥控器上排 Ctrl+数字（盒子实测）
+	-- C-1（⌂ 主页）被 keybd 的 CFG.home_keys 全局截走 → 回桌面；这行只是
+	-- HOME_GLOBAL=0 时的回退语义（回书架）。书架用 ESC/返回 也能到。
 	["C-1"] = "app.library", ["C-2"] = "app.dual", ["C-3"] = "app.toc",
 	["C-4"] = "font+", ["C-5"] = "font-",
 }

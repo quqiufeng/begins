@@ -14,7 +14,8 @@ return dofile(ROOT .. "/keys/base.lua").define("player", {
 	{ "ENTER",      28, nil, "toggle" },  -- OK
 	{ "SPACE",      57, nil, "toggle" },
 	{ "PLAYPAUSE", 164, nil, "toggle" },
-	{ "C-1",         2, "C", "toggle" },  -- ⌂ 上排第 1 键借作播放/暂停
+	-- C-1（遥控器⌂ 主页键 = KEY_1+Ctrl）不再借作播放/暂停：它是全局主页，
+	-- 任何 app 里按下都回桌面（keybd.lua 的 CFG.home_keys）。播放/暂停只认 OK。
 
 	-- ── 快退 / 快进（连发）────────────────────────────────
 	{ "RIGHT",     106, nil, "fwd" },
