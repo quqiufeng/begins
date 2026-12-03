@@ -33,6 +33,9 @@ FAILED=0
 # 本地路径:远端路径:权限
 MANIFEST="
 desktop/deploy/lite.sh                          /opt/desktop/deploy/lite.sh                       755
+desktop/tools/direct-env.sh                      /opt/drm/direct-env.sh                            755
+desktop/run.sh                                  /opt/desktop/run.sh                               755
+reader/box-display.sh                           /opt/reader/box-display.sh                        755
 desktop/deploy/view.sh                          /opt/desktop/deploy/view.sh                       755
 desktop/deploy/boxclick.lua                     /opt/desktop/deploy/boxclick.lua                  755
 desktop/deploy/lite-send.lua                    /opt/desktop/deploy/lite-send.lua                 644

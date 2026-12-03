@@ -12,9 +12,9 @@ rm -f "$SOCK"
 
 cd /opt/reader || exit 1
 export READER_ROOT=/opt/reader
-export SDL_VIDEODRIVER=kmsdrm
+# 直投统一出口；阅读器由桌面让出屏幕后进入，不要求拿 master
+DRM_REQUIRE_MASTER=0 . /opt/drm/direct-env.sh
 export SDL_RENDER_DRIVER=software
-export SDL_VIDEO_KMSDRM_REQUIRE_DRM_MASTER=0
 
 setsid ./build/native-reader "$BOOK" </dev/tty1 >>"$LOG" 2>&1 &
 disown

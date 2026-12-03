@@ -28,7 +28,7 @@
 
 local VM_CMD   = "/tmp/vmouse.cmd"
 local PLANE    = "/tmp/plane.raw"
-local GRAB     = "/opt/desktop/bin/grabplane-aarch64"
+local GRAB     = "/opt/drm/grabplane-aarch64"
 local FFMPEG   = "/usr/bin/ffmpeg"
 local W, H     = tonumber(os.getenv("BOX_W") or 2560), tonumber(os.getenv("BOX_H") or 1440)
 
