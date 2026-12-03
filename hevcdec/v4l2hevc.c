@@ -58,6 +58,7 @@ struct dma_heap_allocation_data {
 #include "pctl.h"	/* 内置控制口 /tmp/play.sock + evdev 遥控（替代 mpvctl/rcinputd） */
 #include "vout_mode.h"	/* `-M`：只问屏不播，几何查询和播放器共用同一份策略 */
 #include "vout.h"	/* RAWOUT=drm：NV12 dma-buf 直挂 overlay plane，零拷贝零运算 */
+#include "sub.h"	/* 字幕：libass 按画面 pts 渲染，glout 贴到视频矩形上 */
 
 /* 内容信号（SEI 里的 maxCLL / mastering display）。这个 TU 出强定义，
  * glout.c 只引用——它的 LUT 也要跟着真实峰值走，不再是写死 1000。 */
@@ -3967,6 +3968,24 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 			vbl_ms = 0.0;	/* 不等 flip：swap 不再吞一个 vblank */
 		printf("RAWIN: 配速 帧周期 %.2fms，睡眠目标前移 %.2fms（半个 vblank）\n",
 		       1000.0 / (g_raw_fps > 0 ? g_raw_fps : 24.0), vbl_ms / 2.0);
+		/* 字幕：play.sh 抽好的那份（SUB=路径），按画面 pts 逐帧取一句。
+		 * 排版按片源分辨率做，所以字号和画面成比例，换输出模式也不会漂。
+		 * 没有字幕文件就什么都不做 —— 缺字幕不是错误，片子照放。
+		 */
+		{
+			const char *sf = getenv("SUB");
+
+			if (sf && *sf) {
+				double ss = getenv("SUB_SCALE") ? atof(getenv("SUB_SCALE")) : 1.0;
+
+				if (sub_open(sf, (int)w, (int)h, ss) == 0)
+					printf("SUB: 字幕 %s（排版 %ux%u，字号 ×%.2f）\n",
+					       sf, w, h, ss);
+				else
+					printf("SUB: 字幕加载失败 %s，跳过\n", sf);
+				fflush(stdout);
+			}
+		}
 	}
 	fdy = dma_heap_alloc(ysize);
 	fdc = dma_heap_alloc(csize);
@@ -4071,6 +4090,19 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 		raw_copy_plane(pc, tc, w, h / 2, yp);
 		fds[0] = fdy;
 		fds[1] = fdc;
+		if (sub_active()) {
+			/* 字幕跟画面同一个 pts。play.sh 抽出来的 .ass 是整片时间轴，
+			 * 而 seek 后帧号从 0 重新数 —— 所以要把 -ss 的起点加回来，
+			 * 否则快进之后字幕永远停在开头那几句。 */
+			static double ssub_off = -1.0;
+
+			if (ssub_off < 0.0) {
+				const char *e = getenv("SS");
+
+				ssub_off = (e && *e) ? atof(e) : 0.0;
+			}
+			sub_update(ssub_off + n / g_raw_fps);
+		}
 		if (vo) {
 			/* 帧时间轴就是 t0+n/fps，直接当 pts 交给 plane 的
 			 * 槽位节拍；深度 1 同步语义 → 返回即上屏，缓冲可复用。 */

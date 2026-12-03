@@ -45,6 +45,7 @@ desktop/deploy/play.sh                          /opt/player/play.sh             
 desktop/deploy/pl-osd.lua                       /opt/player/pl-osd.lua                            644
 desktop/tools/gen-music-playlist.lua            /opt/player/gen-music-playlist.lua                644
 desktop/tools/lite-send                         /usr/local/bin/lite-send                          755
+desktop/deploy/ffprobe                          /usr/local/bin/ffprobe                            755
 desktop/assets/browser-home.html                /opt/desktop/deploy/browser-home.html             644
 tools/chrome3/browser-nav.js                    /opt/desktop/deploy/browser-nav.js                644
 tools/chrome3/navinject.lua                     /opt/desktop/deploy/navinject.lua                 755

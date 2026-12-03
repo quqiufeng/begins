@@ -1,0 +1,58 @@
+#!/bin/sh
+# ffprobe 替身 — 盒上只有静态 ffmpeg，没有 ffprobe。
+# 只实现 play.sh 用到的四种查询：
+#   -select_streams v:0 -show_entries stream=codec_name,width,height -of csv=p=0  -> h264,1920,808
+#   -select_streams v:0 -show_entries stream=r_frame_rate     -of csv=p=0        -> 23.98
+#   -select_streams a:0 -show_entries stream=index,codec_name -of csv=p=0        -> 1,aac
+#   -select_streams s   -show_entries stream=index,codec_name -of csv=p=0        -> 2,subrip（逐行）
+FF=${FFMPEG:-/opt/ffmpeg-hw/ffmpeg}
+ifmt=""; sel=""; ents=""; src=""
+prev=""
+for a in "$@"; do
+	case "$prev" in
+	-f) ifmt="-f $a" ;;
+	-select_streams) sel="$a" ;;
+	-show_entries) ents="$a" ;;
+	esac
+	src="$a"; prev="$a"
+done
+case "$src" in -*) exit 1 ;; esac
+err=$($FF -hide_banner -nostdin $ifmt -i "$src" 2>&1)
+
+vline=$(printf "%s\\n" "$err" | grep -m1 "Stream #.*: Video:")
+case "$sel" in
+v:*)
+	[ -z "$vline" ] && exit 1
+	codec=$(printf "%s\\n" "$vline" | sed -n "s/.*Video: \([A-Za-z0-9_]*\).*/\1/p")
+	wh=$(printf "%s\\n" "$vline" | sed -n "s/.*, \([0-9]\{2,\}\)x\([0-9]\{2,\}\).*/\1 \2/p")
+	fps=$(printf "%s\\n" "$vline" | sed -n "s/.*, \([0-9.]*\) fps.*/\1/p")
+	case "$ents" in
+	*r_frame_rate*)
+		# play.sh 期望 "a/b"；给纯小数它也认（只处理 / 形式）
+		[ -n "$fps" ] || exit 1
+		echo "$fps" ;;
+	*)
+		[ -n "$codec" ] || exit 1
+		if [ -n "$wh" ]; then
+			echo "$codec,$(echo $wh | sed "s/ /,/")"
+		else
+			echo "$codec"
+		fi ;;
+	esac
+	;;
+a:*)
+	aline=$(printf "%s\\n" "$err" | grep -m1 "Stream #.*: Audio:" | sed -n "s/^[[:space:]]*Stream #\([0-9]*\):\([0-9]*\).*Audio: \\([A-Za-z0-9_]*\\).*/\\2,\\3/p")
+	[ -z "$aline" ] && exit 1
+	echo "$aline"
+	;;
+s|s:*)
+	# 字幕轨可能有若干条（第一条常常是位图 PGS，只能跳过往下找文本轨），
+	# 所以这里全列，一行一条 "全局流号,编码名"，让人自己挑。
+	sline=$(printf "%s\\n" "$err" | grep "Stream #.*: Subtitle:" | sed -n "s/^[[:space:]]*Stream #\([0-9]*\):\([0-9]*\).*Subtitle: \([A-Za-z0-9_]*\).*/\\2,\\3/p")
+	[ -z "$sline" ] && exit 1
+	printf "%s\\n" "$sline"
+	;;
+*)
+	printf "%s\\n" "$err"
+	;;
+esac
