@@ -9,6 +9,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <unistd.h>
+#include <sys/stat.h>
 
 #include <ass/ass.h>
 
@@ -35,6 +37,12 @@ static unsigned char *g_px;	/* 合成缓冲（复用，不逐帧 malloc） */
 static size_t g_cap;
 static struct sub_bmp g_cur;	/* 当前该显示的位图（指向 g_px） */
 static int g_lx, g_ly, g_lw, g_lh;	/* 上帧包围盒，用来判有没有挪位置 */
+/* 字幕文件是 play.sh 后台抽的（NAS 上边抽边长），所以要盯着它长：
+ * 变大了就重新 ass_read_file，抽完了自然就停在最终大小。
+ */
+static char *g_path;
+static long long g_size;	/* 上次读到的文件大小 */
+static double g_chk;		/* 下次 stat 的时间点（播放秒） */
 
 /* libass 默认把日志打到 stderr，会插进 play.sh 的 stderr 日志里；
  * 只在 SUB_DEBUG=1 时转出来，级别压到 warning 以上。
@@ -50,9 +58,12 @@ static void sub_msg(int level, const char *fmt, va_list va, void *data)
 	vfprintf(stderr, fmt, va);
 }
 
+/* 「字幕这套东西要不要每帧跑」：给了路径就算 armed，哪怕文件还是空的。
+ * 早先这里返回 track != NULL，而 NAS 片子的字幕是后台抽的、开播时文件还是
+ * 0 字节，于是整场再也不调 sub_update —— 字幕永远出不来。 */
 int sub_active(void)
 {
-	return g_trk != NULL;
+	return g_path != NULL;
 }
 
 void sub_set_enabled(int on)
@@ -91,6 +102,10 @@ void sub_close(void)
 	free(g_px);
 	g_px = NULL;
 	g_cap = 0;
+	free(g_path);
+	g_path = NULL;
+	g_size = 0;
+	g_chk = 0;
 	memset(&g_cur, 0, sizeof g_cur);
 	g_lw = g_lh = 0;
 }
@@ -129,14 +144,50 @@ int sub_open(const char *path, int sw, int sh, double scale)
 					  ? getenv("SUB_FONT") : "sans-serif",
 		      1, NULL, 1);
 
-	g_trk = ass_read_file(g_lib, (char *)path, NULL);
-	if (!g_trk) {
+	g_path = strdup(path);
+	if (!g_path) {
 		sub_close();
 		return -1;
 	}
+	{
+		struct stat st;
+
+		g_size = (stat(g_path, &st) == 0) ? (long long)st.st_size : 0;
+	}
+	g_trk = ass_read_file(g_lib, (char *)path, NULL);
+	if (!g_trk && !getenv("SUB_DEBUG"))
+		fprintf(stderr, "SUB: %s 还读不出字幕（文件 %lld 字节），边播边等\n",
+			path, g_size);
 	g_on = 1;
 	g_lw = g_lh = 0;
 	return 0;
+}
+
+/* 文件长大了就重读一遍。libass 一次只吃一份完整的 track，重读会丢掉
+ * 正在做的淡入淡出动画 —— 换来的是「NAS 片子刚开播就有字幕」，
+ * 抽完（大小不再变）之后就不再重读了。
+ */
+static void reload_if_grown(void)
+{
+	struct stat st;
+	long long sz;
+	ASS_Track *nt;
+
+	if (stat(g_path, &st) != 0)
+		return;
+	sz = (long long)st.st_size;
+	if (sz == g_size)
+		return;
+	g_size = sz;
+	if (sz <= 0)
+		return;
+	nt = ass_read_file(g_lib, g_path, NULL);
+	if (!nt)
+		return;		/* 抽到一半的坏尾巴：下次再试 */
+	if (g_trk)
+		ass_free_track(g_trk);
+	g_trk = nt;
+	g_lw = g_lh = 0;	/* 强制重画一次 */
 }
 
 /* 把 ASS_Image 链合成成一张 RGBA 图。
@@ -236,9 +287,17 @@ void sub_update(double t)
 	ASS_Image *im;
 	int chg = 0;
 
-	if (!g_trk || !g_on)
+	if (!g_on || !g_path)
 		return;
 	ms = (long long)(t * 1000.0 + (t < 0 ? -0.5 : 0.5));
+	/* 每 1 秒看一次字幕文件长没长（stat 而已，不贵）。
+	 * t 后退（快进/回退）时立刻查一次，免得等。 */
+	if (t >= g_chk) {
+		g_chk = t + 1.0;
+		reload_if_grown();
+	}
+	if (!g_trk)
+		return;
 	im = ass_render_frame(g_ren, g_trk, ms, &chg);
 	if (getenv("SUB_DEBUG")) {
 		static long k;

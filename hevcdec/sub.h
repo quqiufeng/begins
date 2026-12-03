@@ -27,7 +27,9 @@ struct sub_bmp {
 
 /* 打开字幕文件。sw/sh = 片源分辨率（libass 按它排版，字号才和画面成比例）。
  * scale > 0 时按比例放大字号（SUB_SCALE，默认 1.0）。
- * 返回 0 成功，-1 失败（调用方打日志后照常放片，没字幕不是错误）。 */
+ * 文件当时是空的/还没写完**也算成功**：play.sh 在 NAS 片子是后台抽字幕的，
+ * sub_update() 每秒 stat 一次，长大了自己重读。
+ * 返回 0 成功，-1 失败（没路径/分辨率非法/init 不出来）。 */
 int sub_open(const char *path, int sw, int sh, double scale);
 void sub_close(void);
 
