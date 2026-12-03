@@ -33,7 +33,7 @@ DEV=${MUSIC_AO:-alsa/plughw:CARD=LC2100,DEV=0}
 VOL=${MUSIC_VOL:-50}
 
 # 凭据：mpv 自己不读 .env，这里补给它（歌单里不留密码）
-[ -f /root/.env ] && . /root/.env 2>/dev/null || true
+[ -f /opt/desktop/.env ] && . /opt/desktop/.env 2>/dev/null || true
 
 say() { echo "music.sh: $*" >&2; }
 
@@ -56,7 +56,7 @@ raise_usb_vol() {
 # 上一轮留下的 socket：mpv 启动时自己会 unlink，别提前删（可能正在播）
 rm -f "$SOCK.stale" 2>/dev/null || true
 
-# ---- 1) 先生成歌单，落盘到 /root ----
+# ---- 1) 先生成歌单，落盘到 /opt/player ----
 if [ "${MUSIC_REGEN:-1}" != 0 ] && [ -f "$GEN" ] && [ -n "$LUAJIT" ]; then
 	TMP="$LIST.tmp.$$"
 	if "$LUAJIT" "$GEN" "$DIR" >"$TMP" 2>/tmp/music-gen.err; then

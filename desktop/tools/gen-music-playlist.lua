@@ -23,7 +23,6 @@ local function addpath(p) package.path = p .. "/?.lua;" .. package.path end
 
 addpath(HERE)
 addpath("/opt/desktop")
-addpath("/root")
 
 local dav = require("core.dav")
 
@@ -58,7 +57,6 @@ local function load_env(path)
 end
 
 do
-	load_env("/root/.env")
 	load_env(HERE .. "/.env")
 	load_env("/opt/desktop/.env")
 	if os.getenv("LITE_ENV_FILE") then load_env(os.getenv("LITE_ENV_FILE")) end
