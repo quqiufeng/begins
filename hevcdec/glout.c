@@ -2319,6 +2319,19 @@ static int sb_init(int n)
  */
 static int g_yflip = 1;
 
+/* 屏幕坐标（顶端为 0）→ glViewport 的 y。
+ * glViewport 的 y 是从帧缓冲低地址算起的：gbm 是 bottom-up（低地址=屏幕底），
+ * dma_heap 是 top-down（低地址=屏幕顶，见上面 uFlip 那段）。所以贴一张
+ * 「上边缘在 top、高 h」的矩形，两种目标要取不同的原点 —— 否则 dma_heap
+ * 下字幕会被贴到屏幕顶部（几何被镜像了，位置没跟着镜像）。
+ */
+static int fb_y(int top, int h)
+{
+	if (g_yflip < 0)
+		return top;
+	return (int)g.vh - top - h;
+}
+
 static void flip_apply(GLuint p)
 {
 	GLint l = glGetUniformLocation(p, "uFlip");
@@ -2357,6 +2370,12 @@ static void osd_draw(void)
 		g.prog_osd = mk_prog(VS, FS_OSD);
 		if (!g.prog_osd)
 			return;
+	}
+	/* 纹理必须单独建：prog_osd 是 sub_draw 和这里共用的，字幕先出过一句
+	 * 就已经把它创建好了 —— 那时候 tex_osd 还从来没生成过，glBindTexture(0)
+	 * 采样默认纹理是纯黑 alpha=1，屏幕上就只剩一条不透明的黑条，字没了。
+	 */
+	if (!g.tex_osd) {
 		glGenTextures(1, &g.tex_osd);
 		glActiveTexture(GL_TEXTURE0);
 		glBindTexture(GL_TEXTURE_2D, g.tex_osd);
@@ -2394,7 +2413,8 @@ static void osd_draw(void)
 	m = (int)(40.0 * k);
 	qx = (unsigned)m;
 	qy = (unsigned)m;
-	glViewport((int)qx, (int)qy, qw, qh);
+	/* qy 是「离屏幕底边多少」：底条贴底，跟字幕同一套换算 */
+	glViewport((int)qx, fb_y((int)g.vh - (int)qy - (int)qh, (int)qh), qw, qh);
 	glUseProgram(g.prog_osd);
 	flip_apply(g.prog_osd);
 	glActiveTexture(GL_TEXTURE0);
@@ -2483,7 +2503,7 @@ static void sub_draw(void)
 	if (g.sub_dbg && g.sub_dbg_n++ < 4)
 		printf("GLOUTSUB2: dst %d,%d %ux%u (dxy=%d,%d dWH=%ux%u sw=%u sh=%u)\n",
 		       qx, qy_top, qw, qh, g.dx, g.dy, g.dW, g.dH, g.sw, g.sh);
-	glViewport(qx, (int)g.vh - qy_top - (int)qh, (int)qw, (int)qh);
+	glViewport(qx, fb_y(qy_top, (int)qh), (int)qw, (int)qh);
 	glUseProgram(g.prog_osd);
 	flip_apply(g.prog_osd);
 	glActiveTexture(GL_TEXTURE0);
