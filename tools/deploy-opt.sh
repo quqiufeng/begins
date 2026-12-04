@@ -6,6 +6,10 @@
 #   tools/deploy-opt.sh --check         # 只比对，不动盒子
 #   tools/deploy-opt.sh --verify-only   # 只跑健康检查
 #   tools/deploy-opt.sh --host root@IP  # 换目标（默认 root@192.168.1.123）
+#   tools/deploy-opt.sh --bootstrap --host root@IP
+#                                       # 只推「lite 上岗三件套」：/root/shot.sh、
+#                                       # /opt/drm/grabplane-aarch64、/opt/lite/ws/AGENTS.md
+#                                       # 给同款盒子补自举，不碰它的 desktop/player
 #
 # 设计：
 #   - 仓库是唯一源头；盒上当前的版本已回收进仓库，重复跑应当 0 变更。
@@ -15,10 +19,12 @@ set -u
 
 HOST=root@192.168.1.123
 MODE=deploy
+BOOT=0
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--check) MODE=check ;;
 	--verify-only) MODE=verify ;;
+	--bootstrap) BOOT=1 ;;
 	--host) shift; HOST=$1 ;;
 	-h|--help) sed -n '2,15p' "$0"; exit 0 ;;
 	*) echo "未知参数: $1" >&2; exit 2 ;;
@@ -82,6 +88,15 @@ desktop/ui/                                     /opt/desktop/ui/                
 desktop/util/                                   /opt/desktop/util/                               644
 desktop/ffi/                                    /opt/desktop/ffi/                                644
 keybord/                                        /opt/keybord/                                    644
+
+# lite 上岗自举：盒子自己不会从网上捞这些，光有 /opt 下的桌面还不够。
+#   shot.sh  —— 截图入口（desktop 代拍 / grabplane 抓主平面两档），用户第一句
+#                「截个图看看」就走它，缺了 lite 只能干瞪眼。
+#   AGENTS.md —— lite 的工作区说明书（盒子型号/坑/命令/结论）。推到 /opt/lite/ws
+#                后 `lite` 一起来就带着上下文，不用人手喂 —— 这就是新盒子「刷完
+#                系统、装好 lite、直接上岗」的那一块。
+tools/shot.sh                                   /root/shot.sh                                    755
+docs/x98h-AGENTS.md                             /opt/lite/ws/AGENTS.md                           644
 "
 
 # 把 MANIFEST 展开成 "本地:远端:权限" 三列，一行一个文件。
@@ -105,6 +120,13 @@ deploy() {
 	echo "== 推送 -> $HOST =="
 	LIST=$(mktemp)
 	build_list > "$LIST"
+	# --bootstrap：只留自举三件套。同款盒子（121 这种）桌面/播放器有自己一套，
+	# 整份清单拍上去等于覆盖别人的现场，所以给一条只补自举的路。
+	if [ "$BOOT" = 1 ]; then
+		BL=$(mktemp)
+		awk -v p=" /root/shot.sh /opt/lite/ws/AGENTS.md " 'index(p, " " $2 " ")' "$LIST" > "$BL"
+		mv "$BL" "$LIST"
+	fi
 	# 远端 md5 一次取回：一百多个文件逐个 ssh 要几分钟（每次 ~0.4s 建连），
 	# 一条连接里 while read 全量算完。注意不能加 -n（会把 stdin 吞掉）。
 	RMAP=$(mktemp)
@@ -142,7 +164,49 @@ deploy() {
 	done < "$LIST"
 	rm -f "$LIST" "$RMAP"
 	echo "  变更 $CHANGED 个文件"
-	[ "$MODE" = deploy ] && ensure_units
+	ensure_grabplane
+	[ "$MODE" = deploy ] && [ "$BOOT" = 0 ] && ensure_units
+}
+
+# grabplane —— shot.sh 的第 2 档（没人出图时抓主平面）。它是 aarch64 ELF，仓库
+# 里不放二进制（.gitignore 也不许），现场交叉编译再推：同样的源 + 同样的
+# `-static -O2` 编出来与盒上原有那份逐字节一致（md5 6ba8d52c…），所以产物泄了
+# 也不会引入漂移。源或编译器比产物新才重编，日常跑一遍是 0 变更。
+GRAB_SRC=tools/chrome3/grabplane.c
+GRAB_BIN=build/grabplane-aarch64
+ensure_grabplane() {
+	[ -f "$ROOT/$GRAB_SRC" ] || return 0
+	if ! command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+		echo "  跳过 grabplane（本机没有 aarch64-linux-gnu-gcc，盒上那份不动）"
+		return 0
+	fi
+	if [ ! -x "$ROOT/$GRAB_BIN" ] || [ "$ROOT/$GRAB_SRC" -nt "$ROOT/$GRAB_BIN" ]; then
+		mkdir -p "$ROOT/build"
+		if ! aarch64-linux-gnu-gcc -static -O2 -o "$ROOT/$GRAB_BIN" "$ROOT/$GRAB_SRC"; then
+			echo "  失败 grabplane 交叉编译"
+			return 1
+		fi
+		echo "  编译 $GRAB_BIN（$(wc -c < "$ROOT/$GRAB_BIN") B）"
+	fi
+	lmd5=$(md5sum "$ROOT/$GRAB_BIN" | cut -d' ' -f1)
+	rmd5=$(ssh -n "$HOST" 'md5sum /opt/drm/grabplane-aarch64 2>/dev/null' | cut -d' ' -f1)
+	if [ "$lmd5" = "$rmd5" ]; then
+		echo "  一致  /opt/drm/grabplane-aarch64"
+		return 0
+	fi
+	if [ "$MODE" = check ]; then
+		echo "  待推  /opt/drm/grabplane-aarch64  (${rmd5:-无} -> $lmd5)"
+		return 0
+	fi
+	if ssh -n "$HOST" 'mkdir -p /opt/drm' &&
+		scp -q "$ROOT/$GRAB_BIN" "$HOST:/opt/drm/grabplane-aarch64.tmp" &&
+		ssh -n "$HOST" 'chmod 755 /opt/drm/grabplane-aarch64.tmp && mv -f /opt/drm/grabplane-aarch64.tmp /opt/drm/grabplane-aarch64'; then
+		echo "  更新  /opt/drm/grabplane-aarch64  (${rmd5:-无} -> $lmd5)"
+		CHANGED=$((CHANGED + 1))
+	else
+		echo "  失败  /opt/drm/grabplane-aarch64"
+		FAILED=$((FAILED + 1))
+	fi
 }
 
 # 单元落地后收尾：改了文件必须 daemon-reload 才生效，新盒子还得 enable 才不会
@@ -253,12 +317,49 @@ verify() {
 		echo "$lnk" | sed 's/^/        /'
 		bad=$((bad + 1))
 	fi
+	# 5) lite 上岗自举三件套：截图入口、抓主平面后端、工作区说明书。
+	#    新盒子「刷完系统 + 装好 lite 就干活」全押在这三样上，缺一个都得上手补。
+	verify_bootstrap
 	echo "  健康检查：$( [ $bad -eq 0 ] && echo 通过 || echo "$bad 项异常" )"
 	return $bad
 }
 
+verify_bootstrap() {
+	for f in /root/shot.sh; do
+		if ssh -n "$HOST" "[ -x $f ]"; then
+			echo "  shot.sh    $f 可执行"
+		else
+			echo "  失败 shot.sh  $f 缺失或不可执行（截图只能手工敲 grabplane）"
+			bad=$((bad + 1))
+		fi
+	done
+	if ssh -n "$HOST" '[ -x /opt/drm/grabplane-aarch64 ]'; then
+		echo "  grabplane  /opt/drm/grabplane-aarch64 可执行"
+	else
+		echo "  失败 grabplane  /opt/drm/grabplane-aarch64 缺失（shot.sh 第 2 档不可用，"
+		echo "        121 曾经就没有这份；盒子同款也请跑一遍 tools/deploy-opt.sh --host）"
+		bad=$((bad + 1))
+	fi
+	if ssh -n "$HOST" '[ -s /opt/lite/ws/AGENTS.md ]'; then
+		md5=$(ssh -n "$HOST" 'md5sum /opt/lite/ws/AGENTS.md' | cut -d' ' -f1)
+		echo "  AGENTS.md  /opt/lite/ws/AGENTS.md  $md5"
+	else
+		echo "  失败 AGENTS.md  /opt/lite/ws/AGENTS.md 缺失（lite 起来没有上下文，等于新手）"
+		bad=$((bad + 1))
+	fi
+}
+
 [ "$MODE" = verify ] || deploy
-verify
-rc=$?
+if [ "$BOOT" = 1 ]; then
+	# 同款盒子只跑了自举三件套，就别拿 123 的全套服务/播放器约定去判它异常。
+	echo "== 校验 $HOST（lite 上岗自举）=="
+	bad=0
+	verify_bootstrap
+	echo "  健康检查：$( [ $bad -eq 0 ] && echo 通过 || echo "$bad 项异常" )"
+	rc=$bad
+else
+	verify
+	rc=$?
+fi
 [ "$MODE" = check ] && exit 0
 exit $rc
