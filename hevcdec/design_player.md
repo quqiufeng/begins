@@ -1119,6 +1119,10 @@ e2e（`FPS=30`、4K 源 `k4.265`）：**21.1 → 25.8 fps**；1080p60 源同理�
 4. 源比例与屏比例天然一致（target 就是屏的整数分之一），所以自动模式下
    不会再退回整屏；`PAR` 非 1 时内容框对不上 pass1 尺寸，仍走 pass2 + FBO 兜底。
    `DPUAUTO=0` 可整体退回老行为（整屏 target，GL 自己放大）。
+5. **能不能缩放由内核说了算**：target 定下来后先做一次 `ATOMIC_TEST_ONLY`
+   提交（src=target、dst=整屏），过就放大、不过（-ERANGE，如 H616 DE33 的
+   `scaler_mask=0`）就退回整屏 —— 一份二进制，运行期判断，脚本不再按 SoC
+   名字猜。结论存 `g.up_ok`，换片重算时沿用。
 
 比例一律按**显示宽高比**算，不是容器宽高比：`spscolor.c` 顺手把 VUI 的
 `aspect_ratio_info` 解析出来（idc 1..16 查表 + `Ext_SAR` 取显式分子分母），
