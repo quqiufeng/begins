@@ -108,6 +108,35 @@ HW_ARGS=""
 [ "$HW_DEC" = 1 ] && [ -n "$MEDIA_DEV" ] &&
 	HW_ARGS="-hwaccel v4l2request -hwaccel_device $MEDIA_DEV"
 export HW_ARGS
+# ── 一次探测，全员共享 ────────────────────────────────────────────
+# 每次 `ffmpeg -i 片源` 都是一次完整 HTTP 打开 + find_stream_info。以前
+# codec/帧率/码率/音轨/时长各问一次 ffprobe，等于起播前把同一件事做五遍：
+# 121 上实测单次 0.6s（系统 ffmpeg 是动态链接的，光加载 47MB 共享库就
+# 0.58s；静态的 /opt/ffmpeg-hw/ffmpeg 只要 14ms），五次就是 3s 白等，
+# 首帧要 8s 才出来。现在只跑一次，把 stderr 原文留在 $PTXT 里，后面
+# 各函数都从这份文本 sed 出来，格式一换（-f mpegts 重试）才重跑。
+PTXT_A=""; PTXT_A_OK=0	# 自动探测的 stderr
+PTXT_T=""; PTXT_T_OK=0	# 带 -f mpegts 重试的 stderr
+probe_text() {	# probe_text [额外输入格式]；回显整段 stderr（同格式只跑一次）
+	case "${1:-}" in
+	"")
+		if [ "$PTXT_A_OK" = 0 ]; then
+			PTXT_A_OK=1
+			# shellcheck disable=SC2086
+			PTXT_A=$("$FFMPEG" -hide_banner -nostdin ${HTTP_OPT:-} \
+				-i "${SRC:-}" 2>&1 </dev/null)
+		fi
+		printf '%s\n' "$PTXT_A" ;;
+	*)
+		if [ "$PTXT_T_OK" = 0 ]; then
+			PTXT_T_OK=1
+			# shellcheck disable=SC2086
+			PTXT_T=$("$FFMPEG" -hide_banner -nostdin $1 ${HTTP_OPT:-} \
+				-i "${SRC:-}" 2>&1 </dev/null)
+		fi
+		printf '%s\n' "$PTXT_T" ;;
+	esac
+}
 # ALSA 缓冲（帧数）：太大拖遥控反应，太小 4K+HDR 调色那几帧就把音频线程饿出
 # xrun（默认 8192/2048 = 170/42ms，实测一片下来几十次）。16k/4k≈340/85ms 稳得多。
 AUDIO_BUF=${AUDIO_BUF:-16384}
@@ -375,7 +404,9 @@ usage() {
 EOF
 }
 
-die() { echo "play.sh: $*" >&2; exit 1; }
+# die 前把桌面放回来：起播流程里已经提前踹了 systemctl stop（见 drm_yield_kick），
+# 后面任何一处 die（码率闸门、参数非法、探测失败）不还原就是「报个错，屏幕永久黑」。
+die() { echo "play.sh: $*" >&2; drm_restore >/dev/null 2>&1; exit 1; }
 say() { echo "play.sh: $*"; }
 
 # ── 记住「这部片所在的目录」──────────────────────────────────
@@ -508,14 +539,44 @@ done' </dev/null >/dev/null 2>&1 &
 # 桌面是被 play.sh 的调用者点「播放」叫起来的，必须先停它再起播放器；
 # desktop.service 是 KillMode=process，停主进程不会连带杀掉这条播放管道。
 DRM_YIELD_STAMP=/tmp/play.desktop.stopped
-drm_yield() {
+DRM_YIELD_KICK=0
+# 提前踹一脚：`systemctl stop desktop` 本身要 0.5~1.4s（systemd 发 TERM 后
+# 要等 SDL 那条真退干净，实测 121 上 1.4s、123 上 0.55s）。以前这一步卡在
+# spawn 之前干等，占掉起播总耗时的一大半。现在探测/字幕/音量那些活一开始
+# 就先踹，到真要上屏时只等它退完 —— 起播快 0.5~1.4s，代价只是把「停桌面」
+# 挪到这条命令一进来，参数错/码率闸门这些 die 路径由 die() 负责还原。
+drm_yield_kick() {
 	command -v systemctl >/dev/null 2>&1 || return 0
 	systemctl is-active --quiet desktop 2>/dev/null || return 0
-	if systemctl stop desktop 2>/dev/null; then
-		: > "$DRM_YIELD_STAMP"
-		say "桌面已暂停：DRM master 让给播放器（播完自动回来）"
-		sleep 0.3       # 等它真正 drop master，不然还是 -EBUSY
+	systemctl stop --no-block desktop 2>/dev/null || return 0
+	DRM_YIELD_KICK=1
+	say "桌面暂停中（先踹一脚，跟探测并行）"
+	return 0
+}
+drm_yield() {
+	command -v systemctl >/dev/null 2>&1 || return 0
+	if [ "$DRM_YIELD_KICK" != 1 ]; then
+		systemctl is-active --quiet desktop 2>/dev/null || return 0
+		if systemctl stop desktop 2>/dev/null; then
+			: > "$DRM_YIELD_STAMP"
+			say "桌面已暂停：DRM master 让给播放器（播完自动回来）"
+			sleep 0.3       # 等它真正 drop master，不然还是 -EBUSY
+		fi
+		return 0
 	fi
+	# 踹过：等它退干净（最多 5s，退不掉就再同步停一次兜底）
+	_i=0
+	while [ "$_i" -lt 100 ]; do
+		systemctl is-active --quiet desktop 2>/dev/null || break
+		_i=$((_i + 1)); sleep 0.05
+	done
+	if systemctl is-active --quiet desktop 2>/dev/null; then
+		systemctl stop desktop 2>/dev/null
+		sleep 0.3
+	fi
+	: > "$DRM_YIELD_STAMP"
+	say "桌面已暂停：DRM master 让给播放器（播完自动回来）"
+	sleep 0.15      # drop master 到下一次 open 之间留一点缝
 	return 0
 }
 
@@ -763,29 +824,46 @@ do_play() {
 		;;
 	esac
 
-	# 探测一次视频流（codec + 宽高）。$1 是额外交给 ffprobe 的输入格式。
+	# 探测/字幕/音量这些活干之前先踹桌面：stop desktop 那 0.5~1.4s 就
+	# 藏在这里面了（-n 只验片源，不碰屏也不停桌面）。
+	[ "${DRYRUN:-0}" = 1 ] || drm_yield_kick
+
+	# 探测一次视频流（codec + 宽高）。$1 是额外输入格式（-f mpegts）。
 	# 空输出 = 没有任何 demuxer 认领这个片源。
+	vline_of() {	# 第一条 Video: 行
+		probe_text "${1:-}" | grep -m1 'Stream #.*: Video:'
+	}
 	probe_video() {
-		# shellcheck disable=SC2086
-		ffprobe -v error $1 $HTTP_OPT -select_streams v:0 \
-			-show_entries stream=codec_name,width,height \
-			-of csv=p=0 "$SRC" 2>/dev/null | head -n 1
+		_l=$(vline_of "${1:-}")
+		[ -n "$_l" ] || return 0
+		_c=$(printf '%s\n' "$_l" | sed -n 's/.*Video: \([A-Za-z0-9_]*\).*/\1/p')
+		[ -n "$_c" ] || return 0
+		_wh=$(printf '%s\n' "$_l" |
+			sed -n 's/.*, \([0-9]\{2,\}\)x\([0-9]\{2,\}\).*/\1 \2/p')
+		if [ -n "$_wh" ]; then
+			printf '%s,%s\n' "$_c" "$(echo $_wh | tr ' ' ',')"
+		else
+			printf '%s\n' "$_c"
+		fi
 	}
 
 	# 总码率（bps）。探不到（裸流/直播流没有 Duration）就是空串。
+	# ffmpeg -i 的表头就是 "Duration: …, bitrate: 4842 kb/s"，不必再问一遍。
 	probe_bitrate() {
-		# shellcheck disable=SC2086
-		ffprobe -v error $IN_FMT $HTTP_OPT -show_entries format=bit_rate \
-			-of csv=p=0 "$SRC" 2>/dev/null | head -n 1
+		_b=$(probe_text "${IN_FMT:-}" |
+			sed -n 's/.*Duration: .*bitrate: *\([0-9]\+\) kb\/s.*/\1/p' |
+			head -n 1)
+		case "$_b" in ''|*[!0-9]*) return 1 ;; esac
+		echo $((_b * 1000))
 	}
 
 	# 编码：驱动侧两种都能硬解（meson-vdec 的 sm1/g12 表里 HEVC 和 H.264
 	# 都在，固件 g12a_h264.bin 也在盒子上），但**裸流格式必须对得上**：
 	# `-f hevc` 喂 H.264 会让 ffmpeg 直接 "Could not write header"，管道
-	# 空着就是黑屏 + FAIL stream 空。所以先问 ffprobe 一句，再定 -f。
+	# 空着就是黑屏 + FAIL stream 空。所以先问一句，再定 -f。
 	# H.264 的宽高解析不了 HEVC 那套 SPS，得由这里传给播放器。
 	VC=""; VW=""; VH=""; IN_FMT=""
-	if [ "$NAKED" = 0 ] && command -v ffprobe >/dev/null 2>&1; then
+	if [ "$NAKED" = 0 ]; then
 		_pv=$(probe_video "")
 		# 空 = 自动探测失败。NAS 上有一批 .mkv 其实是 MPEG-TS：自动探测先按
 		# 扩展名试 matroska（EBML 解析失败），mpegts 探测又要求文件头就是
@@ -822,9 +900,9 @@ do_play() {
 	# 1.25 s 出现，实际内容里它在 1.0 s —— 画面每秒欠 5 帧，两分钟就差
 	# 十秒，听感就是"音频没同步画面"。所以片源自己报多少就是多少，
 	# 调用方（桌面/遥控器）不用猜，显式给了 FPS 就以它为准。
-	if [ -z "$FPS" ] && [ "$NAKED" = 0 ] && command -v ffprobe >/dev/null 2>&1; then
-		_rf=$(ffprobe -v error $IN_FMT $HTTP_OPT -select_streams v:0 \
-			-show_entries stream=r_frame_rate -of csv=p=0 "$SRC" 2>/dev/null | head -n 1)
+	if [ -z "$FPS" ] && [ "$NAKED" = 0 ]; then
+		_rf=$(vline_of "${IN_FMT:-}" |
+			sed -n 's/.*, \([0-9.]*\) fps.*/\1/p' | head -n 1)
 		case "$_rf" in
 		*/1) _rf=${_rf%/1} ;;
 		*/*) _rf=$(awk -v r="$_rf" 'BEGIN{split(r,a,"/"); if (a[2] > 0) printf "%.3f", a[1]/a[2]}') ;;
@@ -839,7 +917,7 @@ do_play() {
 	# 这一条是为了把「卡顿」翻译成人话。同样的片子：1080p 3Mbps 顺，4K
 	# remux 15~80Mbps 就每几秒停一次 —— 播放器不报错，只是等数据，屏幕
 	# 上看就是顿。与其让人对着画面猜，不如起播前直接说「先下载」。
-	if [ "$NAKED" = 0 ] && command -v ffprobe >/dev/null 2>&1; then
+	if [ "$NAKED" = 0 ]; then
 		case "$SRC" in
 		http://*|https://*)
 			if [ "${FORCE_PLAY:-0}" = 1 ]; then
@@ -1226,19 +1304,18 @@ do_play() {
 	AF=""; AFIFO_USE=""
 	if [ "$AUDIO" = 1 ] && [ "$NAKED" = 0 ]; then
 		_ha=0; _ac=""
-		if command -v ffprobe >/dev/null 2>&1; then
-			# shellcheck disable=SC2086
-			_a=$(ffprobe -v error $IN_FMT $HTTP_OPT -select_streams a:0 \
-				-show_entries stream=index,codec_name \
-				-of csv=p=0 "$SRC" 2>/dev/null)
+		# 从同一份探测文本里抠（见 probe_text）：唯一一次失败要重跑才会
+		# 变"没音轨"，所以总探测文本为空才算真失败。
+		if [ -n "$(probe_text "${IN_FMT:-}")" ]; then
+			_a=$(probe_text "${IN_FMT:-}" |
+				sed -n 's/^[[:space:]]*Stream #\([0-9]*\):\([0-9]*\).*Audio: \([A-Za-z0-9_]*\).*/\2,\3/p' |
+				head -n 1)
 			case "$_a" in
 			"")
-				# 探测为空=失败（WebDAV 抖动、401、超时），不是"没音轨"。
-				# 之前这里当成无音轨：fifo 建都不建，播放器 aout 退回默认
-				# /tmp/play.afifo 打不开 → 整片静音，日志只剩一行"打不开"。
-				# 有音轨的片子被探测抖动判成静音，才是"现在播放没声音"的真凶。
-				_ha=1
-				say "音轨探测失败，按有音轨处理（出声优先）"
+				# 文本拿到了但没有 Audio: 行 —— 片源真的只有画面（很多
+				# 录屏/无声片就是），fifo 建了也没人写，播放器 aout 会空转。
+				_ha=0
+				say "音轨：片源没有音频流（静音播放）"
 				;;
 			*) _ha=1; _ac=${_a#*,} ;;   # "1,aac" -> aac
 			esac
@@ -1840,8 +1917,7 @@ dur_secs() {
 # 写的 shim（只认 codec,w,h / r_frame_rate），不给 duration。
 probe_dur() {
 	[ -n "${SRC:-}" ] || { echo 0; return 0; }
-	# shellcheck disable=SC2086
-	_d=$("$FFMPEG" -hide_banner -nostdin ${IN_FMT:-} ${HTTP_OPT:-} -i "$SRC" 2>&1 \
+	_d=$(probe_text "${IN_FMT:-}" \
 		| sed -n 's/.*Duration: *\([0-9][0-9]*\):\([0-9][0-9]*\):\([0-9][0-9]*\).*/\1 \2 \3/p' \
 		| head -n 1)
 	case "$_d" in '') echo 0; return 0 ;; esac
