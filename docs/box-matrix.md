@@ -59,12 +59,37 @@
 | request / stateless | stateful，OUTPUT 只注册整帧 `'H264'`/`'HEVC'` | stateless，`supports_requests=true`，要 `H264_SLICE`/`HEVC_SLICE` |
 | `/dev/media*` | **无** | `/dev/media1`（`driver cedrus`） |
 | 系统 ffmpeg | 7.1.5 Debian，`-hwaccels` **无** `v4l2request` | `/opt/ffmpeg-hw/ffmpeg`，**有** `v4l2request` |
+| 静态 ffmpeg（`/opt/ffmpeg-hw/ffmpeg`） | **必须装**（同 123 那份，21MB 静态，md5 `df8af37a1bfbec05f0b0d6b27d2671e4`） | 有 |
 | 解码归属 | **播放器自解**（meson 是 stateful，直接喂 AU 即可） | 进程内 libavcodec `v4l2request`（stateless 控制交给 ffmpeg） |
 | 上屏 | `vout.c` 直投 plane | dmabuf → EGLImage → FBO → `present_atomic`（GPU 缩到 1440p） |
 | 实测 4K | H.264 e2e 22.75fps（片源 24） | H.264 23.5fps 满帧 / Main10 45fps |
 | USB 声卡（DUNU DTC 480 等 UAC） | 内置 `CONFIG_SND_USB_AUDIO=y`（2026-12-04 重编，见 §2.1），`lsmod` 里看不到、开机即用 | 内置 `=y`（`/opt/ffmpeg-hw` 那版内核里就有） |
 
 两盒推的是**同一个二进制**；差异全部由运行期探测决定，不靠部署时挑版本。
+
+### 2.0 起播速度：为什么 121 曾经比 123 慢一倍（已修）
+
+现象：同样的片子、同一份 `play.sh`，121 起播要 ~8s 才见首帧，123 只要 ~3s。
+
+根因不在解码，在**盒上那份 ffmpeg 是不是静态的**：
+
+| | 启动耗时（`ffmpeg -version`，实测） |
+|---|---|
+| `/usr/bin/ffmpeg`（Debian 7.1.5，动态链接 47MB 共享库） | 121 **582ms** / 123 1020ms |
+| `/opt/ffmpeg-hw/ffmpeg`（chewitt v4l2request 静态，21MB） | 121 **14ms** |
+
+`play.sh` 起播前要问 codec / 帧率 / 码率 / 音轨 / 时长共 5 次 `ffmpeg -i`，每次都是一次完整
+HTTP 打开 + `find_stream_info`：121 上没装静态 ffmpeg，5×0.6s ≈ 3s 纯等待；123 有，5×0.06s。
+两处一起修：
+
+1. **静态 ffmpeg 两盒都装**（`/opt/ffmpeg-hw/ffmpeg` + `/usr/local/bin/ffmpeg` 软链）；
+2. **只探一次**：`play.sh:probe_text()` 跑一次 `ffmpeg -i`，把 stderr 原文缓存进 `$PTXT_A`，
+   codec/帧率/码率/音轨/时长全从那一段 sed 出来（`-f mpegts` 重试另存 `$PTXT_T`）；
+3. **停桌面提前踹**：`drm_yield_kick()` 在探测之前就 `systemctl stop --no-block desktop`，
+   桌面 SDL 收尾那 0.5~1.7s 和探测/字幕并行（`die()` 里补 `drm_restore`，报错不会留下黑屏）。
+
+实测（NAS 1080p HEVC，`硅谷S01E04.mkv`，从按键到首帧上屏）：121 **8.0s → 3.4s**，
+123 3.5s → 4.4s 这个量级（RAW 链路要等 ffmpeg 硬解器起来），两盒现在是同一档。
 
 ### 2.1 音频：121 的 USB 小尾巴为什么没声音（已修，驱动内置 `=y`）
 
