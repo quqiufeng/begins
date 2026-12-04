@@ -62,8 +62,42 @@
 | 解码归属 | **播放器自解**（meson 是 stateful，直接喂 AU 即可） | 进程内 libavcodec `v4l2request`（stateless 控制交给 ffmpeg） |
 | 上屏 | `vout.c` 直投 plane | dmabuf → EGLImage → FBO → `present_atomic`（GPU 缩到 1440p） |
 | 实测 4K | H.264 e2e 22.75fps（片源 24） | H.264 23.5fps 满帧 / Main10 45fps |
+| USB 声卡（DUNU DTC 480 等 UAC） | 需模块 `snd-usb-audio`（裁剪配置默认没开，已补，见 §2.1） | 内置 `=y`（`/opt/ffmpeg-hw` 那版内核里就有） |
 
 两盒推的是**同一个二进制**；差异全部由运行期探测决定，不靠部署时挑版本。
+
+### 2.1 音频：121 的 USB 小尾巴为什么没声音（已修）
+
+现象：HDMI 投电视有声音，插 DUNU DTC 480（`2fc6:f0e3` Comtrue）却一声没有，`lsusb` 认得设备、`aplay -l` 里却只有 `card0 X96MAX`。
+
+根因：`7.2.12-x96-trim` 的裁剪配置里 `# CONFIG_SND_USB_AUDIO is not set`（USB 小尾巴是 UAC 声卡，没这个驱动就只会被 `hid-generic` 认成一个 HID，`/proc/asound` 里连卡都不出现）。`CONFIG_SND_USB=y` 只是 USB 音频的公共底座，不含 UAC 驱动。
+
+修法（不重编内核，只补三个模块；vermagic 与现役内核逐字节一致）：
+
+```sh
+# 1) 拿本机内核自己的配置当底座（.config 与盒子 /proc/config.gz 完全一致）
+zcat /proc/config.gz > box.config
+sed -i 's/^# CONFIG_SND_USB_AUDIO is not set$/CONFIG_SND_USB_AUDIO=m/' box.config
+# olddefconfig 会自动 select 出 SND_HWDEP=m / SND_RAWMIDI=m /
+# SND_USB_AUDIO_USE_MEDIA_CONTROLLER=y（本仓 config-7.2.12-x96-trim 已是这版）
+make O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig modules_prepare -j6
+make O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- KBUILD_MODPOST_WARN=1 \
+     sound/core/ sound/usb/ -j6
+make O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- KBUILD_MODPOST_WARN=1 \
+     sound/core/snd-hwdep.ko sound/core/snd-rawmidi.ko \
+     sound/usb/snd-usb-audio.ko sound/usb/snd-usbmidi-lib.ko -j6
+# 2) 装到盒子（4 个 .ko，共 ~750KB），depmod 后即插即用
+scp out/sound/core/*.ko out/sound/usb/*.ko root@<box>:/tmp/
+ssh root@<box> 'K=$(uname -r); D=/lib/modules/$K/kernel/sound; mkdir -p $D/core $D/usb;
+  cp /tmp/snd-hwdep.ko /tmp/snd-rawmidi.ko $D/core/; cp /tmp/snd-usb-audio.ko /tmp/snd-usbmidi-lib.ko $D/usb/;
+  depmod -a; modprobe snd-usb-audio'
+```
+
+- `KBUILD_MODPOST_WARN=1` 必需：只做子目录构建时没有全量 `Module.symvers`，modpost 会把 `kfree`/`snd_pcm_new` 之类当成"未导出"报错；符号实际由 vmlinux 导出，insmod 时正常解析。**不能**用它编出真正缺符号的模块——加载时会 `Unknown symbol`。
+- `CONFIG_MODVERSIONS` 关闭，所以只校验 `vermagic`：`7.2.12-x96-trim SMP preempt mod_unload aarch64`，本机构建产出的与盒子现役内核一致（同一份配置 + 同一个 gcc 13.3.0）。
+- 热插即生效：盒子 `depmod` 后 UAC 的 modalias 能自动 `modprobe`，`rmmod` 后重新 `authorized=1` 实测会自动装回；另外写了 `/etc/modules-load.d/snd-usb-audio.conf` 兜底。
+- 加载后 `card1 [D480] DTC 480` 出现；`play.sh` 的音频选择器本来就按 `/proc/asound/card*/usbid` **优先 USB 卡**，所以不用改播放器，插上就自动走小尾巴（想回 HDMI：`audio-dev.sh set HDMI` 或 `AUDIO_PREFER_USB=0`）。
+- 小尾巴的 PCM 硬件音量可能是压着的，`play.sh` 的 `_mixer_open` 起播前会推到 100% + 解静音。
 
 ## 3. 一份源码里的三处运行期判定
 

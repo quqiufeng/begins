@@ -978,7 +978,7 @@ CONFIG_DEBUG_INFO_NONE=y
 
 # --- USB 声卡：先关，需要再开 ---
 # CONFIG_SND_USB_6FIRE is not set
-# CONFIG_SND_USB_AUDIO is not set
+CONFIG_SND_USB_AUDIO=m
 # CONFIG_SND_USB_CAIAQ is not set
 # CONFIG_SND_USB_HIFACE is not set
 # CONFIG_SND_USB_LINE6 is not set
