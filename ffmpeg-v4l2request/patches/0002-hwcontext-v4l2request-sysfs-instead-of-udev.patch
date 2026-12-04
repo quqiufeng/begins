@@ -1,0 +1,210 @@
+diff --git a/libavutil/hwcontext_v4l2request.c b/libavutil/hwcontext_v4l2request.c
+index f433f1e..5561c98 100644
+--- a/libavutil/hwcontext_v4l2request.c
++++ b/libavutil/hwcontext_v4l2request.c
+@@ -26,7 +26,8 @@
+ #include <unistd.h>
+ 
+ #include <drm_fourcc.h>
+-#include <libudev.h>
++#include <dirent.h>
++#include <sys/sysmacros.h>
+ 
+ #include "avassert.h"
+ #include "hwcontext_drm.h"
+@@ -493,8 +494,44 @@ fail:
+     return ret;
+ }
+ 
++static int v4l2request_devnode_for(dev_t devnum, char *out, size_t outlen)
++{
++    DIR *d = opendir("/sys/class/video4linux");
++    struct dirent *de;
++    int found = 0;
++
++    if (!d)
++        return AVERROR(errno);
++
++    while ((de = readdir(d))) {
++        char path[256], buf[64];
++        unsigned maj, min;
++        FILE *f;
++
++        if (de->d_name[0] == '.')
++            continue;
++        snprintf(path, sizeof(path), "/sys/class/video4linux/%s/dev", de->d_name);
++        f = fopen(path, "r");
++        if (!f)
++            continue;
++        if (!fgets(buf, sizeof(buf), f)) {
++            fclose(f);
++            continue;
++        }
++        fclose(f);
++        if (sscanf(buf, "%u:%u", &maj, &min) != 2)
++            continue;
++        if (makedev(maj, min) == devnum) {
++            snprintf(out, outlen, "/dev/%s", de->d_name);
++            found = 1;
++            break;
++        }
++    }
++    closedir(d);
++    return found ? 0 : AVERROR(ENOENT);
++}
++
+ static int v4l2request_probe_video_devices(AVHWFramesContext *hwfc,
+-                                           struct udev *udev,
+                                            uint32_t pixelformat,
+                                            uint32_t buffersize)
+ {
+@@ -503,8 +540,7 @@ static int v4l2request_probe_video_devices(AVHWFramesContext *hwfc,
+     struct media_device_info device_info;
+     struct media_v2_topology topology = {0};
+     struct media_v2_interface *interfaces;
+-    struct udev_device *device;
+-    const char *path;
++    char path[128];
+     dev_t devnum;
+     int ret;
+ 
+@@ -539,14 +575,10 @@ static int v4l2request_probe_video_devices(AVHWFramesContext *hwfc,
+             continue;
+ 
+         devnum = makedev(interfaces[i].devnode.major, interfaces[i].devnode.minor);
+-        device = udev_device_new_from_devnum(udev, 'c', devnum);
+-        if (!device)
++        if (v4l2request_devnode_for(devnum, path, sizeof(path)) < 0)
+             continue;
+ 
+-        path = udev_device_get_devnode(device);
+-        if (path)
+-            ret = v4l2request_probe_video_device(hwfc, path, pixelformat, buffersize);
+-        udev_device_unref(device);
++        ret = v4l2request_probe_video_device(hwfc, path, pixelformat, buffersize);
+ 
+         // Stop when we have found a capable video device
+         if (!ret) {
+@@ -567,19 +599,14 @@ fail:
+ }
+ 
+ static int v4l2request_probe_media_device(AVHWFramesContext *hwfc,
+-                                          struct udev_device *device,
++                                          const char *path,
+                                           uint32_t pixelformat,
+                                           uint32_t buffersize)
+ {
+     AVV4L2RequestFramesContext *fctx = hwfc->hwctx;
+     AVV4L2RequestFramesContextInternal *fctxi = fctx->internal;
+-    const char *path;
+     int ret;
+ 
+-    path = udev_device_get_devnode(device);
+-    if (!path)
+-        return AVERROR(ENODEV);
+-
+     // Open enumerated media device
+     fctxi->media_fd = open(path, O_RDWR);
+     if (fctxi->media_fd < 0) {
+@@ -590,8 +617,7 @@ static int v4l2request_probe_media_device(AVHWFramesContext *hwfc,
+     }
+ 
+     // Probe video devices of current media device
+-    ret = v4l2request_probe_video_devices(hwfc, udev_device_get_udev(device),
+-                                          pixelformat, buffersize);
++    ret = v4l2request_probe_video_devices(hwfc, pixelformat, buffersize);
+ 
+     // Cleanup when no capable video device was found
+     if (ret < 0) {
+@@ -603,52 +629,45 @@ static int v4l2request_probe_media_device(AVHWFramesContext *hwfc,
+ }
+ 
+ static int v4l2request_probe_media_devices(AVHWFramesContext *hwfc,
+-                                           struct udev *udev,
+                                            uint32_t pixelformat,
+                                            uint32_t buffersize)
+ {
+-    struct udev_enumerate *enumerate;
+-    struct udev_list_entry *devices;
+-    struct udev_list_entry *entry;
+-    struct udev_device *device;
+-    int ret;
+-
+-    enumerate = udev_enumerate_new(udev);
+-    if (!enumerate)
+-        return AVERROR(ENOMEM);
++    DIR *d = opendir("/sys/class/media");
++    struct dirent *de;
++    int ret = AVERROR(ENOENT), any = 0;
++    int from_sysfs = d != NULL;
++
++    /* Some kernels (e.g. Allwinner 7.2) ship no /sys/class/media: scan /dev. */
++    if (!d)
++        d = opendir("/dev");
++    if (!d)
++        return AVERROR(errno);
+ 
+-    udev_enumerate_add_match_subsystem(enumerate, "media");
+-    udev_enumerate_scan_devices(enumerate);
+-    devices = udev_enumerate_get_list_entry(enumerate);
++    while ((de = readdir(d))) {
++        char path[132];
+ 
+-    ret = AVERROR(ENOENT);
+-    udev_list_entry_foreach(entry, devices) {
+-        const char *path = udev_list_entry_get_name(entry);
+-        if (!path)
++        if (de->d_name[0] == '.')
+             continue;
+-
+-        device = udev_device_new_from_syspath(udev, path);
+-        if (!device)
++        if (strncmp(de->d_name, "media", 5))
+             continue;
+ 
+-        // Probe media device for a capable video device
+-        ret = v4l2request_probe_media_device(hwfc, device, pixelformat, buffersize);
+-        udev_device_unref(device);
+-
+-        // Stop when we have found a capable media and video device
++        if (!from_sysfs && strncmp(de->d_name, "media", 5))
++            continue;
++        snprintf(path, sizeof(path), "/dev/%s", de->d_name);
++        any = 1;
++        ret = v4l2request_probe_media_device(hwfc, path, pixelformat, buffersize);
+         if (!ret)
+             break;
+     }
++    closedir(d);
+ 
+-    udev_enumerate_unref(enumerate);
+-    return ret;
++    return any ? ret : AVERROR(ENOENT);
+ }
+ 
+ static int v4l2request_open_decoder(AVHWFramesContext *hwfc)
+ {
+     AVV4L2RequestFramesContext *fctx = hwfc->hwctx;
+     uint32_t buffersize;
+-    struct udev *udev;
+     int ret;
+ 
+     // Ensure codec pixelformat is set
+@@ -657,16 +676,11 @@ static int v4l2request_open_decoder(AVHWFramesContext *hwfc)
+ 
+     // FIXME: locate a decoder using hwdevice context decoders
+ 
+-    udev = udev_new();
+-    if (!udev)
+-        return AVERROR(ENOMEM);
+-
+     buffersize = FFMAX(hwfc->width * hwfc->height * 3 / 2, 256 * 1024);
+ 
+     // Probe all media devices (auto-detection)
+-    ret = v4l2request_probe_media_devices(hwfc, udev, fctx->pixelformat, buffersize);
++    ret = v4l2request_probe_media_devices(hwfc, fctx->pixelformat, buffersize);
+ 
+-    udev_unref(udev);
+     return ret;
+ }
+ 

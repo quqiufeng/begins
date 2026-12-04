@@ -249,6 +249,10 @@ desktop/tools/direct-env.sh
 tools/deploy-opt.sh 按 MANIFEST 用 md5 比对推单文件到盒上 /opt（run.sh、direct-env.sh、play.sh…）
 keybord/            遥控底座：evdev 独占取键 → apps/<app>.lua → 各 app 的自动化口
 hevcdec/            自研 V4L2 播放器（C）与 play.sh（两盒平面模式/硬解差异见 docs/box-matrix.md）
+ffmpeg-v4l2request/
+                    编进播放器的 FFmpeg 改动存档：上游 chewitt/v4l2request-v3-rkvdec
+                    基线 85a9aeb（基于官方 8.0.git，lavc 62.23.100），2 个补丁
+                    （configure 去 libudev、hwcontext 用 sysfs 扫设备）；VERSION 机读
 reader/             阅读器（LuaJIT + MuPDF）：pdf/epub/txt/md 全屏直出
 remote/             盒子控制面（OpenResty）：8080 /api/ + 8081 手机页，把各 app 的 socket 收敛成一条 HTTP
 x98h-vfd/           前面板 6 位数码管守护（纯用户态三线串行 SM1628，只吃 /dev/gpiochip1）
