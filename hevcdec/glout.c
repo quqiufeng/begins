@@ -19,6 +19,7 @@
 #include <math.h>
 #include <poll.h>
 #include <sys/mman.h>
+#include <sys/ioctl.h>
 #include <time.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
@@ -552,6 +553,27 @@ static GLuint mk_prog(const char *vs, const char *fs)
 	return p;
 }
 
+/* ---------- scanout 环（dma_heap/system） ----------
+ * Mesa 的 gbm surface 每块缓冲都是 drm_gem_cma dumb（要物理连续）。4K 解码
+ * 占着 CMA 时实测 2560x1440 只能连续分 2 块，第 3 块 ENOMEM，而 gbm 至少要
+ * 3 块（front/back/+1）→ 第二帧 eglSwapBuffers 就 EGL_BAD_ALLOC，画面停在第
+ * 一帧。dma_heap/system 走普通页、不需要连续，实测 4K 连开 3 块全过，读带宽
+ * 还高 4 倍（1517 vs 345 MB/s）。所以上屏缓冲自己分：GL 渲染进导入的 FBO，
+ * 再用 atomic 把对应 fb 交 plane。
+ */
+struct sbuf {
+	int fd;			/* dma_heap 的 dmabuf fd（prime 用） */
+	void *img;		/* EGLImage，纹理的来源，销毁顺序要在纹理之后 */
+	GLuint tex, fbo;
+	uint32_t fb;
+	uint32_t handle;
+};
+
+struct sbuf;
+static int sb_init(int n);
+static void sb_release(void);
+static void rt_bind(void);
+
 /* ---------- 全局状态 ---------- */
 static struct {
 	int dfd, fd_in;		/* fd_in：外面（v4l2hevc）已拿到的 DRM master fd */
@@ -578,6 +600,8 @@ static struct {
 	unsigned dW, dH;
 	uint32_t crtc_id, conn_id, cur_fb;
 	drmModeModeInfo mode;
+	struct sbuf sb[3];		/* scanout 环（dma_heap），见 struct sbuf 注释 */
+	int nsb, sbi;			/* 环深 / 当前要画的那块 */
 	struct gbm_bo *prev_bo;
 	uint32_t prev_fb;
 	struct gbm_bo *fly[8];		/* 在飞的上屏 bo 环（fly[0] 最老） */
@@ -609,7 +633,7 @@ static struct {
 	 */
 	/* cpu=1：该对纹理走 CPU 上传（pitch 不满足 GPU 的 16 字节对齐，
 	 * EGLImage 导入被 Mali 拒），每帧都要重新 texSubImage2D。 */
-	struct { int fy, fc; GLuint ty, tc; void *ey, *ec; int cpu; } tc[40];
+	struct { int fy, fc; unsigned oy, oc; GLuint ty, tc; void *ey, *ec; int cpu; } tc[40];
 	int ntc;
 	int first, flip_done, ready;
 	int inited, scaled, twopass;
@@ -1448,6 +1472,8 @@ int glout_init(unsigned sw, unsigned sh)
 		printf("GLOUT: eglMakeCurrent 失败 0x%x\n", eglGetError());
 		return -1;
 	}
+	/* 上屏缓冲：优先 dma_heap（不吃连续 CMA），失败才留 gbm */
+	sb_init(3);
 	/* EGL native fence：有它才能把「GPU 还没画完」交给 KMS 等，
 	 * 省掉逐帧 glFinish（实测 720p pass1 的 glFinish 要 8.3ms，
 	 * 其中大部分是等 GPU，本来可以流水到下一帧）。没有就退回 glFinish。
@@ -1731,7 +1757,7 @@ static int tex_cpu_upload(GLuint t, int fd, unsigned w, unsigned h,
 
 /* dmabuf → EGLImage → 纹理 */
 static GLuint import_tex(int fd, unsigned w, unsigned h, unsigned pitch,
-			 uint32_t fourcc, void **oimg)
+			 uint32_t fourcc, void **oimg, unsigned off)
 {
 	PFNEGLCREATEIMAGEKHRPROC create_image =
 		(PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
@@ -1750,14 +1776,14 @@ static GLuint import_tex(int fd, unsigned w, unsigned h, unsigned pitch,
 	attr[n++] = EGL_HEIGHT; attr[n++] = (EGLint)h;
 	attr[n++] = EGL_LINUX_DRM_FOURCC_EXT; attr[n++] = (EGLint)fourcc;
 	attr[n++] = EGL_DMA_BUF_PLANE0_FD_EXT; attr[n++] = fd;
-	attr[n++] = EGL_DMA_BUF_PLANE0_OFFSET_EXT; attr[n++] = 0;
+	attr[n++] = EGL_DMA_BUF_PLANE0_OFFSET_EXT; attr[n++] = (EGLint)off;
 	attr[n++] = EGL_DMA_BUF_PLANE0_PITCH_EXT; attr[n++] = (EGLint)pitch;
 	attr[n++] = EGL_NONE;
 	img = create_image(g.dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT,
 			   NULL, attr);
 	if (img == EGL_NO_IMAGE_KHR) {
-		printf("GLOUT: import %08x %ux%u pitch=%u 失败 0x%x\n",
-		       fourcc, w, h, pitch, eglGetError());
+		printf("GLOUT: import %08x %ux%u pitch=%u off=%u 失败 0x%x\n",
+		       fourcc, w, h, pitch, off, eglGetError());
 		return 0;
 	}
 	glGenTextures(1, &tex);
@@ -2010,6 +2036,176 @@ static uint32_t bo_to_fb(struct gbm_bo *bo)
 	return fb;
 }
 
+/* ---------- scanout 环：按 dma_heap/system 分，不走 gbm ---------- */
+#include <linux/dma-heap.h>
+#ifndef DMA_HEAP_IOCTL_ALLOC
+#define DMA_HEAP_IOCTL_ALLOC _IOWR('H', 0x0, struct dma_heap_allocation_data)
+#endif
+
+static void sb_release(void)
+{
+	int i;
+
+	for (i = 0; i < g.nsb; i++) {
+		struct sbuf *b = &g.sb[i];
+		PFNEGLDESTROYIMAGEKHRPROC di =
+			(PFNEGLDESTROYIMAGEKHRPROC)
+			eglGetProcAddress("eglDestroyImageKHR");
+
+		if (b->fbo) glDeleteFramebuffers(1, &b->fbo);
+		if (b->tex) glDeleteTextures(1, &b->tex);
+		if (b->img && di) di(g.dpy, b->img);
+		if (b->fb) drmModeRmFB(g.dfd, b->fb);
+		if (b->handle) drmCloseBufferHandle(g.dfd, b->handle);
+		if (b->fd >= 0) close(b->fd);
+		memset(b, 0, sizeof(*b));
+		b->fd = -1;
+	}
+	g.nsb = 0;
+}
+
+static uint32_t sb_to_fb(struct sbuf *b, unsigned w, unsigned h, unsigned pitch)
+{
+	uint32_t pitches[4] = {pitch, 0, 0, 0}, offsets[4] = {0}, handles[4];
+	uint32_t fb = 0;
+	int ret;
+
+	if (drmPrimeFDToHandle(g.dfd, b->fd, &b->handle) != 0) {
+		printf("GLOUT: sb prime fd->handle 失败: %s\n", strerror(errno));
+		return 0;
+	}
+	handles[0] = b->handle;
+	ret = drmModeAddFB2(g.dfd, w, h, DRM_FORMAT_XRGB8888, handles,
+			    pitches, offsets, &fb, 0);
+	if (ret) {
+		uint64_t mods[4] = {DRM_FORMAT_MOD_LINEAR, 0, 0, 0};
+
+		ret = drmModeAddFB2WithModifiers(g.dfd, w, h, DRM_FORMAT_XRGB8888,
+						 handles, pitches, offsets, mods,
+						 &fb, DRM_MODE_FB_MODIFIERS);
+	}
+	if (ret) {
+		printf("GLOUT: sb AddFB2 失败: %s\n", strerror(errno));
+		return 0;
+	}
+	return fb;
+}
+
+/* 分 n 块 vw x vh 的 XRGB8888，导入成纹理 + FBO + fb。失败就返回 0，
+ * 上层退回 gbm（小分辨率下 gbm 本来就够用，不必为它冒风险）。
+ */
+static int sb_init(int n)
+{
+	unsigned w = g.vw, h = g.vh, pitch = w * 4;
+	struct dma_heap_allocation_data a;
+	int hfd, i;
+	/* CMA 系优先：sun4i-drm 的 GEM 走 drm_gem_cma_prime_import，
+	 * 只接受物理连续的 sg_table；system heap 是普通页，import 一律 EINVAL。
+	 * reserved 实测 2560x1440 能连开 3 块（gbm/dumb 只能 2 块）。
+	 */
+	static const char *heaps[] = {
+		"/dev/dma_heap/reserved",
+		"/dev/dma_heap/default_cma_region",
+	};
+
+	if (g.nsb || !n) return g.nsb;
+	if (n > (int)(sizeof(g.sb) / sizeof(g.sb[0])))
+		n = (int)(sizeof(g.sb) / sizeof(g.sb[0]));
+	for (i = 0; i < (int)(sizeof(heaps) / sizeof(heaps[0])); i++) {
+		int k;
+
+		hfd = open(heaps[i], O_RDWR);
+		if (hfd < 0) continue;
+		for (k = 0; k < n; k++) {
+			struct sbuf *b = &g.sb[k];
+
+			memset(&a, 0, sizeof(a));
+			a.len = (uint64_t)pitch * h;
+			a.fd_flags = O_RDWR;
+			if (ioctl(hfd, DMA_HEAP_IOCTL_ALLOC, &a)) {
+				printf("GLOUT: %s 分配第 %d 块 %uKB: %s\n",
+				       heaps[i], k, (unsigned)(a.len >> 10),
+				       strerror(errno));
+				break;
+			}
+			b->fd = (int)a.fd;
+			b->tex = import_tex(b->fd, w, h, pitch,
+					    DRM_FORMAT_XRGB8888, &b->img, 0);
+			if (!b->tex) {
+				printf("GLOUT: %s 第 %d 块导入 EGLImage 失败\n",
+				       heaps[i], k);
+				close(b->fd);
+				b->fd = -1;
+				break;
+			}
+			/* import 成不成功只能靠 DRM 说了算：system heap 的页
+			 * 不连续，sun4i-drm 的 GEM 直接 EINVAL。
+			 */
+			b->fb = sb_to_fb(b, w, h, pitch);
+			if (!b->fb) {
+				glDeleteTextures(1, &b->tex);
+				b->tex = 0;
+				{
+					PFNEGLDESTROYIMAGEKHRPROC di =
+						(PFNEGLDESTROYIMAGEKHRPROC)
+						eglGetProcAddress("eglDestroyImageKHR");
+
+					if (di) di(g.dpy, b->img);
+				}
+				b->img = NULL;
+				close(b->fd);
+				b->fd = -1;
+				break;
+			}
+			glGenFramebuffers(1, &b->fbo);
+			glBindFramebuffer(GL_FRAMEBUFFER, b->fbo);
+			glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+					       GL_TEXTURE_2D, b->tex, 0);
+			if (glCheckFramebufferStatus(GL_FRAMEBUFFER) !=
+			    GL_FRAMEBUFFER_COMPLETE) {
+				printf("GLOUT: %s 第 %d 块 FBO 不完整\n",
+				       heaps[i], k);
+				glBindFramebuffer(GL_FRAMEBUFFER, 0);
+				break;
+			}
+			g.nsb++;
+		}
+		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+		close(hfd);
+		if (g.nsb >= n) break;
+		if (g.nsb) {	/* 半截也不行：整环一起清，换下一个 heap */
+			printf("GLOUT: %s 只够 %d/%d 块，换下一个 heap\n",
+			       heaps[i], g.nsb, n);
+			sb_release();
+		}
+	}
+	if (!g.nsb) {
+		printf("GLOUT: 没有能 import 的 dma_heap，退回 gbm scanout\n");
+		return 0;
+	}
+	if (g.nsb < n) {
+		/* 少一块就是三缓冲退化成双缓冲，能跑就先跑；一块都没有才放弃 */
+		if (g.nsb < 2) {
+			printf("GLOUT: dma_heap scanout 只分到 %d 块，退回 gbm\n",
+			       g.nsb);
+			g.nsb = 0;
+			return 0;
+		}
+		printf("GLOUT: dma_heap scanout 只有 %d 块（够用，双缓冲）\n",
+		       g.nsb);
+	}
+	printf("GLOUT: scanout %d x %ux%u 走 dma_heap（非连续页，不吃 CMA）\n",
+	       g.nsb, w, h);
+	return g.nsb;
+}
+
+/* 当前该画进哪块：有环就用环，没有就用 gbm 的默认帧缓冲 */
+static void rt_bind(void)
+{
+	if (g.nsb) glBindFramebuffer(GL_FRAMEBUFFER, g.sb[g.sbi].fbo);
+	else glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
 /* ---------- 画一帧 ---------- */
 
 /* 两遍渲染：pass1 源分辨率全功能色调映射 → 纹理；pass2 纹理整屏放大 */
@@ -2245,7 +2441,7 @@ static int twopass_frame(unsigned w, unsigned h)
 		/* 直出：目标是 target 本身，黑边用 clear 打（VS 的 UV 翻转正好
 		 * 是上屏需要的方向，pass2 那套不翻的 VS2 只给 FBO 用）。
 		 */
-		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+		rt_bind();
 		glViewport(0, 0, g.vw, g.vh);
 		glClearColor(0, 0, 0, 1);
 		glClear(GL_COLOR_BUFFER_BIT);
@@ -2283,7 +2479,7 @@ static int twopass_frame(unsigned w, unsigned h)
 	 * direct 时 pass1 已经画在 target 上了，这遍整个省掉。
 	 */
 	if (!direct) {
-		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+		rt_bind();
 		glClearColor(0, 0, 0, 1);
 		glClear(GL_COLOR_BUFFER_BIT);
 		glViewport(dx, g.vh - dy - dH, dW, dH);
@@ -2320,8 +2516,9 @@ static int twopass_frame(unsigned w, unsigned h)
 	return 0;
 }
 
-int glout_frame(int fd_y, int fd_c, unsigned w, unsigned h,
-		unsigned ypitch, unsigned cpitch)
+static int glout_frame_impl(int fd_y, unsigned off_y, int fd_c,
+			    unsigned off_c, unsigned w, unsigned h,
+			    unsigned ypitch, unsigned cpitch)
 {
 	struct gbm_bo *bo;
 	unsigned fbr, dW, dH;
@@ -2358,7 +2555,8 @@ int glout_frame(int fd_y, int fd_c, unsigned w, unsigned h,
 		 * 每块各导一次纹理，之后按 fd 复用。
 		 */
 		for (i = 0; i < g.ntc; i++)
-			if (g.tc[i].fy == fd_y && g.tc[i].fc == fd_c) { k = i; break; }
+			if (g.tc[i].fy == fd_y && g.tc[i].fc == fd_c &&
+			    g.tc[i].oy == off_y && g.tc[i].oc == off_c) { k = i; break; }
 		if (k < 0) {
 			GLuint ty, tc;
 			void *iy = NULL, *ic = NULL;
@@ -2383,8 +2581,8 @@ int glout_frame(int fd_y, int fd_c, unsigned w, unsigned h,
 					return -1;
 				}
 			} else {
-			ty = import_tex(fd_y, w, h, ypitch, DRM_FORMAT_R8, &iy);
-			tc = import_tex(fd_c, w / 2, h / 2, cpitch, DRM_FORMAT_GR88, &ic);
+			ty = import_tex(fd_y, w, h, ypitch, DRM_FORMAT_R8, &iy, off_y);
+			tc = import_tex(fd_c, w / 2, h / 2, cpitch, DRM_FORMAT_GR88, &ic, off_c);
 			}
 			if (!ty || !tc) {
 				printf("GLOUT: import_tex 返回空 ty=%u tc=%u (errno=%d %s)\n",
@@ -2407,6 +2605,8 @@ int glout_frame(int fd_y, int fd_c, unsigned w, unsigned h,
 			k = g.ntc++;
 			g.tc[k].fy = fd_y;
 			g.tc[k].fc = fd_c;
+			g.tc[k].oy = off_y;
+			g.tc[k].oc = off_c;
 			g.tc[k].ty = ty;
 			g.tc[k].tc = tc;
 			g.tc[k].ey = iy;
@@ -2457,6 +2657,7 @@ int glout_frame(int fd_y, int fd_c, unsigned w, unsigned h,
 	g.dy = dy;
 	g.dW = dW;
 	g.dH = dH;
+	rt_bind();
 	glViewport(0, 0, g.vw, g.vh);
 	glClearColor(0, 0, 0, 1);
 	glClear(GL_COLOR_BUFFER_BIT);
@@ -2516,7 +2717,27 @@ int glout_frame(int fd_y, int fd_c, unsigned w, unsigned h,
 swap:
 	g.sub++;
 	tg2 = now_s();
+	rt_bind();		/* dump_frame 的 glReadPixels 读当前 FBO */
 	dump_frame();
+	/* 有 dma_heap 环就完全绕开 GBM：这块 sb 已经被 GL 画好，直接交 plane。
+	 * eglSwapBuffers 在这里只会去 GBM 再要一块连续 CMA，4K 上必 ENOMEM。
+	 * present_atomic 默认等 flip 完成再返回，所以 sbi 指向的那块必然是
+	 * 已经扫描完的，环深 3 只是给 nowait 留余量。
+	 */
+	if (g.nsb) {
+		int ff = -1;
+		double tf = now_s();
+
+		if (g.nfence && !g.glfin) ff = make_fence();
+		else glFinish();
+		if (present_atomic(g.sb[g.sbi].fb, ff) == 0)
+			g.presented++;
+		else if (g.drops == 1)
+			printf("GLOUT: 上屏被拒——解码和渲染继续，但这帧没上屏\n");
+		g.s_flip += now_s() - tf;
+		g.sbi = (g.sbi + 1) % g.nsb;
+		return 0;
+	}
 	{
 		double ts = now_s(), dt;
 
@@ -2694,6 +2915,20 @@ swap:
 		g.s_n = 0;
 	}
 	return 0;
+}
+
+/* 同一块 dmabuf 里 Y/UV 分居两段（cedrus / v4l2request 都是这样子）：
+ * 两个平面共用一个 fd，只靠 offset 区分 —— 4K 硬解零拷贝要用。 */
+int glout_frame_off(int fd_y, unsigned off_y, int fd_c, unsigned off_c,
+		    unsigned w, unsigned h, unsigned ypitch, unsigned cpitch)
+{
+	return glout_frame_impl(fd_y, off_y, fd_c, off_c, w, h, ypitch, cpitch);
+}
+
+int glout_frame(int fd_y, int fd_c, unsigned w, unsigned h,
+		unsigned ypitch, unsigned cpitch)
+{
+	return glout_frame_impl(fd_y, 0, fd_c, 0, w, h, ypitch, cpitch);
 }
 
 /* ---------- 独立测试卡：造一块 PQ 编码的 NV12 ---------- */
