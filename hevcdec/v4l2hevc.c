@@ -4754,6 +4754,24 @@ int main(int argc, char **argv)
 		t_play0 = now_s();
 		printf("PACE: render_has_pace=%d fps=%.2f lead=%.1f\n",
 		       render_has_pace(rend), g_play_fps, g_play_lead);
+		/* 字幕：play.sh 把同目录同名的 .ass 落到 /tmp/play.sub.ass 再传
+		 * SUB 进来。这条路（121 的进程内硬解 + render_gl）以前只在
+		 * run_raw_sink 里开过 libass，所以 121 上一行 SUB: 都没打过、
+		 * 屏上也没字幕 —— 不是没推新版，是这条路径漏了。排版按片源
+		 * 分辨率（capw×caph），和画面同一个缩放比例。 */
+		{
+			const char *sf = getenv("SUB");
+
+			if (sf && *sf) {
+				double ss = getenv("SUB_SCALE") ? atof(getenv("SUB_SCALE")) : 1.0;
+
+				if (sub_open(sf, (int)capw, (int)caph, ss) == 0)
+					printf("SUB: 字幕 %s（排版 %ux%u，字号 ×%.2f）\n",
+					       sf, capw, caph, ss);
+				else
+					printf("SUB: 字幕加载失败 %s，跳过\n", sf);
+			}
+		}
 		g_t_clock0 = t_play0 - g_ss0;	/* spawn 起播在 SS 秒：位置别从 0 数 */
 		g_seg_ss = g_ss0;
 		g_seek_got = 0;
@@ -5340,6 +5358,18 @@ no_stall:;
 
 					tm_apply(b.index, capw, caph);
 					t_tm_acc += now_s() - tt;
+				}
+				if (sub_active()) {
+					/* 自解码这条路的字幕：以前只有 RAW 管道（ffmpeg
+					 * 吐 NV12 → run_raw_sink）接了 libass，121 走的是
+					 * 进程内硬解 + render_gl，于是 play.sh 明明给了
+					 * SUB、日志里却一行 SUB: 都没有 —— 屏上自然没字幕。
+					 * 时间轴 = 段起点（seek 后的 SS）+ 帧号/配速，和
+					 * 片源 pts 同一条轴（.ass 是整片时间轴，别从 0 数）。 */
+					double mt = g_seg_ss +
+						    (double)(got - g_seek_got) / (g_play_fps > 0 ? g_play_fps : 24.0);
+
+					sub_update(mt);
 				}
 				/* 时间轴在播放器手里：首帧锚点 + 帧号/配速。
 				 * pts 只用来让 Renderer 找上屏槽（它不改解码状态）。
