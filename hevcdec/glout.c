@@ -1236,6 +1236,21 @@ static int present_atomic(uint32_t fbr, int fence_fd)
 				drain_events();
 				continue;
 			}
+			/* EACCES/EPERM = 已经不是 DRM master：display-adapt.timer
+			 * 每 2 分钟跑一次 modeset，跑的那一下把 master 抢走，之后
+			 * 我们每一帧都被拒（实测 4K 片掉到 17fps、err 一路涨到
+			 * +4.6s，日志刷满 "atomic commit 失败: Permission denied"）。
+			 * 它退出去 master 就空出来了，抢回来立刻能接着交。 */
+			if (errno == EACCES || errno == EPERM) {
+				if (drmSetMaster(g.dfd) == 0) {
+					if (!g.master)
+						printf("GLOUT: 重新拿回 DRM master\n");
+					g.master = 1;
+					usleep(1000);
+					continue;
+				}
+				break;
+			}
 			if (errno != EBUSY) break;
 			g.n_commit_ebusy++;
 			wait_flip_to(20);
@@ -1565,9 +1580,24 @@ int glout_init(unsigned sw, unsigned sh)
 	 * 一遍 check 但不动硬件，不闪屏、不留状态。
 	 */
 	if (g.vw != g.dw || g.vh != g.dh) {
-		int err = 0;
+		int err = 0, can;
 
-		if (!g.atomic || !plane_can_scale(g.vw, g.vh, &err)) {
+		can = g.atomic && plane_can_scale(g.vw, g.vh, &err);
+		/* EACCES/EPERM 说明的不是"本机不能缩放"，而是"我们现在不是
+		 * DRM master" —— display-adapt.timer 每 2 分钟跑一次 modeset，
+		 * 那一瞬间把 master 抢走，探针正好撞上就会把能力永久判成 0。
+		 * 一旦判成 0，整个播放期都退回 GL 渲整屏（3840x2160），
+		 * Mali-G31 只有 ~17fps —— 实测就是 4K H.264 掉帧的真凶。
+		 * 所以抢回 master 再探一次，只有真 -ERANGE/-EINVAL 才认输。 */
+		if (!can && (err == EACCES || err == EPERM) &&
+		    drmSetMaster(g.dfd) == 0) {
+			g.master = 1;
+			printf("GLOUT: 缩放探针被 EACCES 挡住（master 被抢），"
+			       "重抢 master 后重探\n");
+			err = 0;
+			can = plane_can_scale(g.vw, g.vh, &err);
+		}
+		if (!can) {
 			printf("GLOUT: 平面缩放探针失败（%s）：本机 primary plane "
 			       "不收 src≠dst，%ux%u target 退回整屏，放大改由 GL 做\n",
 			       err ? strerror(err) : "无 atomic", g.vw, g.vh);
