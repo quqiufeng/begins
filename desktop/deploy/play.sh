@@ -595,7 +595,26 @@ drm_restore() {
 	# 此刻播放器已退、master 空着，正是能改的时候；实现在直投层
 	# /opt/drm/direct-env.sh:drm_mode_baseline，这里复用它，不另写一份。
 	[ -r /opt/drm/direct-env.sh ] && ( . /opt/drm/direct-env.sh ) >/dev/null 2>&1
-	systemctl start desktop 2>/dev/null && say "桌面已恢复"
+	# 起来要**验**，不能 systemctl start 返 0 就当成了：Type=simple，进程一起
+	# 来 systemctl 就返回，真失败在 1 秒后（kmsdrm not available）。播放器退出
+	# 收尾时可能还短暂持着 card0，那时新桌面抢不到 master，靠 Restart=always
+	# 5s 一次硬转 —— 实测转过 64 圈（六分钟黑屏）。这里最多试 3 次，中间让
+	# /opt/desktop/run.sh 的 card0 兜底再清一遍，起不来就不再放手。
+	_i=0
+	while [ "$_i" -lt 3 ]; do
+		_i=$((_i + 1))
+		systemctl start desktop 2>/dev/null
+		sleep 1.5
+		systemctl is-active --quiet desktop 2>/dev/null && {
+			say "桌面已恢复（第 ${_i} 次起来）"
+			return 0
+		}
+		say "桌面第 ${_i} 次没起来（DRM 可能还被占），清一遍再试"
+		kill_players
+		pkill -9 -f 'ffmpeg .*-f s16le' 2>/dev/null
+		sleep 0.5
+	done
+	say "桌面连续 3 次没起来，看 journalctl -u desktop"
 	return 0
 }
 
