@@ -310,7 +310,9 @@ local function launch_lite()
     local pong = line_req(DESKTOP, { cmd = "ping" }, 1000)
     if not pong or not pong.ok then
         -- 桌面没在跑：没人和 lite.sh 抢 master，自己 detached 起就行
-        sh("setsid sh -c '/root/lite.sh' </dev/null >>/tmp/lite-tty.log 2>&1 &")
+        -- 入口以 /opt/desktop/deploy/lite.sh 为准（deploy-opt.sh 会在盒上把
+        -- /root/lite.sh 软链过去，两份历史路径都能起，别写死其中一份）。
+        sh([[setsid sh -c 'L=/root/lite.sh; [ -x "$L" ] || L=/opt/desktop/deploy/lite.sh; exec "$L"' </dev/null >>/tmp/lite-tty.log 2>&1 &]])
         return "spawn"
     end
     local r = line_req(DESKTOP, { cmd = "click", id = "open.lite" }, 2000)
