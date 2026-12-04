@@ -45,6 +45,75 @@ OpenResty 进程里的两层 Lua**：
 
 ---
 
+## 0. 全量部署清单与一键自检（先看这里）
+
+这套控制面不是"装一个包就好"，而是**五层拼起来**，缺任何一层都只表现为
+「二维码不显示 / h5 遥控点了没反应 / lite 应用起不来」，看不出缺的到底是哪块：
+
+| 层 | 内容 | 来源 | 缺了会怎样 |
+| --- | --- | --- | --- |
+| ① 底座 | `openresty` 包 + `openresty.service` enabled | apt 源（§2.2） | 8080/8081 都不通，两个二维码全是空图 |
+| ② 站点 | `site-setup.conf`(8080) / `site-remote.conf`(8081) + `nginx.conf` 里 `include` 与 `lua_package_path` + `user root;` | `remote/install.sh` | 端口在但 404；或 worker 连不上 root 的 socket → h5 全哑 |
+| ③ 现场文件 | `/opt/remote/{www,lua,conf}`：`index.html`（h5 遥控页）、`setup.html`（配置页）、`tsanger.woff2`（中文字体）、`remote.lua`/`feed.lua`/`setup.lua`/`qr.lua`/`bridge.lua`/`api.lua`、`bridge.policy` | `remote/install.sh` | 页面 200 但白屏/无字体；`/qr.png`、`/api/*` 404 |
+| ④ 被控 unit | `desktop` `keybd` `lite-serve`（+ `vmoused`） | `tools/deploy-opt.sh` | 二维码能显示、按键发出去没人接 → **h5 遥控"用不了"** |
+| ⑤ lite 树 | `/opt/lite`（`tools/lite`、`lua/`、`bin/`）+ `/opt/lite/ws` 工作区 + `/root/lite.sh` | 盒子 lite 安装 | 桌面点「lite」直接退：`cd /opt/lite/ws` 落空、`/opt/lite/tools/lite` 不在 |
+
+**两个二维码各有出处，别混**：
+
+| 桌面格子 | 图从哪来 | 内容 | IP 变了怎么办 |
+| --- | --- | --- | --- |
+| Deepseek（更新 Key） | `/opt/desktop/assets/icons/qr.png` **预生成文件** | `http://<本机IP>:8080/` | 要重出：`/opt/desktop/tools/gen-qr.sh http://<IP>:8080/`（`check.sh --fix` 会自动做） |
+| 遥控 | **现问**本机 openresty `8081 /qr.png` | `http://<本机IP>:8081/` | 不用管，`qr.lua` 每次按请求的 host 现场出图 |
+
+> 两张都白底黑块（反色一半手机扫不出）。「遥控」那张取不到时桌面只报错不缓存旧图。
+
+### 0.1 一键自检
+
+```sh
+cd ~/kernel/remote
+./check.sh                       # 检查 123（默认）
+HOST=192.168.1.121 ./check.sh    # 检查 121
+./check.sh --fix                 # 顺手补安全项：建 /opt/lite/ws、重出桌面 8080 二维码
+```
+
+`check.sh` 只读（除 `--fix` 的两处），按 ①→⑤ 依赖顺序逐项判定，末尾给
+`✅ / ⚠️ / ❌` 合计；有 ❌ 时退出码 1，可以直接塞进开机自检或 CI。
+它检查的正是上面五层，外加三条容易漏的隐性前提：
+
+- `/api/box` 里 `desktop` / `keybd` **在线**（socket 在不在，比 `systemctl is-active` 更准）
+- `POST /api/keybd/key`、`POST /api/desktop` 真回 `{"ok":true}`（h5 遥控的端到端验证）
+- `dev.tty.legacy_tiocsti = 1`（`/api/send` 往 lite 敲字的内核开关）
+
+真实判例（2026-12-04，123 上重装一遍后跑出来的）：
+
+```
+❌ keybd.service = inactive  →  h5 按键 connection refused
+⚠️  /opt/lite/ws 不存在     →  lite.sh 的 cd 落到 /
+❌ 桌面 h5 页 200 但按键失败   →  根因还是上面那条 keybd
+```
+
+修法就两句：`systemctl start keybd`、`mkdir -p /opt/lite/ws`
+（`desktop/deploy/lite.sh` 现在自己会 `mkdir -p`，装机后不必手补）。
+
+### 0.2 从零装一台（新盒子 / 121）
+
+```sh
+# 1) 底座
+#    按 §2.2 装 openresty（aarch64，Debian bookworm 源），不用手工改 nginx.conf
+# 2) 两个站点 + 页面 + lua
+cd ~/kernel/remote && HOST=192.168.1.121 ./install.sh
+# 3) 被控 unit + 播放器/桌面/lite 部署（含 desktop/keybd/lite-serve/vmoused）
+cd ~/kernel && HOST=192.168.1.121 tools/deploy-opt.sh --push
+# 4) 自检
+cd remote && HOST=192.168.1.121 ./check.sh
+```
+
+**121 现状（2026-12-04）**：`/opt` 下没有 `remote`，**openresty 未装**（`systemctl is-enabled
+openresty` → not-found），8080/8765 上跑的是别的进程 —— 也就是说 121 目前**只有本地应用，
+没有 h5 控制面**；要 h5 遥控就按上面四步走一遍。
+
+---
+
 ## 1. 控制面统一桥 bridge.lua（8080 `/api/`）
 
 `remote/lua/bridge.lua` 把盒子上所有「一行 JSON / unix socket」的自动化口登记成
