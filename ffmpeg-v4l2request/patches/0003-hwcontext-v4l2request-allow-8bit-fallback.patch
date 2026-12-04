@@ -1,0 +1,102 @@
+--- a/libavutil/hwcontext_v4l2request.c
++++ b/libavutil/hwcontext_v4l2request.c
+@@ -209,7 +209,27 @@
+     return 0;
+ }
+ 
+-static int v4l2request_select_capture_format(AVHWFramesContext *hwfc)
++static int v4l2request_capture_format_match(AVV4L2RequestFramesContext *fctx,
++                                           int i, int relax)
++{
++    if (!fctx->bit_depth)
++        return 1;
++    if (fctx->bit_depth == v4l2request_capture_pixelformats[i].bit_depth)
++        return 1;
++    /*
++     * Some drivers (e.g. sunxi cedrus) support 10-bit decoding without
++     * exposing any 10-bit CAPTURE format: the hardware writes the 8 most
++     * significant bits into the regular 8-bit plane and appends the low
++     * 2 bits in an extra region after sizeimage. In that case falling
++     * back to the 8-bit format yields a correct (8-bit precision) image,
++     * which is far better than refusing to decode at all.
++     */
++    if (relax && v4l2request_capture_pixelformats[i].bit_depth == 8)
++        return 1;
++    return 0;
++}
++
++static int v4l2request_select_capture_format_pass(AVHWFramesContext *hwfc, int relax)
+ {
+     AVV4L2RequestFramesContext *fctx = hwfc->hwctx;
+     AVV4L2RequestFramesContextInternal *fctxi = fctx->internal;
+@@ -223,35 +243,53 @@
+     };
+     uint32_t pixelformat;
+ 
+-    // Get the driver preferred (or default) format
+-    if (ioctl(fctxi->video_fd, VIDIOC_G_FMT, &format) < 0)
+-        return AVERROR(errno);
+-
+-    pixelformat = V4L2_TYPE_IS_MULTIPLANAR(type) ?
+-                  format.fmt.pix_mp.pixelformat :
+-                  format.fmt.pix.pixelformat;
+-
+-    // Use the driver preferred format when it is supported
+-    for (int i = 0; i < FF_ARRAY_ELEMS(v4l2request_capture_pixelformats); i++) {
+-        if (pixelformat == v4l2request_capture_pixelformats[i].pixelformat &&
+-            (fctx->bit_depth == v4l2request_capture_pixelformats[i].bit_depth ||
+-             !fctx->bit_depth))
+-            return v4l2request_set_format(hwfc, type, pixelformat, 0);
++    if (!relax) {
++        // Get the driver preferred (or default) format
++        if (ioctl(fctxi->video_fd, VIDIOC_G_FMT, &format) < 0)
++            return AVERROR(errno);
++
++        pixelformat = V4L2_TYPE_IS_MULTIPLANAR(type) ?
++                      format.fmt.pix_mp.pixelformat :
++                      format.fmt.pix.pixelformat;
++
++        // Use the driver preferred format when it is supported
++        for (int i = 0; i < FF_ARRAY_ELEMS(v4l2request_capture_pixelformats); i++) {
++            if (pixelformat == v4l2request_capture_pixelformats[i].pixelformat &&
++                v4l2request_capture_format_match(fctx, i, 0))
++                return v4l2request_set_format(hwfc, type, pixelformat, 0);
++        }
+     }
+ 
+     // Otherwise, use first format that is supported
+     while (ioctl(fctxi->video_fd, VIDIOC_ENUM_FMT, &fmtdesc) >= 0) {
+         for (int i = 0; i < FF_ARRAY_ELEMS(v4l2request_capture_pixelformats); i++) {
+             if (fmtdesc.pixelformat == v4l2request_capture_pixelformats[i].pixelformat &&
+-                (fctx->bit_depth == v4l2request_capture_pixelformats[i].bit_depth ||
+-                 !fctx->bit_depth))
++                v4l2request_capture_format_match(fctx, i, relax))
+                 return v4l2request_set_format(hwfc, type, fmtdesc.pixelformat, 0);
+         }
+ 
+         fmtdesc.index++;
+     }
+ 
+-    return AVERROR(errno);
++    return AVERROR(ENOENT);
++}
++
++static int v4l2request_select_capture_format(AVHWFramesContext *hwfc)
++{
++    AVV4L2RequestFramesContext *fctx = hwfc->hwctx;
++    int ret = v4l2request_select_capture_format_pass(hwfc, 0);
++
++    if (ret >= 0)
++        return ret;
++
++    if (fctx->bit_depth > 8) {
++        av_log(hwfc, AV_LOG_VERBOSE,
++               "No %u-bit CAPTURE pixel format supported by driver, "
++               "falling back to an 8-bit format\n", fctx->bit_depth);
++        return v4l2request_select_capture_format_pass(hwfc, 1);
++    }
++
++    return ret;
+ }
+ 
+ static int v4l2request_try_framesize(AVHWFramesContext *hwfc,

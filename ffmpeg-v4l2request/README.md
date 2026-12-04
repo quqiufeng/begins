@@ -1,10 +1,10 @@
-# ffmpeg-v4l2request：编进播放器的那份 FFmpeg，以及我们对它的两处改动
+# ffmpeg-v4l2request：编进播放器的那份 FFmpeg，以及我们对它的三处改动
 
 `hevcdec/v4l2hevc-aarch64`（盒子上的 `/opt/drm/v4l2hevc-aarch64`）里的 libav\* 不是
 运行时 `.so`，是**静态链接进来的**。那份源码不是官方 FFmpeg，是 chewitt 的
-v4l2request 分支，并且我们在上面改了 2 个文件才能在这台盒子上编出来、跑起来。
+v4l2request 分支，并且我们在上面改了 2 个文件 / 3 处才能在这台盒子上编出来、跑起来、解动 Main10。
 
-**这个目录就是那两处改动的存档**——官方的 FFmpeg 一个 commit 都没进本仓库（源码仓
+**这个目录就是那几处改动的存档**——官方的 FFmpeg 一个 commit 都没进本仓库（源码仓
 不进 kernel 仓），进仓库的只有「我们改了什么 + 改在哪个版本上」。
 
 ---
@@ -31,7 +31,7 @@ v4l2request 分支，并且我们在上面改了 2 个文件才能在这台盒�
 > 的 mpv 只认 stateful `v4l2m2m`，走不通——所以只能用还带 `v4l2-request` 的
 > chewitt 分支（原本是给 Rockchip rkvdec 用的，同属 stateless 家族）。
 
-## 2. 两处改动
+## 2. 三处改动
 
 ### 2.1 `configure`：去掉 `v4l2_request` 的 libudev 硬依赖
 
@@ -76,7 +76,34 @@ v4l2request 分支，并且我们在上面改了 2 个文件才能在这台盒�
 **`/dev/media1` + `/dev/video2`**。
 
 > **解码逻辑一行没改。** h264/hevc 的 stateless 解码、REQUEST API 提交、NV12 输出
-> 全是上游 chewitt 分支的原样代码。我们只动了「怎么找到设备」这一层。
+> 全是上游 chewitt 分支的原样代码。我们只动了「怎么找到设备」和「怎么挑 CAPTURE 格式」这两层。
+
+### 2.3 `libavutil/hwcontext_v4l2request.c`：Main10 允许回退 8-bit CAPTURE 格式
+
+`patches/0003-hwcontext-v4l2request-allow-8bit-fallback.patch`
+
+**这是让 4K HEVC Main10（10-bit）能硬解的关键改动。** 上游 `v4l2request_select_capture_format()`
+只在 `fctx->bit_depth == 候选格式.bit_depth` 时才接受一个 CAPTURE 格式。全志 cedrus
+只列 **8-bit** 格式（NV12/ST12/NV21/YU12/YV12），于是一个 10-bit 的 Main10 流
+**必然全失配** → `frames init -22` → 落软解（4K 软解根本跑不动）。
+
+改动：
+
+1. 把格式匹配抽成 `v4l2request_capture_format_match(fctx, i, relax)`；`relax=1` 时
+   额外放行 `bit_depth == 8` 的候选。
+2. 选择函数拆成 `..._pass(hwfc, relax)`；`v4l2request_select_capture_format()` 先按
+   **严格**（`relax=0`）跑一遍，失败且 `fctx->bit_depth > 8` 时才 `AV_LOG_VERBOSE`
+   打一行 `No N-bit CAPTURE pixel format supported by driver, falling back to an
+   8-bit format` 再跑 `relax=1`。
+3. 顺手把「枚举完还没匹配」的返回值从 `AVERROR(errno)`（errno 可能是 0/脏值）改成
+   确定的 `AVERROR(ENOENT)`。
+
+为什么这样是对的：cedrus 解 10-bit 时把高 8 位写进常规 8-bit plane，低 2 位追加在
+`sizeimage` 之后的区域。也就是说 8-bit CAPTURE **拿到的画面是正确的、只是精度 8-bit**——
+比"拒绝解码"好得多。实测黄石 S02E04（HEVC Main10 2160p）硬解 **45fps**、色彩正常。
+
+> 严格路径**先跑**，所以 8-bit 的 H.264/HEVC 源行为一行没变；只有真正没有 10-bit
+> 输出格式的驱动才会走到 relax 那一遍。
 
 ## 3. 交叉编译（盒子 aarch64）
 
@@ -149,9 +176,10 @@ ssh root@192.168.1.123 'strings /opt/drm/v4l2hevc-aarch64 | grep Lavf'
 git clone -b v4l2request-v3-rkvdec https://github.com/chewitt/FFmpeg.git ~/ffbuild/chew
 cd ~/ffbuild/chew && git checkout 85a9aebccf0feee24160d046ec101c9141f8be5c
 
-# 2) 打我们的两处改动
+# 2) 打我们的三处改动（0002 与 0003 改同一个文件，顺序不能换）
 git apply /home/quqiufeng/kernel/ffmpeg-v4l2request/patches/0001-configure-drop-libudev-dep.patch
 git apply /home/quqiufeng/kernel/ffmpeg-v4l2request/patches/0002-hwcontext-v4l2request-sysfs-instead-of-udev.patch
+git apply /home/quqiufeng/kernel/ffmpeg-v4l2request/patches/0003-hwcontext-v4l2request-allow-8bit-fallback.patch
 
 # 3) configure（参数见 §3）+ make 只要四个 .a
 ./configure <§3 的参数>
@@ -164,7 +192,7 @@ cd /home/quqiufeng/kernel/hevcdec && make CROSS=1 && ./deploy.sh
 
 ## 5.1 补丁自检（已做，可复验）
 
-`patches/` 里的两个 patch 在基线上 `git apply` 后，得到的文件与 `~/ffbuild/chew`
+`patches/` 里的三个 patch 在基线上按序 `git apply` 后，得到的文件与 `~/ffbuild/chew`
 里**实际编出 `.a` 的那份工作区逐字节相同**（md5 记在 `VERSION`）：
 
 ```sh
@@ -174,10 +202,12 @@ git -C ~/ffbuild/chew show 85a9aeb:libavutil/hwcontext_v4l2request.c > libavutil
 for p in ~/kernel/ffmpeg-v4l2request/patches/*.patch; do git apply "$p"; done
 md5sum configure libavutil/hwcontext_v4l2request.c
 # 79db6cb6708a6faa3a1bdc3e5b753b5e  configure
-# cf7eaec90ee4062e466932a6e037db6e  libavutil/hwcontext_v4l2request.c
+# 0b09dc5391ffdbbc12da01a6229fa4ab  libavutil/hwcontext_v4l2request.c
 ```
 
 对上这两个 md5，就说明「文档里写的补丁」= 「盒子里跑的二进制所用的源码」。
+（2026-12-04 加了 0003 之后 `hwcontext_v4l2request.c` 的 md5 由 `cf7eaec9…` 变为
+`0b09dc53…`，盒上 `/opt/drm/v4l2hevc-aarch64` 已按新 md5 重编部署。）
 
 ## 6. 三份 ffmpeg 各管什么（别搞混）
 

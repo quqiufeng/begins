@@ -12,6 +12,11 @@
 内核只是它的地基 —— 树上那份 `7.2.12` 已经裁完、编完、装完、跑稳，
 除非换机器或重刷，平时不用碰（见下文「地基」）。
 
+> **120 块钱的 123（全志 H618，4×A53 / 3.9G / 无风扇）现在能 4K 原样实时播**：
+> 进程内 libavcodec `v4l2request`（cedrus stateless）解出 dmabuf → GL 当纹理零拷贝上屏，
+> GPU 缩到 2560×1440。实测 **H.264 4K@23.976 满帧 23.5fps**、**HEVC Main10 4K 硬解 45fps**，
+> 不转码、不降分辨率、不借第二台机器 —— 这条路是它唯一可行的路（拷回 CPU 只剩 7fps）。
+
 ## 身体：这台盒子由哪几件东西拼成
 
 它不是「一台少了软件的电脑」，而是一台有脸、有手、有耳、有脑的**显示端**：
@@ -59,7 +64,7 @@ app 自己 open("/dev/dri/card0") → modeset 设分辨率 → drmModeSetPlane/p
 | app | 实现 | 直出方式 | 状态 |
 |---|---|---|---|
 | **桌面** | `desktop/`：LuaJIT + SDL2（6641 行 + `tools/kmsflip.c`） | SDL2 `kmsdrm` 后端独占 card0，自绘文件网格 | 121/123 日常在用 |
-| **播放器** | `hevcdec/`：C + V4L2（121 meson 自解 / 123 cedrus 硬解） | `vout.c` 直投 plane（NV12 / LINEAR） | 日常在用，硬解 720p≈14× 实时 |
+| **播放器** | `hevcdec/`：C + V4L2（121 meson 自解 / 123 cedrus stateless 硬解） | 121：`vout.c` 直投 plane；123：进程内 libavcodec `v4l2request` → dmabuf → GL 零拷贝 | 日常在用；**123（120 块的 H618）4K 原样实时播**：H.264 4K 23.5fps、HEVC Main10 4K 硬解 45fps |
 | **阅读器** | 独立仓 `quqiufeng/reader`：LuaJIT + MuPDF（39 个 .lua / 6250 行） | 同上，kmsdrm 全屏 | 日常在用 |
 | **浏览器** | `cog`（WPE WebKit，47 包）`-P drm`；备选 `cage + chromium`（74 包） | cog 自己占 DRM master 零拷贝直出；cage 那条多一次合成成线性 buffer | **已跑通**：123 2560×1440、121 4K 3840×2160@60；详见 [`chrome.md`](chrome.md) |
 | **微信** | 微信 Linux 版 4.1.13.29 arm64（Chromium 内核，718M） | `sway 1.10.1` 合成后贴 plane，独占 2560×1440（壁纸 + 窗口居中 1280×720） | **已跑通**（123）；遥控器按键还没接进去，鼠标可点 |
@@ -251,8 +256,9 @@ keybord/            遥控底座：evdev 独占取键 → apps/<app>.lua → 各
 hevcdec/            自研 V4L2 播放器（C）与 play.sh（两盒平面模式/硬解差异见 docs/box-matrix.md）
 ffmpeg-v4l2request/
                     编进播放器的 FFmpeg 改动存档：上游 chewitt/v4l2request-v3-rkvdec
-                    基线 85a9aeb（基于官方 8.0.git，lavc 62.23.100），2 个补丁
-                    （configure 去 libudev、hwcontext 用 sysfs 扫设备）；VERSION 机读
+                    基线 85a9aeb（基于官方 8.0.git，lavc 62.23.100），3 个补丁
+                    （configure 去 libudev、hwcontext 用 sysfs 扫设备、
+                    Main10 relax 回退 8-bit CAPTURE）；VERSION 机读
 reader/             阅读器（LuaJIT + MuPDF）：pdf/epub/txt/md 全屏直出
 remote/             盒子控制面（OpenResty）：8080 /api/ + 8081 手机页，把各 app 的 socket 收敛成一条 HTTP
 x98h-vfd/           前面板 6 位数码管守护（纯用户态三线串行 SM1628，只吃 /dev/gpiochip1）
