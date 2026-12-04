@@ -551,6 +551,18 @@ stopped() {     # 进程组是否被 SIGSTOP 冻住：看组长的 State 字段
 	[ "$_st" = "T" ]
 }
 
+# 按 comm 收所有播放器进程。comm 在核心里只有 15 字节，pkill -x 用全名
+# 永远匹配不上（"v4l2hevc-aarch6"），所以直接扫 /proc 自己比前缀。
+kill_players() {
+	for _d in /proc/[0-9]*; do
+		_c=$(cat "$_d/comm" 2>/dev/null) || continue
+		case "$_c" in
+		v4l2hevc*|hevcplay*) kill -9 "${_d#/proc/}" 2>/dev/null ;;
+		esac
+	done
+	return 0
+}
+
 # 字幕抽后台那条 ffmpeg 的进程号。它必须跟着播放器一起死：按 http 顺序流
 # 拉整片（4K 一集 5G+）会吃满百兆口，残留一条就够把正在播的那条拖卡。
 SUBPIDF=/tmp/play.sub.pid
@@ -579,18 +591,19 @@ cleanup_old() {
 		group_sig KILL "$_ovp"; group_sig KILL "$_oap"
 		rm -f "$STATE"
 	fi
-	# 兜底：脚本外起的残留（含老版本二进制名 / 老脚本起的裸管道）
-	# comm 在核心里只有 15 字节（/proc/<pid>/comm），不加截断 pkill -x 永远匹配不上，
-	# 旧实例就一直在抢 DRM master —— 表现是「新起的进程不报错，屏幕黑着」。
-	for _p in v4l2hevc-aarch64 v4l2hevc v4l2hevc-gl-aarch64 hevcplay3 hevcplay4; do
-		pkill -9 -x "$(printf '%.15s' "$_p")" 2>/dev/null
-	done
+	# 兜底：脚本外起的残留（老版本二进制名 / 老脚本起的裸管道）
+	# 别用 pkill -x：comm 只有 15 字节，`printf %.15s v4l2hevc-aarch64` 得到
+	# "v4l2hevc-aarch"（真实 comm 是 "v4l2hevc-aarch6"），一条都匹配不上 ——
+	# 旧实例于是继续抢 DRM master（新起的黑屏）也继续往 fifo 里灌 PCM。
+	kill_players
 	pkill -9 -f 'ffmpeg .*-f hevc' 2>/dev/null
 	pkill -9 -f 'ffmpeg .*-f h264' 2>/dev/null
-	# 音频那条独立 ffmpeg（-vn -f s16le）：漏了它，下次起播会有两路抢 fifo
+	# 音频那条独立 ffmpeg（-vn -f s16le）：它是 setsid 起来的一级孤儿，
+	# 不跟着播放器组走。漏了它，下次起播就有两路 PCM 抢同一个 fifo ——
+	# 听感就是「快进之后声音一顿一顿」（码流按 FIFO 页交错，等于混音）。
 	pkill -9 -f 'ffmpeg .*-f s16le' 2>/dev/null
 	# 上次异常退出会把 fifo 留在原地，ffmpeg 见到就 "File already exists" 收工
-	rm -f "$AFIFO"
+	rm -f "$AFIFO" "$AFIFO".[0-9]*
 	# 老链路把声音交给游离的 mpv/mpvctl：不清掉就是两路抢同一个 PCM
 	pkill -9 -x mpv 2>/dev/null
 	rm -f "$SOCK"
@@ -957,7 +970,17 @@ do_play() {
 		# 因为缩放也发生在下载之后）。4K 改走播放器进程内的 v4l2request：
 		# 解出的 dmabuf 不落地，直接 import_tex 零拷贝上屏，GPU 缩到屏上。
 		# 实测 3840x2160@23.976 满帧（25s 582 帧、丢 5 帧）。
-		if [ "$((VW * VH))" -ge 6000000 ]; then
+		# 判据是**字节率**不是像素数：NV12 过管道要 VW*VH*1.5*fps 字节/秒，
+		# 实测这条「hwdownload 回 CPU → 管道」的天花板就是 ~87MB/s。1080p
+		# @59.94 要 177MB/s（=2×天花板），于是每 50 帧就落后 0.5s、配速锚点
+		# 反复重设，观感就是"一直卡/追不上"（不是解不动，是搬不动）。
+		# 所以：像素 ≥6M 或 需要带宽 >100MB/s 都走进程内零拷贝 AVDEC。
+		_NBYTES=$(( VW * VH * 3 / 2 ))
+		_NFPS=${FPS%%.*}
+		case "$_NFPS" in ''|*[!0-9]*) _NFPS=30 ;; esac
+		[ "$_NFPS" -lt 1 ] && _NFPS=30
+		_NMB=$(( _NBYTES * _NFPS / 1048576 ))
+		if [ "$((VW * VH))" -ge 6000000 ] || [ "$_NMB" -gt 100 ]; then
 			AVMODE=1; export AVMODE
 			# preferred 上屏会让 Mesa 去给 4K 目标分 scanout 资源（33MB
 			# 连续 CMA，实测 ENOMEM → eglSwapBuffers BAD_ALLOC，第 2 帧
@@ -1179,6 +1202,11 @@ do_play() {
 			_ha=1	# 没有 ffprobe：假定有音轨，别把正常的片子搞成静音
 		fi
 		if [ "$_ha" = 1 ]; then
+			# 每条链一个独立 fifo 名（带 pid）：seek 重开时老链的音频 ffmpeg
+			# 即使没被 pkill 收掉，它写的是**旧** fifo，读端已关 → SIGPIPE 自己退。
+			# 共用 /tmp/play.afifo 时两路 PCM 按页交错进同一根管道，
+			# 听感就是「快进之后声音一顿一顿」（实测 -ss 677 与 -ss 1040 两条并存）。
+			AFIFO="$AFIFO.$$"
 			rm -f "$AFIFO"
 			mkfifo -m 600 "$AFIFO" || die "建不了 $AFIFO"
 			AFIFO_USE=$AFIFO
@@ -1599,7 +1627,11 @@ do_resume() {
 }
 
 do_stop() {
-	if load_state && alive "${VPID:-}"; then
+	# 别把整块挂在 load_state 上：state 会被 seek 重开的 cleanup_old 删掉、
+	# 老版本脚本退出时也删。没 state 就一个进程都不杀却照样打「已停止」，
+	# 用户看到的就是「按返回键不退出、画面接着放」。
+	load_state >/dev/null 2>&1 || true
+	if alive "${VPID:-}"; then
 		# 先让播放器自己收尾（它知道要关 aout、还原 DRM），再兜底杀组
 		pctl quit >/dev/null 2>&1
 		sleep 0.4
@@ -1607,7 +1639,19 @@ do_stop() {
 		sleep 0.3
 		group_sig KILL "${VPID:-}"
 	fi
+	# 音频那条是独立 setsid 组，不在 VPID 组里，单独收
+	group_sig KILL "${APID:-}"
+	# 兜底：state 丢/过期时按名字收，返回键必须永远能退出
+	if [ -S "${SOCK:-/nonexist}" ] && [ -x "${BIN:-}" ]; then
+		PCTL_NODELEGATE=1 PCTL_ECHO=1 PLAY_SOCK="$SOCK" "$BIN" -c quit >/dev/null 2>&1
+	fi
+	kill_players
+	pkill -9 -f 'ffmpeg .*-f s16le' 2>/dev/null
+	pkill -9 -f 'ffmpeg .*-f hevc' 2>/dev/null
+	pkill -9 -f 'ffmpeg .*-f h264' 2>/dev/null
+	rm -f "$AFIFO" "$AFIFO".[0-9]* "$SOCK"
 	rm -f "$STATE"
+	unset VPID APID
 	subkill              # 字幕抽取那条 ffmpeg 必须跟着死，不然它继续满速拉整片
 	fbcon_release        # 停止后把命令行还给人
 	drm_restore          # 桌面该回来了
@@ -1791,6 +1835,10 @@ vol_step() {
 
 do_key() {
 	ACT=${1:-}
+	# quit 不依赖 state：state 丢的时候它必须照样能停（返回键=退出）
+	case "$ACT" in
+	quit) do_stop; return 0 ;;
+	esac
 	load_state || { say "遥控器：没有在放的片子"; return 1; }
 	# state 里只存 base64 的源地址：dur_secs 要用 $SRC 问 ffprobe，先解出来
 	SRC=$(dec "${SRCB64:-}")
