@@ -472,6 +472,11 @@ static double t_rd_acc, t_dq_acc, t_sub_acc, t_qb_acc, t_poll_acc, t_pump_acc;
 static double t_cpt_acc, t_fil_acc; static int n_cpt, n_fil, n_rd;
 static double t_hist[4]; static int n_hist[4]; static size_t b_hist[4];
 static double t_slp_acc; static int n_slp; static double t_frame0;	/* 播放器自己配速睡觉的时间 */
+/* 配速提前量（ms，tgt = due - 本值/1000）：present 自己会等一个 vblank，
+ * 睡到 due 再提交等于把提交时刻的相位交给调度器，落在 vblank 边界之后就
+ * 白等一整格。取半个刷新周期当前移，和 RAW 管道（run_raw_sink 的
+ * tgt = due - vbl/2）同一套；PACE_FWD=ms 可直接覆盖（调参/对照用）。 */
+static double g_pace_fwd_ms;
 static double t_loop;	/* 上一轮主循环的时刻，用来识别"进程被冻住过" */
 
 /* 编解码格式。驱动侧 meson-vdec 两种都支持（vdec_platform.c 的 sm1/g12
@@ -4785,8 +4790,23 @@ int main(int argc, char **argv)
 		 * 说明这一帧再怎么等也补不回来了，只能丢。0 关掉丢帧做对照。 */
 		if (getenv("DROP_LATE"))
 			g_drop_late = atof(getenv("DROP_LATE"));
-		else if (g_drop_late < 0 && g_play_fps > 0)
-			g_drop_late = 1000.0 / g_play_fps;
+		else if (g_drop_late < 0 && g_play_fps > 0) {
+			double fr = 1000.0 / g_play_fps;
+
+			/* 一帧是"刚好补不回来"的界线，4K 上太紧：解码 + 上屏
+			 * 的抖动本身就有 50~90ms，按 42ms 判死会把偶发迟到放大
+			 * 成连续丢帧 —— 而且丢掉的帧不会让 due 往后走（due 只
+			 * 跟 got 走），于是越丢越晚、越晚越丢，一路丢到 anc 撞
+			 * 下限，实测 24fps 的片子只剩 18.5fps。给 1.5 帧，大
+			 * 画面再兜到不低于 60ms。 */
+			if ((long)capw * (long)caph > 1920L * 1088L) {
+				if (fr * 1.5 < 60.0) fr = 60.0;
+				else fr *= 1.5;
+			} else {
+				fr *= 1.5;
+			}
+			g_drop_late = fr;
+		}
 		if (g_drop_late < 0) g_drop_late = 0;
 		if (getenv("NOPACE")) {
 			g_play_fps = 0;
@@ -4797,8 +4817,13 @@ int main(int argc, char **argv)
 		if (!rend)
 			die("render_open");
 		t_play0 = now_s();
-		printf("PACE: render_has_pace=%d fps=%.2f lead=%.1f\n",
-		       render_has_pace(rend), g_play_fps, g_play_lead);
+		/* 提前半个 vblank 提交（nowait 后端不等 flip，就不用前移） */
+		g_pace_fwd_ms = glout_nowait() ? 0.0 : glout_vblank_ms() / 2.0;
+		if (getenv("PACE_FWD"))
+			g_pace_fwd_ms = atof(getenv("PACE_FWD"));
+		printf("PACE: render_has_pace=%d fps=%.2f lead=%.1f drop_late=%.0fms "
+		       "fwd=%.1fms\n", render_has_pace(rend), g_play_fps,
+		       g_play_lead, g_drop_late, g_pace_fwd_ms);
 		/* 字幕：play.sh 把同目录同名的 .ass 落到 /tmp/play.sub.ass 再传
 		 * SUB 进来。这条路（121 的进程内硬解 + render_gl）以前只在
 		 * run_raw_sink 里开过 libass，所以 121 上一行 SUB: 都没打过、
@@ -5520,9 +5545,18 @@ no_stall:;
 			if (rend && !dropped && g_play_fps > 0 &&
 			    !render_has_pace(rend)) {
 				double nn = now_s();
+				/* 睡到 due 之前半个 vblank，而不是睡到 due：
+				 * present 提交后要等"下一个 vblank"才上屏，睡到
+				 * due 的提交时刻相对 vblank 是随机的，只要落在
+				 * 边界之后就白等一整格（4K@24 实测 1/4 的帧这样
+				 * 错过 vblank，24fps 的片子只剩 18.5fps）。前移
+				 * 半格让它正好赶在 vblank 之前排进队。RAW 管道
+				 * 早就是这么干的（run_raw_sink 的 tgt = due -
+				 * vbl/2），这条进程内硬解的路一直漏着。 */
+				double tgt = due - g_pace_fwd_ms / 1000.0;
 
-				if (due > nn) {
-					usleep((useconds_t)((due - nn) * 1e6));
+				if (tgt > nn) {
+					usleep((useconds_t)((tgt - nn) * 1e6));
 					t_slp_acc += now_s() - nn;
 					n_slp++;
 				}

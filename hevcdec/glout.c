@@ -825,37 +825,51 @@ static int kms_pick(void)
 	 * 这块板都认，直接切到同刷新率，一帧一个 vblank。
 	 * 只在「同分辨率、找到了跟片源差 <0.6Hz 的模式」时才切，切不动就
 	 * 老老实实留在首选模式（REFRESH_MATCH=0 也能关）。
+	 *
+	 * 4K 上别切：切过去只有 41.7ms 一格、零余量，而一次上屏/解码的抖动
+	 * 就有 10~90ms，任何一次抖动都直接吞掉一整格且再也补不回来 ——
+	 * 121 上实测 3840x2160@24 只有 20.0fps（frame_pos 22.9s 走了 19.0s，
+	 * 越播越落后，音频一路领先 6~13s）。留在 3840x2160@60 有 2.5 格
+	 * 余量，同一段片子实测 23.90fps、submit 只 2.2ms/帧、不丢帧不漂移；
+	 * 代价是 3:2 重复的轻微顿。REFRESH_MATCH=1 可以强制按老逻辑切。
 	 */
-	if (g.src_fps >= 23.0 && (!getenv("REFRESH_MATCH") ||
-				  atoi(getenv("REFRESH_MATCH")))) {
-		static const double cand[] = { 23.976, 24, 25, 29.97, 30, 50,
-					       59.94, 60 };
-		double want = cand[0], bd = 1e9, bestd = 1e9;
-		int bj = -1, j;
+	{
+		int big = (long)g.dw * (long)g.dh > 1920L * 1088L;
+		int want_match = getenv("REFRESH_MATCH") ?
+			atoi(getenv("REFRESH_MATCH")) : !big;
 
-		for (j = 0; j < (int)(sizeof(cand) / sizeof(cand[0])); j++) {
-			double d = fabs(cand[j] - g.src_fps);
+		if (g.src_fps >= 23.0 && want_match) {
+			static const double cand[] = { 23.976, 24, 25, 29.97, 30,
+						       50, 59.94, 60 };
+			double want = cand[0], bd = 1e9, bestd = 1e9;
+			int bj = -1, j;
 
-			if (d < bd) { bd = d; want = cand[j]; }
-		}
-		if (fabs(mode_fps(&g.mode) - want) > 0.6) {
-			for (j = 0; j < conn->count_modes; j++) {
-				drmModeModeInfo *m = &conn->modes[j];
-				double mf = mode_fps(m), d;
+			for (j = 0; j < (int)(sizeof(cand) / sizeof(cand[0])); j++) {
+				double d = fabs(cand[j] - g.src_fps);
 
-				if (m->hdisplay != g.dw || m->vdisplay != g.dh)
-					continue;
-				d = fabs(mf - want);
-				if (d < bestd) { bestd = d; bj = j; }
+				if (d < bd) { bd = d; want = cand[j]; }
 			}
-			if (bj >= 0 && bestd <= 0.6) {
-				unsigned or = g.mode.vrefresh;
+			if (fabs(mode_fps(&g.mode) - want) > 0.6) {
+				for (j = 0; j < conn->count_modes; j++) {
+					drmModeModeInfo *m = &conn->modes[j];
+					double mf = mode_fps(m), d;
 
-				g.mode = conn->modes[bj];
-				printf("GLOUT: 刷新率对片源 %.3ffps：%ux%u@%u → "
-				       "%ux%u@%.2f（一帧一 vblank）\n",
-				       g.src_fps, g.dw, g.dh, or, g.dw, g.dh,
-				       mode_fps(&g.mode));
+					if (m->hdisplay != g.dw ||
+					    m->vdisplay != g.dh)
+						continue;
+					d = fabs(mf - want);
+					if (d < bestd) { bestd = d; bj = j; }
+				}
+				if (bj >= 0 && bestd <= 0.6) {
+					unsigned or = g.mode.vrefresh;
+
+					g.mode = conn->modes[bj];
+					printf("GLOUT: 刷新率对片源 %.3ffps："
+					       "%ux%u@%u → %ux%u@%.2f"
+					       "（一帧一 vblank）\n",
+					       g.src_fps, g.dw, g.dh, or,
+					       g.dw, g.dh, mode_fps(&g.mode));
+				}
 			}
 		}
 	}
