@@ -20,13 +20,24 @@
 | 4K H.264 23.976 · 123 | AVDEC 零拷贝上屏 | 25s **582 帧**；走 play.sh **788 帧 / 33.58s ≈23.5fps**（满帧 23.976，xrun=0） |
 | 4K HEVC **Main10** · 123 | AVDEC | `AVDEC_BENCH=200` → 4.448s = **45fps** |
 | 4K HEVC（裸解上限）· 123 | cedrus 只解不上屏 | **54fps** |
-| 4K H.264 · 121 | 播放器自解 meson-vdec（MPLANE） | 300 帧 ≈**29fps（1.22×）** |
-| 1280x720 HEVC · 121 | 同一二进制 | `decoded=242/242 AUs, resets=0`，上屏 **29.7fps** |
+| 4K H.264 · 121 | 播放器自解 meson-vdec（MPLANE） | `decoded=96/96 AUs, resets=0`，e2e **22.75fps**（片源 24fps，96 帧短片含起播开销；mpv `v4l2m2m` 长跑对照 29fps/1.22×） |
+| 1280x720 HEVC · 121 | 同一二进制 | `decoded=242/242 AUs, resets=0`，上屏 **29.7fps**；2026-12-04 回归 30s 播到 `au=603` 满帧、无丢帧 |
 | 1280x720 HEVC · 123 | 同一二进制 | `RAWIN: 结束 240 帧`，30fps，xrun=0 |
 
 软解与硬解是数量级差距，不是百分比差距：**解码器认没认到 V4L2 M2M 设备，决定这条链生死**。
 `v4l2request` / `meson-vdec` 任一环没接上（设备号探错、media 设备挑成 uvcvideo），
 表现就是「一直卡、配速锚点反复重设」，而不是报错——这是本仓最容易踩的静默失败。
+
+**同二进制双机实测（2026-12-04，推的是同一个 md5 `02ec0bc0…`）**
+
+| 盒子 | 片源 | 日志认到的平面 | 结果 |
+|---|---|---|---|
+| 121 | 1280x720 HEVC30 | `cap geom(mplane): 1280x720 planes=2 bpl=1280 Y=983040 C=491520` + `dmabuf: buf0 fd=8/9（NV12M 两块）` | 30s 播到 `au=603`、`out_nfree=8/8`、无丢帧，`play.sh status` 位置 30s，停后桌面自动回来 |
+| 121 | 3840x2160 H.264 24 | 同上但 `Y=8323072 C=4161536` | `RESULT decoded=96/96 AUs, resets=0`，`PERF decode=23.67fps e2e=22.75fps`，`GLOUT: scanout 3 x 3840x2160 走 dma_heap` |
+| 123 | 1280x720 HEVC30 | 单平面（`HW_DEC=1` → RAW 链路） | `RAWIN: 1280x720 @30.000fps 硬件解码（ffmpeg v4l2request）`，正常上屏，停后桌面回来 |
+
+也就是说：**同一个二进制在 121 走 MPLANE、在 123 走单平面，两边的日志各自认对了**，
+4K 在两台都是硬解。这是「运行期自判」这个设计的实测证据，不是纸面推演。
 
 ## 2. 两盒差异（实测）
 
@@ -41,7 +52,7 @@
 | 系统 ffmpeg | 7.1.5 Debian，`-hwaccels` **无** `v4l2request` | `/opt/ffmpeg-hw/ffmpeg`，**有** `v4l2request` |
 | 解码归属 | **播放器自解**（meson 是 stateful，直接喂 AU 即可） | 进程内 libavcodec `v4l2request`（stateless 控制交给 ffmpeg） |
 | 上屏 | `vout.c` 直投 plane | dmabuf → EGLImage → FBO → `present_atomic`（GPU 缩到 1440p） |
-| 实测 4K | 29fps（1.22×） | H.264 23.5fps 满帧 / Main10 45fps |
+| 实测 4K | H.264 e2e 22.75fps（片源 24） | H.264 23.5fps 满帧 / Main10 45fps |
 
 两盒推的是**同一个二进制**；差异全部由运行期探测决定，不靠部署时挑版本。
 
