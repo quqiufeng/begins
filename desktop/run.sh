@@ -5,6 +5,34 @@ export DESKTOP_HOME=/root
 export DESKTOP_FONT_DIR=/opt/reader/assets/fonts
 # 直投统一由 /opt/drm/direct-env.sh 决定（驱动 + LD_PRELOAD 补丁 + seat/runtime 目录）
 . /opt/drm/direct-env.sh
+
+# 清掉占着 DRM master 的音乐进程（mpv）。
+# desktop.service 是 KillMode=process：systemd 停 unit 只杀 run.sh 这个主进程，
+# 子进程（music.sh + mpv）原地留在 cgroup 里不管 —— 这是故意的，否则
+# 「桌面让 master 给播放器」那条路会被 systemd 连播放器一起收掉。代价是
+# 上一轮的音乐 mpv 能活过重启，继续握着 master，于是这里 SDL_Init 直接
+# "kmsdrm not available"，5 秒后 Restart=always 再撞一次，无限转。
+# 只清 mpv（音乐），播放器 v4l2hevc-aarch64 不碰：那是「让 master」场景，
+# 桌面此时本来就不该抢屏。
+drm_evict_music() {
+	_killed=0
+	# 先清 music.sh 这个 while 循环外壳：只 kill mpv 的话它 2 秒后就把 mpv 又拉
+	# 起来，新 mpv 抢不到 master → "Failed initializing any suitable GPU context"
+	# → 非 143 退出码 → 外壳判定崩溃再拉，无限循环。
+	for _pid in $(pgrep -f '[m]usic\.sh' 2>/dev/null); do
+		kill "$_pid" 2>/dev/null && _killed=1
+	done
+	for _pid in $(pgrep -x mpv 2>/dev/null); do
+		tr '\0' ' ' < "/proc/$_pid/cmdline" 2>/dev/null | grep -q 'gpu-context=drm' || continue
+		kill "$_pid" 2>/dev/null && _killed=1
+	done
+	[ "$_killed" = 1 ] || return 0
+	echo "[run.sh] 清掉残留音乐 mpv（占着 DRM master）" >&2
+	# mpv 收到 SIGTERM 到真正 drop master 有间隙，和 play.sh:drm_yield 一样等一拍
+	sleep 0.3
+	return 0
+}
+drm_evict_music
 # 起桌面之前先排 reserved CMA 的碎片：播放器退出后 CMA 常被切成 order<=4 的
 # 小洞，2560x1440 scanout 要 order 11 的连续块，拿不到就 SEGV + systemd 重启
 # 死循环（"播放结束回桌面卡住/黑屏"）。guard 只做 compact_memory/drop_caches。
