@@ -71,6 +71,14 @@ desktop/deploy/display-adapt.service            /etc/systemd/system/display-adap
 # （display-adapt 还依赖 /usr/local/bin/drm-setmode，那个仓库里没有，见 ensure_units 的跳过逻辑）
 desktop/deploy/display-adapt                    /usr/local/bin/display-adapt                       755
 desktop/deploy/display-adapt.timer              /etc/systemd/system/display-adapt.timer            644
+# 遥控派发底座：desktop/automation 全靠它拿键。单元以前只在盒上手写过一份
+# （123 那份还丢了 [Install] 段，enable 靠残留软链），换盒子/单元被覆盖就是
+# 「遥控彻底没反应、桌面却好好的」。两个 drop-in 也一起收编：
+#   resident —— StartLimitIntervalSec=0 / TimeoutStopSec，握 event* 独占 fd 时来得及放
+#   pathfix  —— 钉住 PATH 与 LUAJIT_EXE，别让它命中别的 luajit
+desktop/deploy/keybd.service                    /etc/systemd/system/keybd.service                  644
+desktop/deploy/keybd-resident.conf              /etc/systemd/system/keybd.service.d/resident.conf  644
+desktop/deploy/keybd-pathfix.conf               /etc/systemd/system/keybd.service.d/pathfix.conf   644
 
 desktop/config.lua                              /opt/desktop/config.lua                           644
 desktop/main.lua                                /opt/desktop/main.lua                             644
@@ -214,10 +222,19 @@ ensure_grabplane() {
 # 用户桌面掀掉；其余三个守护进程（鼠标/微信检测/分辨率适配）没跑就直接拉起来。
 ensure_units() {
 	units=""
-	for u in desktop vmoused wx-detect display-adapt; do
+	for u in desktop vmoused keybd wx-detect display-adapt; do
 		ssh -n "$HOST" "[ -e /etc/systemd/system/$u.service ]" && units="$units $u"
 	done
 	[ -n "$units" ] || return 0
+	# keybd 的 ExecStart 是 /opt/reader/bin/luajit /opt/keybord/keybd.lua 两个绝对路径：
+	# 少一个就是 203/EXEC 的 failed，而 failed 比 inactive 更糟（验证时会被当异常，
+	# 且 Restart=always 会每 2s 撞一次）。没装 reader 的盒子直接摘掉，别硬 enable。
+	# 注意它不握 card0（只抓 /dev/input/event*），play.sh 的 drm_sweep 不会碰它。
+	if ! ssh -n "$HOST" "[ -x /opt/reader/bin/luajit ] && [ -f /opt/keybord/keybd.lua ]"; then
+		units=$(echo " $units " | sed 's/ keybd / /' | sed 's/^ *//;s/ *$//')
+		echo "  跳过 keybd（盒上缺 /opt/reader/bin/luajit 或 /opt/keybord/keybd.lua）"
+		[ -n "$units" ] || { ssh -n "$HOST" "systemctl daemon-reload"; return 0; }
+	fi
 	# display-adapt 除了自己的脚本，还要 /usr/local/bin/drm-setmode（改分辨率用，仓库里
 	# 一直没有这份源码）。缺它硬 enable 就是每 120s 产一条 failed —— 直接从名单摘掉，
 	# 脚本和 timer 照样落盘，等哪个盒子真有 drm-setmode 时再启用。
