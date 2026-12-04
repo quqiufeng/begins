@@ -219,6 +219,31 @@ ssh root@192.168.1.121 \
 > 待修（C 侧）：GL 路径缺 vblank 节拍器、GL 不累加 `pc.flips`、DRM 路径
 > CPU tonemap 对 10bit 源 190ms/帧。
 
+### 1.2.2 编进播放器的那份 FFmpeg（`v4l2request`）：基于 8.0.git + 2 处改动
+
+4K 那条 `AVDEC` 路径**没有 ffmpeg 进程**——libavcodec 是静态链进
+`v4l2hevc-aarch64` 的。那份 FFmpeg 是 chewitt 的分支，不是官方发行版：
+
+| 项 | 值 |
+|---|---|
+| 上游 | `https://github.com/chewitt/FFmpeg.git` 分支 **`v4l2request-v3-rkvdec`** |
+| 基线提交 | `85a9aebccf0feee24160d046ec101c9141f8be5c`（2024-07-15） |
+| 基于的官方版本 | **FFmpeg `8.0.git` 开发树**：`libavcodec 62.23.100` / `libavformat 62.8.100` / `libavutil 60.20.100`（二进制里 `Lavf/62.8.100`） |
+| 我们的改动 | `configure` 去 libudev 依赖；`libavutil/hwcontext_v4l2request.c` 把设备发现从 udev 换成 sysfs 扫描（含 `/dev/media*` 回退，盒子内核没有 `/sys/class/media`） |
+
+**改动的原文、上游基线、configure 全参数、复现步骤都在
+[`ffmpeg-v4l2request/`](../ffmpeg-v4l2request/README.md)（`README.md` + `VERSION` +
+`patches/0001,0002`）。要对齐或重编，看那个目录，别看这里。**
+
+为什么必须用这个分支：**官方 7.1 / 6.1 已删除 `v4l2-request`**（stateless 硬解），
+盒子上的 mpv 只认 stateful `v4l2m2m`，cedrus 是 stateless → 只有这一支能走通。
+
+盒子上同时有三份 ffmpeg，别搞混（`ffmpeg-v4l2request/README.md` §6 有完整对照）：
+
+- **4K（`AVMODE=1`）**：静态编进 `v4l2hevc-aarch64` 的 `~/ffbuild/chew` 那四个 `.a`
+- **1080p 及以下管道**：`/opt/ffmpeg-hw/ffmpeg`（独立可执行，带 `v4l2request`）
+- **字幕 `srt → ass`**：`/usr/bin/ffmpeg`（Debian 13 的 7.1.5，**无** `v4l2request`）
+
 ### 1.3 `-t` 输出怎么读
 
 ```
