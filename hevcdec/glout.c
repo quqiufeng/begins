@@ -693,6 +693,7 @@ static struct {
 	double src_fps;		/* 片源帧率：用来把屏幕刷新率对到片源，避免 24p@60Hz 抖 */
 	int glfin;		/* GLFIN=1：不用 EGL native fence，逐帧 glFinish */
 	unsigned long n_commit_ebusy;
+	int commit_errno;	/* 最近一次提交失败的 errno（present_fail 用） */
 } g;
 
 /* 收一次 GPU 完成时间。perf 开时 glFinish 把它变成真实耗时——不加 glFinish
@@ -1144,6 +1145,28 @@ static void record_flip(double t_req);
 /* 每帧都失败时别刷屏：同一条错误只喊前 3 次，之后每 60 次喊一次。
  * 屏幕不动的时候日志里 80 行一样的字，看不出是哪个错在先。
  */
+/* 上屏被拒时只说「这帧没上屏」等于没说。把 errno + master 一起打出来，
+ * 三种病因一眼分开：别人握着 master（EACCES/EBUSY）、平面配置被内核拒
+ * （EINVAL/ERANGE = 缩放或格式）、分不出 buffer（ENOMEM）。
+ * 每帧都失败时按 3 次 + 每 60 次限流，别让日志盖住真正的第一条错。
+ */
+static void present_fail(const char *how)
+{
+	static long n;
+	int e = g.commit_errno;
+	const char *hint = "";
+
+	if (e == EACCES || e == EBUSY)
+		hint = " — 不是 DRM master：桌面或野进程还握着 card0";
+	else if (e == EINVAL || e == ERANGE)
+		hint = " — 内核拒了平面配置（缩放/格式/尺寸）";
+	else if (e == ENOMEM)
+		hint = " — 分不出 buffer 或 flip 事件队列满";
+	if (++n > 3 && (n % 60)) return;
+	printf("GLOUT: 上屏被拒（%s）errno=%d %s master=%d%s\n",
+	       how, e, strerror(e), g.master, hint);
+}
+
 static void err_ratelimit(const char *what, int e)
 {
 	static int last = -1;
@@ -1228,6 +1251,7 @@ static int present_atomic(uint32_t fbr, int fence_fd)
 	 */
 	if (fence_fd >= 0) close(fence_fd);
 	if (ret) {
+		g.commit_errno = errno;
 		err_ratelimit("atomic commit", errno);
 		g.drops++;
 		return -1;
@@ -1954,6 +1978,17 @@ void glout_stats(double *draw_sum, double *draw_max, double *swap_sum,
  * 调用方（播放器的 PERF 行）必须两者都报：只报成功次数时，
  * 「一帧都没上屏」和「上屏很慢」在数字上长得一模一样。
  */
+/* 屏幕模式：PLAY 汇总里的 screen=WxH@Hz 以前在 gl 后端恒为 0x0@0
+ * （只有 drm 后端填过），于是一张「看不出放的是哪个模式」的汇总表 ——
+ * 4K 片源到底有没有真上 4K、刷新率有没有对上片源，全看不见。
+ */
+void glout_mode_info(unsigned *dw, unsigned *dh, unsigned *refresh)
+{
+	if (dw) *dw = g.dw;
+	if (dh) *dh = g.dh;
+	if (refresh) *refresh = g.dw ? (unsigned)(mode_fps(&g.mode) + 0.5) : 0;
+}
+
 void glout_present_stats(long *sub, unsigned *shown, long *drops, int *master)
 {
 	if (sub) *sub = g.sub;
@@ -2904,8 +2939,8 @@ swap:
 		else glFinish();
 		if (present_atomic(g.sb[g.sbi].fb, ff) == 0)
 			g.presented++;
-		else if (g.drops == 1)
-			printf("GLOUT: 上屏被拒——解码和渲染继续，但这帧没上屏\n");
+		else
+			present_fail("dma_heap 环");
 		g.s_flip += now_s() - tf;
 		g.sbi = (g.sbi + 1) % g.nsb;
 		return 0;
@@ -2964,9 +2999,8 @@ swap:
 		tf = now_s();
 		if (present_atomic(fbr, ff) == 0)
 			g.presented++;
-		else if (g.drops == 1)
-			/* 第一次就失败：一次性说清「解码还在跑但屏幕不会变」 */
-			printf("GLOUT: 上屏被拒——解码和渲染继续，但这帧没上屏\n");
+		else
+			present_fail("GBM+atomic");
 		g.s_flip += now_s() - tf;
 	} else {
 	double tf = now_s();

@@ -5712,6 +5712,14 @@ no_stall:;
 		       rs.submitted, rs.shown, rs.dropped, rs.aborted, rs.pending,
 		       rs.misses, rs.late, rs.late_ms_max, el,
 		       el > 0 ? rs.shown / el : 0.0);
+		/* 交了 N 帧但一帧没上屏 = 屏幕不会变。这条以前只在 glout 里
+		 * 打一行「上屏被拒」，汇总表里看不出病因，于是被当成「解码慢」。
+		 */
+		if (rs.submitted > 0 && rs.shown == 0)
+			printf("PLAY: 一帧都没上屏（submit=%d shown=0）%s\n",
+			       rs.submitted,
+			       rs.master ? "" :
+			       "——没拿到 DRM master：桌面/野进程占着 card0");
 		if (rs.draw_ms_sum > 0)
 			if (g_drop_n)
 			printf("PLAY: 落后丢帧 %ld 帧（阈值 %.0fms，%.2f%%）\n",

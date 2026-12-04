@@ -52,6 +52,7 @@ struct render_stats {
 	unsigned sw, sh;	/* 源尺寸 */
 	unsigned dw, dh;	/* 屏幕模式 */
 	unsigned refresh;	/* Hz */
+	int master;		/* 后端当前是否握着 DRM master（shown=0 时的头号嫌疑） */
 	double t_first, t_last;	/* 首/末帧上屏时刻（CLOCK_MONOTONIC） */
 
 	/* GL 路径的耗时账；drm 路径恒为 0 */

@@ -537,3 +537,72 @@ ssh root@X96 'systemctl stop desktop.service console-wall.service; systemctl mas
 # 测完必须还原
 ssh root@X96 'systemctl unmask --runtime desktop.service; systemctl start console-wall.service desktop.service'
 ```
+
+## 4K 片源：不流畅到底是谁的锅（121 实测，2026-12-04）
+
+一次 4K H.264（`风S律师 S03E01` 3840x2160@23.98）的排查把三个「看起来是性能问题」
+的东西分了类。结论先放这里：**先把病因分对，再谈优化**。
+
+### 1) 被 0.32x「降频播放」误伤（已修）
+
+`play.sh` 原来的规则是 `VW > 1920 → RATE=0.32`：画面去掉 `-re` 自由推进，
+声音用 `atempo=0.5,atempo=0.64` 放慢，整条链走慢动作。这条实测值来自 123 的
+**cedrus** 链路（4K HEVC 10bit ~11fps，叠 GL 放大到 1440p 后 ~0.32x），
+但它按分辨率一刀切，把跑得动 4K 的机器也一起放慢了。
+
+现在改成按**走哪条解码链**判断，不由分辨率判断：
+
+```sh
+if [ "$VW" -gt 1920 ] && [ "${HW_DEC:-0}" = 1 ]; then RATE=0.32; else RATE=1; fi
+```
+
+`HW_DEC=1` 只出现在 ffmpeg 有 `v4l2request` + 有 `/dev/media*`（= cedrus/123）的分支；
+121 的 meson-vdec 是播放器自解（`HW_DEC=0`），4K H.264 实测 23.6fps 满帧，
+现在按 1x 原速播。`PLAY_RATE=0.32` 仍可手动指定。
+
+实测对照（121，同一片段，`PLAY_RATE` 不设）：
+
+```
+改前：play.sh: 降频播放：3840x2160 硬解跟不上，整体 0.32x
+改后：（无此行）ffmpeg 命令行里也没有 atempo
+      PLAY: submit=434 shown=434 drop=0 abort=0 pending=0 miss=0 late=0 elapsed=18.40s -> 23.6 fps
+```
+
+### 2) 60Hz 上的 3:2 顿 vs 24Hz 的掉帧（设计取舍，不是 bug）
+
+```
+@60Hz：screen=3840x2160@60  submit=384 shown=384 drop=0 -> 23.7 fps   ← 一帧占 2/3 格，轻微顿
+@24Hz：screen=3840x2160@24  submit=335 shown=335 drop=0 -> 21.9 fps   ← 一格一帧、零余量，12% 帧被配速丢掉
+```
+
+`glout.c` 的「刷新率对片源」逻辑对 4K **故意不切**（`big` 判定 + `REFRESH_MATCH=1` 可强制）。
+原因写在那段注释里、现在复测仍然成立：41.7ms 一格没有余量，一次解码/上屏抖动就吞掉整格
+且补不回来，画面越播越落后。留在 60Hz 有 2.5 格余量、帧率满，代价是轻微 3:2 顿。
+
+要 A/B 就直接跑 `REFRESH_MATCH=1`，别改默认值。
+
+### 3) 「一帧都没上屏」不再是一句无信息的话（已修）
+
+以前 `submit=N shown=0` 时日志只有一行「上屏被拒——解码和渲染继续」，汇总表里
+`screen=0x0@0`，于是被误读成「解码/GPU 慢」。现在：
+
+- `glout.c` 的 `present_fail()` 带出 `errno` + `master` + 病因提示（不是 master /
+  平面配置被拒 / 分不出 buffer），按 3 次 + 每 60 次限流；
+- `struct render_stats` 增 `master` 字段，`PLAY` 汇总在 `shown=0` 时直接说
+  「没拿到 DRM master：桌面/野进程占着 card0」；
+- gl 后端补上 `glout_mode_info()`，`screen=` 现在真有值（以前恒 `0x0@0`）。
+
+### 4) 谁握着 card0：`drm_sweep`
+
+`systemctl stop desktop` 只管 systemd 拉起的那条。实测盒子上还能剩下手工起的
+`/opt/desktop`（luajit main.lua）、上一场 `kill -9` 的播放器、甚至一个继承了
+card0 fd 的 `sleep infinity`。`play.sh` 在 `drm_yield` 之后加了 `drm_sweep`：
+
+```
+play.sh: 回收占着 card0 的野进程 671475（v4l2hevc-aarch64 ...）
+play.sh: 注意：346（sleep infinity）握着 card0，不是认识的桌面/播放器，不动
+```
+
+只动认识的目标（main.lua/desktop/luajit/v4l2hevc/mpv/SDL/weston/cage/Xorg），
+其中先 `TERM` 再 `KILL`；不认识的一律只报不动——误杀比不杀更难查。`DRM_SWEEP=0` 可关。
+同时看门狗子 shell 起手关掉 3..63 的继承 fd，免得播放器退了还有人「握着」card0。

@@ -332,6 +332,7 @@ fbcon_watch() {
 	printf '%s\n' "$_self" > "$_own"
 	setsid sh -c '
 self='"$_self"'; bind='"$_b"'; own='"$_own"'
+_i=3; while [ "$_i" -lt 64 ]; do eval "exec $_i>&-" 2>/dev/null; _i=$((_i+1)); done
 n=0
 while :; do
 	sleep 1
@@ -362,6 +363,49 @@ drm_yield() {
 		say "桌面已暂停：DRM master 让给播放器（播完自动回来）"
 		sleep 0.3       # 等它真正 drop master，不然还是 -EBUSY
 	fi
+	return 0
+}
+
+# 停掉 desktop.service 只解决「systemd 自己拉起的那条」。实测还可能剩下
+# 手工起的 /opt/desktop（luajit main.lua）、上一场 kill -9 没退干净的播放器、
+# 甚至一个继承着 card0 fd 的 sleep —— 它们握着 master，新播放器每帧提交都被
+# 拒，日志只有「上屏被拒」，看着像解码/GPU 慢。
+# 只动认识的目标（桌面/播放器/常见合成器），别的只报不动：万一以后有别的
+# 合法使用者，误杀比不杀更难查。DRM_SWEEP=0 可关。
+drm_sweep() {
+	[ "${DRM_SWEEP:-1}" = 0 ] && return 0
+	_mine=$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ')
+	for _f in /proc/[0-9]*/fd/*; do
+		[ "$(readlink "$_f" 2>/dev/null)" = /dev/dri/card0 ] || continue
+		_p=${_f#/proc/}; _p=${_p%%/*}
+		[ "$_p" = "$$" ] && continue
+		_c=$(tr -d '\000' < "/proc/$_p/cmdline" 2>/dev/null | tr '\000' ' ')
+		_pg=$(ps -o pgid= -p "$_p" 2>/dev/null | tr -d ' ')
+		[ -n "$_mine" ] && [ "$_pg" = "$_mine" ] && continue   # 自己这条管道
+		case "$_c" in
+		*main.lua*|*desktop*|*luajit*|*v4l2hevc*|*mpv*|*SDL*|*weston*|*cage*|*Xorg*)
+			say "回收占着 card0 的野进程 $_p（${_c% }）"
+			kill -TERM "$_p" 2>/dev/null
+			;;
+		*)
+			say "注意：$_p（${_c% }）握着 card0，不是认识的桌面/播放器，不动"
+			;;
+		esac
+	done
+	sleep 0.4
+	for _f in /proc/[0-9]*/fd/*; do
+		[ "$(readlink "$_f" 2>/dev/null)" = /dev/dri/card0 ] || continue
+		_p=${_f#/proc/}; _p=${_p%%/*}
+		[ "$_p" = "$$" ] && continue
+		_c=$(tr -d '\000' < "/proc/$_p/cmdline" 2>/dev/null | tr '\000' ' ')
+		case "$_c" in
+		*main.lua*|*desktop*|*luajit*|*v4l2hevc*|*mpv*|*SDL*|*weston*|*cage*|*Xorg*)
+			say "  还在，kill -KILL $_p"
+			kill -KILL "$_p" 2>/dev/null
+			;;
+		esac
+	done
+	sleep 0.2
 	return 0
 }
 
@@ -601,9 +645,17 @@ do_play() {
 	if [ -z "$RATE" ]; then
 		case "${VW:-0}" in
 		''|0|*[!0-9]*) RATE=1 ;;
-		# 0.32 是实测值：4K 单帧解码 0.42x，但叠加 GL 放大到 1440p 后整条
-		# 链路只有 ~0.32x；定 0.45 会变成"画面追不上被放慢的音频"，越放越落后。
-		*) if [ "$VW" -gt 1920 ]; then RATE=0.32; else RATE=1; fi ;;
+		# 0.32 是 cedrus 那条链的实测值（4K HEVC 10bit ~11fps，叠 GL 放大到
+		# 1440p 后 ~0.32x；定 0.45 会变成"画面追不上被放慢的音频"）。
+		# 但它只对 HW_DEC=1（ffmpeg v4l2request / cedrus）成立：121 的
+		# meson-vdec 自解 4K H.264 实测 23.9fps 满帧（shown=306/12.8s），
+		# 按 VW>1920 一刀切会把好机器也放成慢动作（声音 atempo 0.32x）。
+		# 所以：能不能原速由「走哪条解码链」决定，不由分辨率决定。
+		*) if [ "$VW" -gt 1920 ] && [ "${HW_DEC:-0}" = 1 ]; then
+			RATE=0.32
+		   else
+			RATE=1
+		   fi ;;
 		esac
 	fi
 	RE="-re"; ATEMPO=""
@@ -650,6 +702,7 @@ do_play() {
 	fbcon_watch
 	cleanup_old
 	drm_yield           # 桌面握着 DRM master 时先让它撒手，否则一帧不上屏
+	drm_sweep           # 再把 systemd 管不到的野进程清掉（否则照样一帧不上屏）
 	: > "$LOG"
 	# 每一次起播都是新的一场：上一场残留的排队量（/tmp/play.seek.pend）必须
 	# 清掉。实测残留 240s 被并进来 → 目标 277s 超过片长 → ffmpeg "Output file

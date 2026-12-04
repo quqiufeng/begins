@@ -37,6 +37,7 @@ void glout_perf_print(void);
 void glout_stats(double *draw_sum, double *draw_max, double *swap_sum,
 		 unsigned *frames);
 void glout_present_stats(long *sub, unsigned *shown, long *drops, int *master);
+void glout_mode_info(unsigned *dw, unsigned *dh, unsigned *refresh);
 #endif
 
 /* 和 v4l2hevc.c 的 now_s() 同一个时钟域，只为本文件记上屏时刻 */
@@ -182,9 +183,11 @@ static void gl_get_stats(struct renderer *r, struct render_stats *st)
 	st->submitted = (int)sub;
 	st->shown = (int)shown;
 	st->dropped = (int)drops;
+	st->master = master;
 	p->frames = frames;
 	st->sw = p->sw;
 	st->sh = p->sh;
+	glout_mode_info(&st->dw, &st->dh, &st->refresh);
 	st->t_first = p->t_first;
 	st->t_last = p->t_last;
 	/* glout_stats 给的是秒（它自己按 now_s() 累计），字段名是 ms——
