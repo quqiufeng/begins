@@ -216,8 +216,21 @@ md5sum configure libavutil/hwcontext_v4l2request.c
 | 场景 | 用的是谁 | 性质 |
 |---|---|---|
 | **4K 播放（`AVMODE=1`）** | **`~/ffbuild/chew` 的 `.a` → 静态编进 `v4l2hevc-aarch64`** | 自己编的，本目录记录的改动全在这份里；**没有 ffmpeg 进程** |
-| 1080p 及以下（管道路径） | `/opt/ffmpeg-hw/ffmpeg` | 自己交叉编的**独立可执行**（另一份，带 `--enable-libudev`，是去 udev 改造之前的产物）；`play.sh:59-62` 按这个顺序优先找它（`FFMPEG=…` 覆盖在 `:56`） |
+| 1080p 及以下（管道路径 / 探测 / 音频） | `/opt/ffmpeg-hw/ffmpeg` | 自己交叉编的**独立可执行**（另一份，带 `--enable-libudev`，是去 udev 改造之前的产物）；`play.sh:59-62` 按这个顺序优先找它（`FFMPEG=…` 覆盖在 `:56`）。**两盒都要装**：动态链接的 `/usr/bin/ffmpeg` 光启动就 582ms（121）/1020ms（123），静态这份 14ms —— 起播那 5 次探测全压在它身上，见 `docs/box-matrix.md` §2.0 |
 | 字幕 `srt → ass` | `/usr/bin/ffmpeg` | Debian 13 官方包 7.1.5，**不带 v4l2-request**，只做 `-c:s ass` |
 
 `play.sh:1431` 的 4K 分支里只有 `AVDEC="$SRC"; export AVDEC`，**完全不碰 `FFMPEG`
 变量**——所以「4K 走的是哪个 ffmpeg」答案是：不走任何 ffmpeg 进程。
+
+### 6.1 部署静态那份（两盒一致）
+
+```sh
+# 121 上原本没有 /opt/ffmpeg-hw，直接从 123 拷同一份二进制
+scp root@192.168.1.123:/opt/ffmpeg-hw/ffmpeg /tmp/ffmpeg-hw
+scp /tmp/ffmpeg-hw root@192.168.1.121:/opt/ffmpeg-hw/ffmpeg
+ssh root@192.168.1.121 'chmod 755 /opt/ffmpeg-hw/ffmpeg; ln -sf /opt/ffmpeg-hw/ffmpeg /usr/local/bin/ffmpeg'
+```
+
+md5 必须一致：`df8af37a1bfbec05f0b0d6b27d2671e4`（20913760 B，`ffmpeg version 904a851`，
+gcc 13.3.0，含 `v4l2request`）。有了它，盒上的 `/usr/local/bin/ffprobe` shim
+（`FF=${FFMPEG:-/opt/ffmpeg-hw/ffmpeg}`）也才有东西可调。
