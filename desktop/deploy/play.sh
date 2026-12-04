@@ -528,6 +528,12 @@ drm_restore() {
 	# scanout（order 11 连续块）拿不到 → CREATE_DUMB ENOMEM → SEGV 重启死循环。
 	# 起之前先 compact 一次（幂等，几毫秒）。
 	[ -x /opt/desktop/cma-guard.sh ] && /opt/desktop/cma-guard.sh
+	# 模式还原：起播时 VOUT_FOLLOW 为 plane 1:1 把屏切到了片源尺寸（1080p），
+	# 退出时屏上还是那个值。桌面 SDL 只沿用 CRTC 现值、自己不设模式，所以
+	# 不还原就等于「播完 1080p 片，桌面也变 1080p」（字号跟着放大 1.5×）。
+	# 此刻播放器已退、master 空着，正是能改的时候；实现在直投层
+	# /opt/drm/direct-env.sh:drm_mode_baseline，这里复用它，不另写一份。
+	[ -r /opt/drm/direct-env.sh ] && ( . /opt/drm/direct-env.sh ) >/dev/null 2>&1
 	systemctl start desktop 2>/dev/null && say "桌面已恢复"
 	return 0
 }
