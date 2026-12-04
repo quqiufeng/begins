@@ -134,6 +134,7 @@ say "VT$VT 上启动 lite（退出：遥控「返回」= ESC，或 lite 里 /exi
 export LITE_ESC_QUIT=1
 # fbterm 的 TERM 是它自己的 terminfo（f/b/fbterm），lite 的 TUI 只吐 ANSI 序列，
 # 走 fbterm 才能拿到 ttf 字形；没有 fbterm 就照旧直跑，至少还能用。
+mkdir -p /opt/lite/ws 2>/dev/null
 cd /opt/lite/ws || cd /
 # lite 自己的退出码单独记一行：openvt 抢不到 console 会返回 8，把它当 lite 的
 # 退出码写进日志只会误导（上一轮就是这么查歪的）。

@@ -61,6 +61,10 @@ desktop/deploy/desktop.service                  /etc/systemd/system/desktop.serv
 desktop/deploy/vmoused.service                  /etc/systemd/system/vmoused.service                644
 desktop/deploy/wx-detect.service                /etc/systemd/system/wx-detect.service              644
 desktop/deploy/display-adapt.service            /etc/systemd/system/display-adapt.service          644
+# 单元 + 它真正的可执行文件要一起推，否则 ExecStart 找不到 → 203/EXEC → failed。
+# （display-adapt 还依赖 /usr/local/bin/drm-setmode，那个仓库里没有，见 ensure_units 的跳过逻辑）
+desktop/deploy/display-adapt                    /usr/local/bin/display-adapt                       755
+desktop/deploy/display-adapt.timer              /etc/systemd/system/display-adapt.timer            644
 
 desktop/config.lua                              /opt/desktop/config.lua                           644
 desktop/main.lua                                /opt/desktop/main.lua                             644
@@ -150,6 +154,19 @@ ensure_units() {
 		ssh -n "$HOST" "[ -e /etc/systemd/system/$u.service ]" && units="$units $u"
 	done
 	[ -n "$units" ] || return 0
+	# display-adapt 除了自己的脚本，还要 /usr/local/bin/drm-setmode（改分辨率用，仓库里
+	# 一直没有这份源码）。缺它硬 enable 就是每 120s 产一条 failed —— 直接从名单摘掉，
+	# 脚本和 timer 照样落盘，等哪个盒子真有 drm-setmode 时再启用。
+	if ! ssh -n "$HOST" "[ -x /usr/local/bin/drm-setmode ]"; then
+		units=$(echo " $units " | sed 's/ display-adapt / /' | sed 's/^ *//;s/ *$//')
+		echo "  跳过 display-adapt（盒上没有 /usr/local/bin/drm-setmode）"
+		ssh -n "$HOST" "systemctl disable --now display-adapt.timer display-adapt.service >/dev/null 2>&1; true"
+		[ -n "$units" ] || { ssh -n "$HOST" "systemctl daemon-reload"; return 0; }
+	fi
+	# /root/lite.sh 是历史入口（remote.lua 桌面没跑时的兜底起 lite、以及手工 SSH 起
+	# lite 都走它）。现在统一到 /opt/desktop/deploy/lite.sh，软链过去免得两份脚本各自
+	# 漂移；软链不覆盖真文件（万一盒上有人手写过）。
+	ssh -n "$HOST" "if [ -f /opt/desktop/deploy/lite.sh ] && { [ ! -e /root/lite.sh ] || [ -L /root/lite.sh ]; }; then ln -sfn /opt/desktop/deploy/lite.sh /root/lite.sh; fi"
 	ssh -n "$HOST" "systemctl daemon-reload; systemctl enable $units 2>/dev/null >/dev/null
 		for u in $units; do
 			[ \"\$u\" = desktop ] && continue
@@ -195,7 +212,13 @@ verify() {
 			if ! systemctl list-unit-files $s.service --no-legend 2>/dev/null | grep -q .; then
 				echo 未安装; exit 0
 			fi
-			if systemctl is-failed --quiet $s.service; then echo failed; exit 0; fi
+			if systemctl is-failed --quiet $s.service; then
+				# 缺 runtime 依赖导致的 failed 不算部署问题（见 ensure_units）
+				if [ \"$s\" = display-adapt ] && [ ! -x /usr/local/bin/drm-setmode ]; then
+					echo '依赖缺(drm-setmode)'; exit 0
+				fi
+				echo failed; exit 0
+			fi
 			if systemctl is-active --quiet $s.service; then echo active; exit 0; fi
 			set -- \$(systemctl show $s.service -p Type -p ConditionResult)
 			case \"\$1\$2\" in
@@ -205,7 +228,7 @@ verify() {
 			esac")
 		printf '  %-14s %s\n' "$s" "$st"
 		case "$st" in
-		active|未安装|oneshot*|条件*) ;;
+		active|未安装|oneshot*|条件*|依赖缺*) ;;
 		*) bad=$((bad + 1)) ;;
 		esac
 	done
