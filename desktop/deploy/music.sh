@@ -37,7 +37,24 @@ DEV=${MUSIC_AO:-}
 if [ -z "$DEV" ] && [ -x /opt/player/audio-dev.sh ]; then
 	DEV=$(/opt/player/audio-dev.sh get 2>/dev/null) || DEV=""
 fi
-DEV=${DEV:-alsa/plughw:CARD=LC2100,DEV=0}
+# 兜底不许写死某张卡：audio-dev.sh 没装（或算不出来）时自己探一遍。
+# 以前这里写死 CARD=LC2100，挪到没这块 USB 声卡的盒子（121）就整片哑掉。
+probe_dev() {
+	for _d in /proc/asound/card*/usbid; do
+		[ -f "$_d" ] || continue
+		_i=$(printf '%s' "$_d" | sed -n 's#/proc/asound/card\([0-9]*\)/usbid#\1#p')
+		_id=$(sed -n "s/^ *$_i \[ *\([^] ]*\) *\].*/\1/p" /proc/asound/cards 2>/dev/null)
+		[ -n "$_id" ] && { printf 'alsa/plughw:CARD=%s,DEV=0' "$_id"; return 0; }
+	done
+	_id=$(aplay -l 2>/dev/null | sed -n 's/^card [0-9]*: \([^ ]*\) \[.*/\1/p' | head -n1)
+	[ -n "$_id" ] && { printf 'alsa/plughw:CARD=%s,DEV=0' "$_id"; return 0; }
+	return 1
+}
+[ -n "$DEV" ] || DEV=$(probe_dev 2>/dev/null) || DEV=""
+# 还探不到就不给 --audio-device，让 mpv 用 ALSA 默认设备，别硬塞一个不存在的卡
+AO_ARGS="--ao=alsa"
+[ -n "$DEV" ] && AO_ARGS="--ao=alsa --audio-device=$DEV"
+printf 'music.sh: 音频输出: %s\n' "${DEV:-ALSA 默认}" >&2
 VOL=${MUSIC_VOL:-50}
 
 # 凭据：mpv 自己不读 .env，这里补给它（歌单里不留密码）
@@ -117,7 +134,7 @@ while :; do
 raise_usb_vol
 mpv --no-config --vo=gpu --gpu-context=drm $GPU_FLAGS --fs --osc=no \
 	--scale="$SCALE" \
-	--ao=alsa --audio-device="$DEV" --volume="$VOL" \
+	$AO_ARGS --volume="$VOL" \
 	--http-header-fields="$AUTH" \
 	--lavfi-complex="$LAVFI" \
 	--osd-level=0 --osd-font="${OSD_FONT:-TsangerJinKai02}" \

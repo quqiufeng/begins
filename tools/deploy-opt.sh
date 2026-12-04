@@ -42,6 +42,7 @@ desktop/deploy/lite-send.lua                    /opt/desktop/deploy/lite-send.lu
 desktop/deploy/wx-map.lua                       /opt/desktop/deploy/wx-map.lua                    644
 desktop/deploy/music.sh                         /opt/player/music.sh                              755
 desktop/deploy/play.sh                          /opt/player/play.sh                               755
+desktop/deploy/audio-dev.sh                      /opt/player/audio-dev.sh                          755
 desktop/deploy/audio-unmute.sh                   /opt/player/audio-unmute.sh                       755
 desktop/deploy/70-usb-audio-unmute.rules         /etc/udev/rules.d/70-usb-audio-unmute.rules       644
 desktop/deploy/pl-osd.lua                       /opt/player/pl-osd.lua                            644
