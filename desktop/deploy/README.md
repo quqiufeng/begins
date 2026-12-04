@@ -20,7 +20,9 @@
 | 仓库文件 | 盒子落点 |
 | --- | --- |
 | `desktop-resident.conf` | `/etc/systemd/system/desktop.service.d/resident.conf` |
+| `keybd.service` | `/etc/systemd/system/keybd.service` |
 | `keybd-resident.conf` | `/etc/systemd/system/keybd.service.d/resident.conf` |
+| `keybd-pathfix.conf` | `/etc/systemd/system/keybd.service.d/pathfix.conf` |
 | `resident-heal.sh` | `/usr/local/sbin/resident-heal.sh`（`chmod +x`） |
 | `resident-heal.units` | 拆成 `/etc/systemd/system/resident-heal.{service,timer}` |
 
@@ -42,6 +44,49 @@
 - `StartLimitIntervalSec=0`：遥控器反复重连/学码失败不能把它永久打成 `failed`。
 - `TimeoutStopSec=20`：它握着一批 `event*` 的独占 fd，停的时候要来得及
   `EVIOCGRAB(0)` 放掉，否则下一任（含重启后的自己）收不到键。
+
+## 遥控/键盘（keybd）：单元以前只在盒上手写（2026-12-04 收编）
+
+`keybd` 是**所有交互的第一入口**：遥控器红外（`sunxi-ir`/`meson-ir`）、USB
+2.4G 遥控的键盘/Consumer Control 几个 event 节点全被它 `EVIOCGRAB` 独占，
+再由 `desktop/core/automation.lua` 按焦点窗口派发成 `nav.ok` / `nav.back`
+这类动作。它躺了的现象特别容易认错——**桌面照常出图、鼠标也能动，就是遥控
+一个键都不灵**，而且没有任何东西报错。
+
+以前它的单元只在盒上手工写了一份，仓库里只有一个 `keybd-resident.conf`
+drop-in，后果是：
+
+- 123 那份 `keybd.service` 连 `[Install]` 段都没有，`enable` 实际靠一条残留软链
+  （`/etc/systemd/system/multi-user.target.wants/keybd.service`）撑着；
+- 换盒子、或者单元被谁覆盖一次，就永久变 `inactive`——我这次接手时 123 已经是
+  `inactive (dead)` 二十多分钟，`enabled` 却显示正常，光看 `is-enabled` 查不出来；
+- 121 上多一个 `pathfix.conf`、123 上多一个 `resident.conf`，两边 drop-in 不一致。
+
+收编后：单元以 121 上那份为准入库（带 `[Install] WantedBy=multi-user.target`），
+两个 drop-in 都进仓库，`tools/deploy-opt.sh` 的 MANIFEST 落这三个文件，
+`ensure_units` 把它纳入 `enable` + 起不来自动 `start` 的名单。
+
+```sh
+# 手动装（deploy-opt.sh 会做同样的事）
+install -d /etc/systemd/system/keybd.service.d
+install -m 644 desktop/deploy/keybd.service        /etc/systemd/system/keybd.service
+install -m 644 desktop/deploy/keybd-resident.conf  /etc/systemd/system/keybd.service.d/resident.conf
+install -m 644 desktop/deploy/keybd-pathfix.conf   /etc/systemd/system/keybd.service.d/pathfix.conf
+systemctl daemon-reload && systemctl enable --now keybd
+```
+
+两个坑：
+
+1. **`ExecStart` 是两个绝对路径**（`/opt/reader/bin/luajit` + `/opt/keybord/keybd.lua`），
+   少一个就是 `203/EXEC` 的 `failed`，比 `inactive` 更难缠（`Restart=always`
+   每 2s 撞一次）。所以 `ensure_units` 里加了一条守卫：这两个文件不齐就跳过
+   `keybd`，只落文件不 enable。
+2. **它不握 `/dev/dri/card0`**，只抓 `/dev/input/event*`。`play.sh` 的 `drm_sweep`
+   是按「谁开着 card0」杀的，所以起播不会误杀它，不用给它加白名单。
+
+自查：`systemctl is-active keybd`，再看 `/tmp/keybd.log` 尾巴应当是每个 event
+节点的 `open ... grab=true` 加一行 `ready learn=false grab=true dispatch=exec`；
+`NRestarts` 一直涨说明 event 设备在反复掉线（多半是 USB 供电）。
 
 ## resident-heal.sh 的让路约定
 
