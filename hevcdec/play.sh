@@ -163,6 +163,125 @@ url_enc() {
 			else printf "%%%02X", c } }'
 }
 
+# %XX → 原始字节（WebDAV PROPFIND 回的 href 是已编码形式）。
+url_decode() {
+	_in=$1; _out=
+	while [ -n "$_in" ]; do
+		_c=${_in%"${_in#?}"}; _in=${_in#?}
+		if [ "$_c" = '%' ]; then
+			_h=${_in%"${_in#??}"}; _in=${_in#??}
+			case "$_h" in
+			[0-9A-Fa-f][0-9A-Fa-f]) _out=$_out$(printf "\\$(printf '%03o' $((0x$_h)))") ;;
+			*) _out=$_out%$_h ;;
+			esac
+		else
+			_out=$_out$_c
+		fi
+	done
+	printf '%s' "$_out"
+}
+
+# ── 外挂字幕 sidecar 探测 ────────────────────────────────────────
+# 规则：片源旁边有同名 .ass/.ssa/.srt/.vtt 就用它。先看同目录，再往上找
+# 两级（整季/整剧的字幕包常丢在上一级）。为什么不用容器字幕轨：文本轨要
+# 整片解封装才抽得出来，NAS 百兆口跑几分钟，还跟主解码抢带宽；sidecar 只
+# 下几十 KB，时间轴和容器轨完全一致，改样式也不用重抽。
+_side_norm() { printf '%s' "$1" | tr 'A-Z' 'a-z'; }
+# $1=目录（http URL 或本地路径） $2=片名 → 打印命中的**文件名**（已解码）
+_side_scan() {
+	_sd=$1; _sb=$2
+	case "$_sd" in
+	http://*|https://*)
+		_ls=$(curl -s -m 8 ${NAS_USER:+-u "$NAS_USER:$NAS_PASS"} \
+			-X PROPFIND -H 'Depth: 1' "$_sd/" 2>/dev/null) || _ls=
+		_ls=$(printf '%s\n' "$_ls" | grep -oE 'href>[^<]+' | sed 's/^href>//')
+		;;
+	*) _ls=$(ls -1 "$_sd" 2>/dev/null) || _ls= ;;
+	esac
+	[ -n "$_ls" ] || return 0
+	_sbn=$(_side_norm "$(url_decode "$_sb")")
+	_sbn=${_sbn%.*}
+	# 片名的集号（s03e01 这种）。整季目录里它决定「哪条字幕属于这一集」，
+	# 只看前缀会把 E01 的字幕配给 E02。
+	_sep=$(printf '%s' "$_sbn" | grep -oE 's[0-9]+e[0-9]+' | tail -n 1)
+	_rank=-1; _h2=
+	for _h in $_ls; do
+		_h=${_h%/}; _h=${_h##*/}
+		_h=$(url_decode "$_h")
+		case "$_h" in
+		*.ass|*.ASS|*.ssa|*.SSA|*.srt|*.SRT|*.vtt|*.VTT) ;;
+		*) continue ;;
+		esac
+		_hb=$(_side_norm "${_h%.*}"); _he=${_h##*.}
+		# 命中判定（宽松一点，实际片名很少和字幕名逐字相同）：
+		#   1) 去掉扩展名后完全一样；
+		#   2) 两边都有集号且一致 —— 片名常带 .2160p.WEB-DL.AAC5.1.H264 这类
+		#      尾巴，字幕只写到 .2160p 或再加 .zh/.chs，逐字前缀根本比不上；
+		#   3) 一方是另一方的前缀（电影、片名被字幕组截短的情况）。
+		_seh=$(printf '%s' "$_hb" | grep -oE 's[0-9]+e[0-9]+' | tail -n 1)
+		_m=0
+		if [ "$_hb" = "$_sbn" ]; then
+			_m=8
+		elif [ -n "$_sep" ] && [ "$_seh" = "$_sep" ]; then
+			_m=6
+		else
+			case "$_hb" in
+			"$_sbn".*) _m=4 ;;
+			*) case "$_sbn" in "$_hb".*) _m=4 ;; esac ;;
+			esac
+		fi
+		[ "$_m" -gt 0 ] || continue
+		_s=$_m
+		case "$_he" in ass|ASS|ssa|SSA) _s=$((_s + 4)) ;; esac
+		case "$_hb" in *zh*|*chs*|*chi*|*cn*|*中*|*简*) _s=$((_s + 3)) ;; esac
+		if [ "$_s" -gt "$_rank" ]; then _rank=$_s; _h2=$_h; fi
+	done
+	[ -n "$_h2" ] && printf '%s' "$_h2"
+	return 0
+}
+pick_side_sub() {
+	case "$SRC" in
+	http://*|https://*) _sdir=${SRC%/*}; _sbase=${SRC##*/} ;;
+	*) _sdir=$(dirname "$SRC"); _sbase=$(basename "$SRC") ;;
+	esac
+	_up=${_sdir%/*}
+	_up2=${_up%/*}
+	_hit=; _sdl=
+	for _try in "$_sdir" "$_up" "$_up2"; do
+		[ -n "$_try" ] || continue
+		_hit=$(_side_scan "$_try" "$_sbase")
+		if [ -n "$_hit" ]; then _sdl=$_try; break; fi
+	done
+	[ -n "$_hit" ] || return 0
+	_so=/var/tmp/play.sub.ass
+	rm -f "$_so"
+	case "$_sdl" in
+	http://*|https://*)
+		curl -s -m 60 ${NAS_USER:+-u "$NAS_USER:$NAS_PASS"} -o "$_so" \
+			"$_sdl/$(url_enc "$_hit")" ;;
+	*) cp -f "$_sdl/$_hit" "$_so" ;;
+	esac
+	if [ ! -s "$_so" ]; then
+		rm -f "$_so"
+		say "提示：$_sdl 下的 $_hit 拉不下来，本次不带字幕"
+		return 0
+	fi
+	case "$_hit" in
+	*.srt|*.SRT|*.vtt|*.VTT)
+		_conv=/var/tmp/play.sub.a.ass
+		rm -f "$_conv"
+		"$FFMPEG" -y -v error -i "$_so" -c:s ass -f ass "$_conv" >/dev/null 2>&1 || true
+		[ -s "$_conv" ] && mv -f "$_conv" "$_so"
+		;;
+	esac
+	SUB=$_so
+	if [ "$_sdl" = "$_sdir" ]; then
+		say "字幕：外挂同目录 $_hit（$(wc -c < "$_so" | tr -d ' ') 字节）"
+	else
+		say "字幕：外挂 ${_sdl##*/}/$_hit（$(wc -c < "$_so" | tr -d ' ') 字节）"
+	fi
+}
+
 # <host:port>/<path> → http://user:pass@host:port/<enc(path)>
 dav_url() {
 	_hp=$1
@@ -485,6 +604,17 @@ do_play() {
 		case "$SRC_REMOTE" in 1) echo "（NAS 地址已解析，检查 .env 的 WEBDAV_*）" ;; esac)" ;;
 	esac
 	[ -x "$BIN" ] || die "找不到播放器：$BIN（scp 到盒子上，或用 -B 指定）"
+
+	# ── 外挂字幕：片源同目录的同名 .ass/.ssa/.srt/.vtt 优先 ──────────
+	# 没有同名文件就没字幕（不从容器轨里抽：整片解封装太慢还会抢带宽）。
+	# SUBS=0 一刀切关掉（查卡顿时用来切干净字幕渲染），PLAY_SIDE=0 只关
+	# sidecar 探测。
+	SUB=""
+	SUB_SCALE=${SUB_SCALE:-1.0}
+	SUBS=${SUBS:-1}
+	if [ "$SUBS" != 0 ] && [ "${PLAY_SIDE:-1}" != 0 ]; then
+		pick_side_sub
+	fi
 
 	case "$SS" in ''|*[!0-9.]*) die "起播秒不是数字：$SS" ;; esac
 	case "$DUR" in ''|*[!0-9.]*) die "时长不是数字：$DUR" ;; esac
@@ -842,6 +972,7 @@ do_play() {
 	unset LD_PRELOAD KMSFLIP KMSFLIP_LOG
 
 	export SRC SS DUR DA NAKED BIN LOG RENDER SCALE AFIFO_USE SOCK AUDIO HTTP_OPT
+	export SUB SUB_SCALE
 	export VC VF VWH IN_FMT CODEC=""
 	[ "$VC" = h264 ] && CODEC=h264
 	export CODEC
