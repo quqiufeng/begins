@@ -118,7 +118,7 @@ function M:click(id)
         -- 目录键：面板开着就关（MENU 是开关），没面板才打开。
         if toc.open then
             toc:close()
-        elseif lib.open or bm.open or st.open or (ctx.browser and ctx.browser.open) then
+        elseif lib.open or bm.open or ctx.st.open or (ctx.browser and ctx.browser.open) then
             v.close_panels()
         else
             toc:show()
@@ -414,7 +414,7 @@ function M:call(fn, args)
     elseif fn == "app.toc" or fn == "app.menu" then
         if toc.open then
             toc:close()
-        elseif lib.open or bm.open or st.open or (ctx.browser and ctx.browser.open) then
+        elseif lib.open or bm.open or ctx.st.open or (ctx.browser and ctx.browser.open) then
             v.close_panels()
         else
             toc:show()
