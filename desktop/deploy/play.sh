@@ -1086,23 +1086,16 @@ do_play() {
 	# → 42s（22.8fps，≈实时）。所以屏宽 >=2560 而片源 <=1920 时只让 GL 画源
 	# 尺寸，放大交给 DPU（DPUSCALE 是整数倍缩小因子，2 = 半宽再放大）。
 	# SCREEN_W 在上面「输出模式跟着片源走」那节就算好了（读同一份 sysfs）。
-	# 2026-11-27：**H616/DE33 的 plane 根本不能缩放**，自动放大这条路必须关掉。
-	# 内核 drivers/gpu/drm/sun4i/sun50i_planes.c 里 sun50i_h616_planes_quirks
-	# 的 .scaler_mask = 0（原注释：All planes support scaling, but driver needs
-	# improvements），于是 plane 的 min/max_scale 都是 DRM_PLANE_NO_SCALING = 0；
-	# 只要 src 尺寸 != dst 尺寸，drm_rect_calc_hscale/vscale 就返回 -ERANGE，
-	# atomic commit 帧帧失败 —— play.log 里就是「atomic commit 失败: Numerical
-	# result out of range」，声画两条链都在跑，屏幕一帧不上：**只有声音没有画面**。
-	# 所以 DPU 放大在 DE33 上不存在，只能 GL 整屏 2560x1440（约 15fps）。
-	# 手动 DPUSCALE=n 仍尊重（明知会 ERANGE 还想试的人），默认不设 = 0。
+	# 2026-12-04：能不能缩放**不再由脚本猜**。以前这里按 DE33 一刀
+	# DPUAUTO=0 —— 那是在 123 上定位出来的（H616 的 sun50i_h616_planes_quirks
+	# 把 .scaler_mask 设 0，min/max_scale = DRM_PLANE_NO_SCALING，src≠dst 一律
+	# -ERANGE），可 121 的 meson 是另一颗 DRM 驱动，同一份脚本顺手把它的
+	# DPU 放大也废掉了。现在改由播放器自己探：glout 在 target 定下来后用
+	# 「真要用」的配置做一次 ATOMIC_TEST_ONLY 提交（内核走完 check 但不动
+	# 硬件，不闪屏），收就放大，不收就退回整屏 —— 一份二进制、运行期判断。
+	# 手动 DPUSCALE=n 照样透传，探针不通过时会被同样否掉并写进 play.log。
 	if [ -n "${DPUSCALE:-}" ] && [ "${DPUSCALE}" != 0 ]; then
-		say "警告：DPUSCALE=${DPUSCALE} 在 DE33 上会被内核拒（scaler_mask=0，-ERANGE），整片可能黑屏"
-	else
-		# 播放器默认按「源尺寸」做渲染 target 再让 DPU 放大（autoup），
-		# 在 DE33 上必然 -ERANGE（每帧 commit 失败 = 有声音没画面）。
-		# 这里统一关掉：target 恒等于屏，放大全交给 GL。
-		DPUAUTO=${DPUAUTO:-0}
-		export DPUAUTO
+		say "DPUSCALE=${DPUSCALE}（手动）：播放器会用 ATOMIC_TEST_ONLY 探一次平面缩放，不收就退回整屏"
 	fi
 
 	# ── 降频播放（4K 片源）────────────────────────────────────────────

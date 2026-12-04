@@ -602,6 +602,10 @@ static struct {
 	unsigned up;		/* 约定的最大放大倍数（DPU 放大超 4x 糊得明显） */
 	int autoup;		/* 1 = up 由 auto_up() 现算（DPUSCALE 没给），
 				 * 跟着源分辨率走，target 恒等于 屏/up */
+	int up_ok;		/* 本机 primary plane 收不收 src≠dst：
+				 * plane_can_scale() 的结论，ensure_surface()
+				 * 换片时也按它来（否则换片会重新开一个
+				 * 内核必拒的 DPU 放大） */
 	int dx, dy;
 	unsigned dW, dH;
 	uint32_t crtc_id, conn_id, cur_fb;
@@ -1030,6 +1034,67 @@ static int atomic_init(void)
 	return 0;
 }
 
+/* 平面能不能缩放（src ≠ dst）—— 只能真问内核。
+ * min_scale/max_scale 不是 DRM 属性，是 struct drm_plane 的字段，只被
+ * drm_atomic_helper_check_plane_state() 用，用户态没有任何接口读它：
+ * DE33（H616/sun50i）就是这么把缩放关掉的 —— sun50i_h616_planes_quirks
+ * 的 .scaler_mask = 0，min/max_scale 双双留在 DRM_PLANE_NO_SCALING，于是
+ * src 尺寸一 != dst 尺寸，drm_rect_calc_hscale/vscale 就回 -ERANGE，atomic
+ * commit 帧帧失败（表现：声画两条链都在跑，屏幕一帧不上 = 只有声音）。
+ * 121 的 meson plane 是另一颗驱动，能不能缩放不该由脚本按 SoC 名字猜。
+ * 做法：拿「真要用」的配置 —— target(sw x sh) 的 fb 铺满整屏 —— 做一次
+ * ATOMIC_TEST_ONLY 提交。TEST_ONLY 只让内核走一遍 check，不动硬件：屏幕
+ * 不闪、不留状态。失败（-ERANGE/-EINVAL/-ENOMEM）就当本机不能缩放，
+ * target 退回整屏、GL 自己放大 —— 和 DE33 以前的行为完全一致。
+ * 1 = 能缩放，0 = 不能（*err 带内核的 errno 方便定位）。
+ */
+static int plane_can_scale(unsigned sw, unsigned sh, int *err)
+{
+	drmModeAtomicReq *req;
+	uint32_t handle = 0, pitch = 0, fb = 0;
+	uint64_t size = 0;
+	int ret;
+
+	if (err) *err = 0;
+	if (!g.atomic || !g.mode_blob || !sw || !sh) return 0;
+	if (drmModeCreateDumbBuffer(g.dfd, sw, sh, 32, 0, &handle, &pitch, &size)) {
+		if (err) *err = errno;
+		return 0;
+	}
+	if (drmModeAddFB(g.dfd, sw, sh, 24, 32, pitch, handle, &fb)) {
+		if (err) *err = errno;
+		drmModeDestroyDumbBuffer(g.dfd, handle);
+		return 0;
+	}
+	req = drmModeAtomicAlloc();
+	if (!req) {
+		drmModeRmFB(g.dfd, fb);
+		drmModeDestroyDumbBuffer(g.dfd, handle);
+		return 0;
+	}
+	drmModeAtomicAddProperty(req, g.plane_id, g.p_pcrtc, g.crtc_id);
+	drmModeAtomicAddProperty(req, g.plane_id, g.p_fb, fb);
+	drmModeAtomicAddProperty(req, g.plane_id, g.p_sx, 0);
+	drmModeAtomicAddProperty(req, g.plane_id, g.p_sy, 0);
+	drmModeAtomicAddProperty(req, g.plane_id, g.p_sw, (uint64_t)sw << 16);
+	drmModeAtomicAddProperty(req, g.plane_id, g.p_sh, (uint64_t)sh << 16);
+	drmModeAtomicAddProperty(req, g.plane_id, g.p_dx, 0);
+	drmModeAtomicAddProperty(req, g.plane_id, g.p_dy, 0);
+	drmModeAtomicAddProperty(req, g.plane_id, g.p_dw, g.dw);
+	drmModeAtomicAddProperty(req, g.plane_id, g.p_dh, g.dh);
+	drmModeAtomicAddProperty(req, g.conn_id, g.n_crtc, g.crtc_id);
+	drmModeAtomicAddProperty(req, g.crtc_id, g.c_act, 1);
+	drmModeAtomicAddProperty(req, g.crtc_id, g.c_mode, g.mode_blob);
+	ret = drmModeAtomicCommit(g.dfd, req,
+				  DRM_MODE_ATOMIC_TEST_ONLY |
+				  DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
+	if (ret && err) *err = errno;
+	drmModeAtomicFree(req);
+	drmModeRmFB(g.dfd, fb);
+	drmModeDestroyDumbBuffer(g.dfd, handle);
+	return ret == 0;
+}
+
 /* GPU 画完的 fence：glout 不再 glFinish，让 KMS 等 GPU。
  * eglDupNativeFenceFDANDROID 返回 -1 表示「没有未完成的活」（工作已经
  * 做完），这时按 -1 属性提交，等价于「立刻可用」。
@@ -1389,6 +1454,7 @@ int glout_init(unsigned sw, unsigned sh)
 	 * 300/300 上屏），但不该是默认行为。 */
 	/* 自动模式（默认）：倍数由「源 + 屏」现算，DPUAUTO=0 退回整屏 target。
 	 * 手动 DPUSCALE=n 仍然优先，语义不变（target = 源尺寸，n 是上限）。 */
+	g.up_ok = 1;	/* 探针结论，下面 target 定下来之后才可能改 */
 	if (getenv("DPUSCALE")) {
 		g.up = (unsigned)atoi(getenv("DPUSCALE"));
 	} else if (getenv("DPUAUTO") && !atoi(getenv("DPUAUTO"))) {
@@ -1447,6 +1513,33 @@ int glout_init(unsigned sw, unsigned sh)
 				g.vw = g.dw;
 				g.vh = g.dh;
 			}
+		}
+	}
+	/* 目标尺寸定了，真问一次内核：本机 primary plane 收不收 src≠dst。
+	 * 这个能力**没有属性可读** —— min_scale/max_scale 是 struct drm_plane
+	 * 的字段，只被 drm_atomic_helper_check_plane_state() 用：DE33（H616/
+	 * sun50i）的 sun50i_h616_planes_quirks 把 .scaler_mask 设成 0，两者就
+	 * 都留在 DRM_PLANE_NO_SCALING，src 一 != dst 就 -ERANGE（表现：声画
+	 * 两条链都在跑、屏幕一帧不上 = 只有声音）。121 的 meson 是另一颗
+	 * 驱动，能不能缩放不该由 play.sh 按 SoC 名字一刀切（以前就是
+	 * DPUAUTO=0 硬关，等于把 121 的 DPU 放大也一起废掉）。
+	 * 探针用「真要用」的配置做一次 ATOMIC_TEST_ONLY 提交：内核完整走
+	 * 一遍 check 但不动硬件，不闪屏、不留状态。
+	 */
+	if (g.vw != g.dw || g.vh != g.dh) {
+		int err = 0;
+
+		if (!g.atomic || !plane_can_scale(g.vw, g.vh, &err)) {
+			printf("GLOUT: 平面缩放探针失败（%s）：本机 primary plane "
+			       "不收 src≠dst，%ux%u target 退回整屏，放大改由 GL 做\n",
+			       err ? strerror(err) : "无 atomic", g.vw, g.vh);
+			g.vw = g.dw;
+			g.vh = g.dh;
+			g.up = 0;
+			g.up_ok = 0;
+		} else {
+			printf("GLOUT: 平面缩放探针 OK（%ux%u → %ux%u）\n",
+			       g.vw, g.vh, g.dw, g.dh);
 		}
 	}
 	printf("GLOUT: target %ux%u -> 屏 %ux%u（DPU %ux 放大%s）\n",
@@ -1526,7 +1619,10 @@ static int ensure_surface(unsigned w, unsigned h)
 	if (g.autoup) {
 		/* 换片就是换源尺寸：720p 源能 3x、1080p/4K 源 2x，倍数得重算。
 		 * target 永远由屏整除得来，所以这里不看 w/h 的绝对值。 */
-		up = auto_up(w ? w : g.dw, h ? h : g.dh);
+		/* up_ok=0（本机 plane 不收 src≠dst，比如 DE33）时换片也
+		 * 一律整屏 target：不然换到 720p 源会重算出一个 up=3，
+		 * 内核帧帧 -ERANGE，屏幕又只剩声音。 */
+		up = g.up_ok ? auto_up(w ? w : g.dw, h ? h : g.dh) : 0;
 		if (!up) { nw = g.dw; nh = g.dh; }
 		else { nw = (g.dw / up) & ~1u; nh = (g.dh / up) & ~1u; }
 	} else {
