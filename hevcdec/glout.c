@@ -1141,11 +1141,13 @@ static int present_atomic(uint32_t fbr, int fence_fd)
 		}
 	}
 	drmModeAtomicFree(req);
-	/* IN_FENCE_FD 的 fd 归内核（commit 成功后内核 sync_file_get 走了引用，
-	 * fd 本身也由内核在 ioctl 里关掉）；失败时是我们自己负责关。
-	 * 关两次最多 EBADF，不会误伤——但为了不带病上线，这里只在失败时关。
+	/* IN_FENCE_FD：内核在 set_property 里只做 sync_file_fdget + fput
+	 * （drm_atomic_uapi.c），**不接管也不关**用户态的这个 fd —— 谁开的谁关。
+	 * 这里漏关过一个版本：每帧泄漏一个 anon_inode:sync_file，实测 23.976fps
+	 * ≈ 每秒 24 个，1024 上限撑不到一分钟就 "Too many open files"，
+	 * 之后每帧 atomic commit 被拒 → 画面停在最后一帧。
 	 */
-	if (ret && fence_fd >= 0) close(fence_fd);
+	if (fence_fd >= 0) close(fence_fd);
 	if (ret) {
 		err_ratelimit("atomic commit", errno);
 		g.drops++;
