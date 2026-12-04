@@ -275,10 +275,11 @@ static void build_lut(float *out)
 static const char *VS =
 	"#version 300 es\n"
 	"layout(location=0) in vec2 aPos;\n"
+	"uniform float uFlip;\n"
 	"out vec2 vUV;\n"
 	"void main(){\n"
 	"  vUV = vec2(aPos.x*0.5+0.5, 0.5-aPos.y*0.5);\n"
-	"  gl_Position = vec4(aPos,0.0,1.0);\n"
+	"  gl_Position = vec4(aPos.x, aPos.y*uFlip, 0.0, 1.0);\n"
 	"}\n";
 
 /* pass2 专用：FBO 里的 tex_rgb 已经是 GL 下上顺序（pass1 的 VS 已经翻过一次），
@@ -287,10 +288,11 @@ static const char *VS =
 static const char *VS2 =
 	"#version 300 es\n"
 	"layout(location=0) in vec2 aPos;\n"
+	"uniform float uFlip;\n"
 	"out vec2 vUV;\n"
 	"void main(){\n"
 	"  vUV = aPos*0.5+0.5;\n"
-	"  gl_Position = vec4(aPos,0.0,1.0);\n"
+	"  gl_Position = vec4(aPos.x, aPos.y*uFlip, 0.0, 1.0);\n"
 	"}\n";
 
 /* 旧版每像素两次 sin() 生成抖动噪声：Mali-G31 上 sin 是 4~8 周期的超
@@ -573,6 +575,10 @@ struct sbuf;
 static int sb_init(int n);
 static void sb_release(void);
 static void rt_bind(void);
+/* 当前渲染目标的 Y 方向（-1 = dma_heap top-down，+1 = gbm bottom-up）。
+ * 真正的初始化定义在 rt_bind 那片，这里前置声明给 dump_frame 用。
+ */
+static int g_yflip;
 
 /* ---------- 全局状态 ---------- */
 static struct {
@@ -1901,8 +1907,14 @@ static void dump_frame(void)
 	f = fopen(p, "wb");
 	if (!f) { free(buf); return; }
 	fprintf(f, "P6\n%u %u\n255\n", g.vw, g.vh);
+	/* glReadPixels 永远从 FBO 左下角起读，而 PPM/PNG 是自上而下。
+	 * gbm 的缓冲是 bottom-up，读出来反着 → 必须倒序写。
+	 * dma_heap 的缓冲是 top-down（RT 也被 uFlip 镜像过），读出来就是
+	 * 正序 → 不能再翻，否则导出图上下颠倒。
+	 */
 	for (y = 0; y < g.vh; y++) {
-		unsigned char *r = buf + (size_t)(g.vh - 1 - y) * g.vw * 4;
+		size_t row = g_yflip < 0 ? y : (size_t)(g.vh - 1 - y);
+		unsigned char *r = buf + row * g.vw * 4;
 
 		for (x = 0; x < g.vw; x++) fwrite(r + x * 4, 1, 3, f);
 	}
@@ -2199,11 +2211,33 @@ static int sb_init(int n)
 	return g.nsb;
 }
 
+/* 上屏缓冲的 Y 方向不一致，必须按目标类型翻：
+ *   gbm surface —— bottom-up，低地址是屏幕底。渲染管线的 UV 翻转
+ *                  （VS 里 0.5-aPos.y*0.5）正是按这个语义定的。
+ *   dma_heap 缓冲 —— top-down，低地址是屏幕顶（DRM 原生方向）。
+ * 所以画进 dma_heap 环时把几何整体在 Y 上镜像一次（uFlip=-1），UV
+ * 一个都不动 —— 两种目标共用同一套采样逻辑，不会翻两次。
+ * g_yflip 由 rt_bind() 和 fbo_rgb 的绑定点分别设。
+ */
+static int g_yflip = 1;
+
+static void flip_apply(GLuint p)
+{
+	GLint l = glGetUniformLocation(p, "uFlip");
+
+	if (l >= 0) glUniform1f(l, (float)g_yflip);
+}
+
 /* 当前该画进哪块：有环就用环，没有就用 gbm 的默认帧缓冲 */
 static void rt_bind(void)
 {
-	if (g.nsb) glBindFramebuffer(GL_FRAMEBUFFER, g.sb[g.sbi].fbo);
-	else glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	if (g.nsb) {
+		glBindFramebuffer(GL_FRAMEBUFFER, g.sb[g.sbi].fbo);
+		g_yflip = -1;
+	} else {
+		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+		g_yflip = 1;
+	}
 }
 
 /* ---------- 画一帧 ---------- */
@@ -2264,6 +2298,7 @@ static void osd_draw(void)
 	qy = (unsigned)m;
 	glViewport((int)qx, (int)qy, qw, qh);
 	glUseProgram(g.prog_osd);
+	flip_apply(g.prog_osd);
 	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, g.tex_osd);
 	glUniform1i(glGetUniformLocation(g.prog_osd, "uTex"), 0);
@@ -2352,6 +2387,7 @@ static void sub_draw(void)
 		       qx, qy_top, qw, qh, g.dx, g.dy, g.dW, g.dH, g.sw, g.sh);
 	glViewport(qx, (int)g.vh - qy_top - (int)qh, (int)qw, (int)qh);
 	glUseProgram(g.prog_osd);
+	flip_apply(g.prog_osd);
 	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, g.tex_sub);
 	glUniform1i(glGetUniformLocation(g.prog_osd, "uTex"), 0);
@@ -2448,11 +2484,13 @@ static int twopass_frame(unsigned w, unsigned h)
 		glViewport(dx, g.vh - dy - dH, dW, dH);
 	} else {
 		glBindFramebuffer(GL_FRAMEBUFFER, g.fbo_rgb);
+		g_yflip = 1;	/* fbo_rgb 是普通纹理，按原语义写 */
 		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
 				       GL_TEXTURE_2D, g.tex_rgb, 0);
 		glViewport(0, 0, pw, ph);
 	}
 	glUseProgram(g.prog);
+	flip_apply(g.prog);
 	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, g.tex_y);
 	glActiveTexture(GL_TEXTURE1);
@@ -2484,6 +2522,7 @@ static int twopass_frame(unsigned w, unsigned h)
 		glClear(GL_COLOR_BUFFER_BIT);
 		glViewport(dx, g.vh - dy - dH, dW, dH);
 		glUseProgram(g.prog2);
+		flip_apply(g.prog2);
 		glActiveTexture(GL_TEXTURE0);
 		glBindTexture(GL_TEXTURE_2D, g.tex_rgb);
 		glUniform1i(glGetUniformLocation(g.prog2, "uTex"), 0);
@@ -2663,6 +2702,7 @@ static int glout_frame_impl(int fd_y, unsigned off_y, int fd_c,
 	glClear(GL_COLOR_BUFFER_BIT);
 	glViewport(dx, g.vh - dy - dH, dW, dH);
 	glUseProgram(g.prog);
+	flip_apply(g.prog);
 	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, g.tex_y);
 	glActiveTexture(GL_TEXTURE1);
