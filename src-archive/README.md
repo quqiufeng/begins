@@ -6,7 +6,7 @@
 |---|---|---|---|
 | `linux-7.2.12-hwreal-src-20261111.tar.zst` | 68.9 MB | `7.2.12-20261111-hwreal` | 本机装机内核的裁剪树，32195 文件，解包 510 MB |
 | `linux-7.2.12-sandy-dbg2-src-20261112.tar.zst` | 77.2 MB | `7.2.12-sandy-dbg2-20261111` | 小机箱追踪/调试内核，33007 文件，解包 516 MB |
-| `linux-7.2.12-trim-src-20261116.tar.zst` | 91.3 MB | `7.2.12-x96-trim` | 同上并含 10bit HEVC / STOP 死锁修复源码，**最新**，50438 条目 |
+| `linux-7.2.12-trim-src-20261116.tar.zst` | 91.3 MB | `7.2.12-x96-trim` | 同上并含 10bit HEVC / STOP 死锁修复源码，**最新**，50438 条目；也是 **121 现役内核的权威底座**（换内核/重编请只用它，见下文「别用错包」） |
 | ~~`../src/linux-7.2.12/`~~ | ~~1.8 GB / 94847 文件~~ | ~~`7.2.12-x98`（H618 盒子）~~ | **已于 2026-11-30 删除**（驱动全部正常，不再需要编内核）。权威包在 NAS：`X98H/linux-7.2.12-clean.tar.zst`（193,086,845 B，md5 `14caf1b5…`），取回流程见 `../x98h.md` §9.0 |
 | `SHA256SUMS` | 323 B | — | 上面三份包的校验值 |
 
@@ -145,6 +145,31 @@ rsync -rlpc --dry-run --itemize-changes /x96-build/7.2.12-trim/ /tmp/verify-trim
 那是上游本身带的悬空符号链接（`Documentation/` 被裁后），两边报错一一对应，无实际差异，故用 rsync 比对。
 
 SHA256：`fc72a9419ae46074a18012ba3d94d1517b200d65d665b891c888c236732e59b1`
+
+## ⚠️ 别用错包：NAS 上的 `-clean-20261129` 不是内核底座
+
+NAS（`x96max/`）另有一份 `linux-7.2.12-x96-trim-clean-20261129.tar.zst`，
+**不要拿它当 `7.2.12-x96-trim` 的源码底座**。它是在 20261116 包基础上又多改了一轮实验代码的快照：
+
+| 差异 | 位置 | 后果 |
+|---|---|---|
+| HEVC 孤儿 slice 处理 | `drivers/staging/media/meson/vdec/codec_hevc.c`（`orphan slice seg addr` 日志） | 与现役内核行为不同 |
+| `VDECDBG` 段 dump + AO 硬复位、`dbg_ms` 模块参数 | `.../meson/vdec/vdec.c` | `/sys/module/meson_vdec/parameters/` 多出 `dbg_ms` |
+| 网络改动 | `drivers/net/ethernet/stmicro/stmmac/stmmac_main.c`、`net/sched/sch_generic.c` | 未上机验证 |
+
+外加它保留真实编辑时间戳（11-17 ~ 11-19），不是 20261116 的归档时间。
+
+**判定现役内核到底出自哪棵树**（2026-12-04 实测，121 / `7.2.12-x96-trim #1`）：
+
+```bash
+grep -c codec_hevc_dbg_dump /proc/kallsyms     # 0
+grep -c vdec_hard_reset    /proc/kallsyms     # 0
+grep -c codec_hevc_process_segment /proc/kallsyms   # 2
+ls /sys/module/meson_vdec/parameters/          # 只有 debug，没有 dbg_ms
+```
+
+→ 现役内核 = **20261116 包**，与本文档「当前最新」一节一致。
+选包时认准文件名 `-src-20261116`（95 738 573 B，SHA256 `fc72a941…`），别按「哪个更新 / 名字里带 clean」挑。
 
 ## 已知坑：`make clean` / `mrproper` 会报错
 
