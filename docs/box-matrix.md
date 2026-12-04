@@ -20,7 +20,7 @@
 | 4K H.264 23.976 · 123 | AVDEC 零拷贝上屏 | 25s **582 帧**；走 play.sh **788 帧 / 33.58s ≈23.5fps**（满帧 23.976，xrun=0） |
 | 4K HEVC **Main10** · 123 | AVDEC | `AVDEC_BENCH=200` → 4.448s = **45fps** |
 | 4K HEVC（裸解上限）· 123 | cedrus 只解不上屏 | **54fps** |
-| 4K H.264 · 121 | 播放器自解 meson-vdec（MPLANE） | `decoded=96/96 AUs, resets=0`，e2e **22.75fps**（片源 24fps，96 帧短片含起播开销；mpv `v4l2m2m` 长跑对照 29fps/1.22×） |
+| 4K H.264 · 121 | 播放器自解 meson-vdec（MPLANE） | **实时满帧**：NAS 正片 60.6s → `PERF decode=24.46fps feed=24.53 e2e=24.42`（片源 23.976，102%），`RESULT decoded=1484/1489 AUs resets=0`，`aout xrun=0`；mpv `v4l2m2m` 长跑对照 29fps/1.22× |
 | 1280x720 HEVC · 121 | 同一二进制 | `decoded=242/242 AUs, resets=0`，上屏 **29.7fps**；2026-12-04 回归 30s 播到 `au=603` 满帧、无丢帧 |
 | 1280x720 HEVC · 123 | 同一二进制 | `RAWIN: 结束 240 帧`，30fps，xrun=0 |
 
@@ -38,6 +38,15 @@
 
 也就是说：**同一个二进制在 121 走 MPLANE、在 123 走单平面，两边的日志各自认对了**，
 4K 在两台都是硬解。这是「运行期自判」这个设计的实测证据，不是纸面推演。
+
+**顺带修掉一个把 121 判错的坑（同日）**：`play.sh` 原来按 `VW>1920` 一刀切
+`RATE=0.32`（降频播放），那是 cedrus 4K HEVC 只有 ~11fps 时代的兜底。121 上 4K
+实测 24.4fps 已经实时，脚本照样打印「降频播放 0.32x」并去掉 `-re`——
+日志骗人、行为也是错的。现在改成**看有没有硬件解码器**：
+`AVMODE=1` 或 ffmpeg `HW_DEC=1` 或 `/sys/class/video4linux/*/name` 命中
+`cedrus|meson-video-decoder|rkvdec|hantro` → `RATE=1` 原速；
+只有真的只剩 CPU 软解时才 0.32x。改后 121 复跑：不再打降频、
+`PERF e2e=24.73fps`、`xrun=0`、位置与片源同步推进。
 
 ## 2. 两盒差异（实测）
 
