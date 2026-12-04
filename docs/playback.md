@@ -638,3 +638,45 @@ RAWIN: 起播锚点对齐音频（等声卡 178 ms，played=5 ms）
 `systemctl enable display-adapt.timer`。抢 master 的危害已由
 `display-adapt` 里的「播放器在跑就跳过」守卫兜住（`04e8a099…`），
 不用再靠停 timer 来换播放稳定。
+
+### 7) 外挂字幕：有同名 sidecar 却不加载（2026-12-04 修）
+
+症状：片源目录里明明放了同名 `.ass`，播放时没字幕。
+
+两处原因，都在 `play.sh`（`hevcdec/play.sh`）：
+
+1. **脚本里根本没有字幕代码**。两盒 `/opt/player/play.sh` 一直是
+   `hevcdec/play.sh` 这份（70820B），只有 `desktop/deploy/play.sh` 里才有
+   `pick_side_sub()`。换句话说：`SUB` 从来没被 export 给播放器，
+   `v4l2hevc.c` 的 `getenv("SUB")` 恒为 NULL，sub.c/libass 一次都没被打开。
+2. **匹配规则太死**。原来只认「字幕名 = 片名去扩展名」或以它开头：
+   `"$_sbn"|"$_sbn".*`。实际字幕名常写成
+   `风S律师.Better.Call.Saul.S03E01.2160p.zh.ass`，而片名是
+   `风S律师.Better.Call.Saul.S03E01.2160p.WEB-DL.AAC5.1.H264.mp4` ——
+   两边分叉在 `.2160p.` 后面那个 `zh` / `web-dl`，逐字前缀永远比不上。
+
+修法：
+
+- 把 `url_decode` / `_side_norm` / `_side_scan` / `pick_side_sub` 搬进
+  `hevcdec/play.sh`，`do_play()` 里 `resolve_src` 之后调用，
+  `export SUB SUB_SCALE` 跟着 `SRC SS DUR …` 那一行。
+- 命中判定改成三段，取分最高者：
+  1. 去扩展名后**完全一样** → +8
+  2. 两边都有 `s\d+e\d+` 且**集号一致** → +6（整季目录靠这条不串集）
+  3. **一方是另一方前缀** → +4（电影、字幕组截短）
+  再叠加 `.ass/.ssa` +4、`zh/chs/chi/cn/中/简` +3。
+- 落盘 `/var/tmp/play.sub.ass`（`/tmp` 是 2G tmpfs，4K remux 挤不下），
+  `.srt/.vtt` 用 `$FFMPEG -c:s ass` 转一遍。
+- 开关：`SUBS=0` 全关（查卡顿时切干净字幕渲染），`PLAY_SIDE=0` 只关 sidecar 探测。
+
+实测（121，本机造 6s h264 + `tt.zh.ass`）：
+
+```
+play.sh: 字幕：外挂同目录 tt.zh.ass（537 字节）
+SUB: 字幕 /var/tmp/play.sub.ass（排版 640x360，字号 ×1.00）
+GLOUTSUB: gen=1 268x66 @190,278 show=1
+PLAY: submit=139 shown=139 drop=0 … -> 24.8 fps
+```
+
+反向也验过：`show.S03E01.zh.ass` + `show.S03E02.chs.ass` 放同一目录，
+E01 只吃 E01 的、E02 只吃 E02 的；没有 sidecar 的片源仍然无字幕。
