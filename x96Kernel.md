@@ -144,9 +144,9 @@ mkdir -p /x96-build/7.2.12-full && tar xf /opt/linux/src/linux-7.2.12.tar.xz \
 | 仓库根 | `/home/quqiufeng/kernel` | 脚本、config 归档、文档都在这 |
 | **内核源码树** | `/x96-build/7.2.12-trim` | 7.2.12 + trim-tools 裁剪（782M / 50552 文件），**不可删**，删了得重新裁剪生成 |
 | **编译输出树（O=）** | `/x96-build/kbuild-trim` | 4216 个 .o、`arch/arm64/boot/Image`、System.map、模块都在这里 |
-| **config 权威源（脚本入口 CFG）** | `x96max/kernel/config-7.2.12-x96-trim` | 8267 行，224144 B，`CONFIG_LOCALVERSION="-x96-trim"`，改配置只改这里 |
+| **config 权威源（脚本入口 CFG）** | `x96max/kernel/config-7.2.12-x96-trim` | 8272 行，224291 B，`CONFIG_LOCALVERSION="-x96-trim"`，改配置只改这里 |
 | **编译实际读的 config** | `/x96-build/kbuild-trim/.config` | 脚本 `cp $CFG $OUT/.config`，手工编也读它 |
-| config 归档 | `configs/config-7.2.12-x96-trim-live-20261116` | 脚本自动比对这份 |
+| config 归档 | `configs/config-7.2.12-x96-trim-live-20261204` | 脚本自动比对这份（glob `tail -1`，取最新） |
 | 历史基线（**编译不用**） | `x96max/kernel/config-7.2.12-x96-trim.bak-20261115-baseline` = `configs/config-...-trim-final-20261115` | 8258 行，缺 netconsole/pstore 12 行 |
 | 全量套 config | `x96max/kernel/config-7.2.12-x96-full` | `-x96`（无 trim）那套用 |
 | 编译脚本 | `x96max/build-kernel.sh` | 封装版，支持 `--trim` / `--mode` / `-n` |
@@ -166,11 +166,15 @@ trim 套是 `-x96-trim` → `7.2.12-x96-trim`；full 套是 `-x96` → `7.2.12-x
 
 config 只有一份（**用哪个 config 就写哪个 config**，不存在第二份要手动同步的副本）：
 `x96max/kernel/config-7.2.12-x96-trim` → 脚本拷到 `/x96-build/kbuild-trim/.config` 编译，
-归档 `configs/config-7.2.12-x96-trim-live-20261127` 供回溯。三者实测同 md5
-`475d4959479e735f7975b153f8b4a390`（sha256 前 12 位 `221af358f4b6`）。
+归档 `configs/config-7.2.12-x96-trim-live-20261204` 供回溯。三者实测同 md5
+`cda1c2932ececedd356b97c8d50a016a`（sha256 前 12 位 `86894d71a39c`）。
 
-> 上一版 md5 是 `a4a2e8218137f3f9356fcd909dbe2250`（sha256 `e8e75c67d463`），归档为
-> `...-live-20261116`，差别只有 vdec 内置那三行，见 §3.6。
+> 上一版 md5 `475d4959479e735f7975b153f8b4a390`（sha256 `221af358f4b6`）对应
+> `...-live-20261127`，**已从工作树删掉（git 里有）**；两版差别只有 USB 声卡内置那一组
+> 5 行：`SND_USB_AUDIO` `is not set` → `=y`，连带 `SND_HWDEP=y`/`SND_RAWMIDI=y`
+> 与 `SND_USB_AUDIO_MIDI_V2`/`SND_USB_AUDIO_USE_MEDIA_CONTROLLER`/`SND_SOC_USB` 三行注释。
+> 再上一版 `a4a2e8218137f3f9356fcd909dbe2250`（sha256 `e8e75c67d463`）= `...-live-20261116`，
+> 差别只有 vdec 内置那三行，见 §3.6。
 
 ---
 
@@ -182,7 +186,7 @@ config 只有一份（**用哪个 config 就写哪个 config**，不存在第二
 cd /x96-build/7.2.12-trim                     # 源码树
 export O=/x96-build/kbuild-trim               # 独立输出树，绝不 in-tree 编
 
-# 0) 确认用的就是那份 config（8267 行 / md5 a4a2e82...）
+# 0) 确认用的就是那份 config（8272 行 / md5 cda1c29...）
 ls -l $O/.config && md5sum $O/.config
 
 # 改了 .config 后同步依赖（增量，几秒）
@@ -224,19 +228,23 @@ X96_SKIP_AUDIT=1 ./x96max/build-kernel.sh --trim   # 跳过裁剪审计 audit_st
 
 脚本**每次都会 `cp $CFG $OUT/.config`**，所以 `$CFG` 就是唯一权威源：改配置请改
 `x96max/kernel/config-7.2.12-x96-trim`，不要只手改 `$OUT/.config`（下次跑脚本就被盖回去）。
-这三份实测同 md5（`475d4959479e735f7975b153f8b4a390` / sha256 前 12 位 `221af358f4b6`）：
+这三份实测同 md5（`cda1c2932ececedd356b97c8d50a016a` / sha256 前 12 位 `86894d71a39c`）：
 
 ```
 x96max/kernel/config-7.2.12-x96-trim          ← 脚本入口（CFG）
 /x96-build/kbuild-trim/.config               ← 编译实际读的那份
-configs/config-7.2.12-x96-trim-live-20261127 ← 归档（脚本自动比对，一致才不告警）
+configs/config-7.2.12-x96-trim-live-20261204 ← 归档（脚本自动比对，一致才不告警）
 ```
+
+> 2026-12-04 那次是直接在 `/x96-build/out121` 里编 121 的 Image：`.config` 不是
+> `/x96-build/kbuild-trim/.config`，而是 `out121/.config`，同样与上面两份同 md5。
+> 归档就是盒子 `zcat /proc/config.gz` 原样导出的，**跑着的那份 = 归档那份**。
 
 `-n` 自检应打印这三行：
 
 ```
-  归档 config-7.2.12-x96-trim-live-20261127 一致（221af358f4b6）
-  .config 与上次一致（221af358f4b6）：增量编译
+  归档 config-7.2.12-x96-trim-live-20261204 一致（86894d71a39c）
+  .config 与上次一致（86894d71a39c）：增量编译
   dry-run：不写 /x96-build/kbuild-trim/.config、不编译。
 ```
 
