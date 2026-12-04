@@ -244,6 +244,57 @@ ssh root@192.168.1.121 \
 - **1080p 及以下管道**：`/opt/ffmpeg-hw/ffmpeg`（独立可执行，带 `v4l2request`）
 - **字幕 `srt → ass`**：`/usr/bin/ffmpeg`（Debian 13 的 7.1.5，**无** `v4l2request`）
 
+### 1.2.3 123 的 4K：进程内 `v4l2request` 零拷贝（`AVDEC`，2026-12-04）
+
+上面 §1.2 那条「ffmpeg 供流 + GLES3」是 121（meson-vdec）的走法。**123（全志 H618 +
+cedrus stateless）走的是另一条，而且只能走这条**——它没有 ffmpeg 进程、没有管道：
+
+```text
+libavcodec(v4l2request) → cedrus → NV12 dmabuf（Y/UV 同一 fd 两段）
+        ↓ 这个 fd 直接当 EGLImage/纹理
+   glout（GPU 单 pass 缩放到 2560×1440）→ dma_heap 三缓冲环 → AddFB2 → atomic flip
+```
+
+为什么不复用 121 那条：4K 一旦离开硬件就废了。同一颗 SoC 实测——
+
+| 做法 | 4K 3840×2160 实测 |
+|---|---|
+| cedrus 纯硬解（`-f null` / drm_prime，不出卡） | **54fps** |
+| `hwdownload` / 任何一次拷回 CPU | **7fps**（≈87–90MB/s，CMA uncached 单线程） |
+| 拷回 CPU 再用 CPU 缩到 1080p | **5.3fps**（缩放发生在下载之后，更慢） |
+| 硬件 scaler | **不存在**（cedrus 只列 NV12/ST12/NV21/YU12/YV12，全 8-bit，无 scaler） |
+| 进程内零拷贝 + GPU 缩放（本路径） | **H.264 4K 满帧 23.5fps / Main10 硬解 45fps** |
+
+`play.sh` 的判据是**字节率**不是像素数：NV12 过管道要 `VW*VH*1.5*fps` 字节/秒，
+这条「hwdownload → 管道」的天花板实测 ≈87MB/s；像素 ≥6M 或需要带宽 >100MB/s 就自动
+`AVMODE=1` 走 `AVDEC`（1080p@59.94 要 177MB/s，也会走它，实测 55fps）。
+日志判据：
+
+```
+RAWIN: AVDEC 进程内硬解 /path/xxx.mp4（3840x2160，屏 gl）
+GLOUT: scanout 3 x 2560x1440 走 dma_heap（非连续页，不吃 CMA）
+```
+
+这条链上有四个只有实机才踩得到的点，改代码前先看：
+
+1. **scanout 必须走 `/dev/dma_heap/reserved`**（CMA 池）。`gbm`/`dumb` 至少要 3 块连续
+   CMA，2560×1440 只给得起 2 块 → 第 2 帧 `eglSwapBuffers 0x3003`；`system` 能分 3 块但
+   `PRIME_FD_TO_HANDLE` 全 EINVAL；`default_cma_region` alloc 0/3。只有 `reserved`
+   alloc 3/3 + import 3/3。
+2. **Y 方向相反**：gbm 缓冲是 bottom-up、dma_heap 是 top-down。几何层加了 `uFlip`
+   （`g_yflip`：dma_heap = −1 / gbm = +1），不动 UV —— 改错画面上就是倒的。
+3. **`IN_FENCE_FD` 的 fd 每帧泄漏**（内核只 `sync_file_fdget+fput`，不帮你关）：
+   4K 播一分钟就 `Too many open files` 冻画面。`present_atomic` 里必须无条件
+   `close(fence_fd)`（实测 fd 1022 → 33）。
+4. **Main10 要 relax 回退 8-bit**：cedrus 只列 8-bit 格式，我们的
+   `hwcontext_v4l2request.c` 按 `bit_depth` 严格匹配 → 全失配 → 落软解。放过 bit_depth
+   回退 8-bit 后硬解 45fps、色彩正常（补丁在 `ffmpeg-v4l2request/`）。
+
+> 还有一个与画面无关但同样致命的：拖到最后会「4K 播完回桌面卡死」。CMA 碎片
+> （`__cma_alloc_frozen ... req-size: 3600 pages, ret: -16`，CmaFree 明明还有 160MB）
+> 让桌面 `CREATE_DUMB` 失败 SEGV，systemd 再无限重启。现在 `desktop/deploy/cma-guard.sh`
+> 起桌前真试分配 + `compact_memory`，`desktop.service` 加 `StartLimitIntervalSec=0`。
+
 ### 1.3 `-t` 输出怎么读
 
 ```
