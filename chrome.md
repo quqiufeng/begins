@@ -304,20 +304,32 @@ ffmpeg -y -f rawvideo -pix_fmt bgr0 -s 3840x2160 -i shot.raw shot.png
 
 ## 8. 部署
 
-### 8.1 统一走 deploy.sh（不要手 scp）
+### 8.1 浏览器脚本不再自动推 `/root`
 
-`~/kernel/hevcdec/deploy.sh` 第 6 段「浏览器直出脚本 → /root/cog」：
+`hevcdec/deploy.sh` 里原来有两段（6 段 → `/root/cog`、7 段 → `/root/cdp`）已经在
+2026-12-04 删掉：浏览器实际跑的是 `desktop/config.lua` 里 `cage + chromium` 那一整条
+命令行（`/usr/bin/cage`、`/usr/bin/chromium`，CDP 在 9222），**跟 `/root/cog` 无关**；
+调试那套 `cdp_do.lua`/`cdplib.lua` 随桌面一起落在 `/opt/desktop/deploy/`，`/root/cdp`
+只是同一个文件的第二份，越留越容易改歪。所以 `/root` 现在只有播放器/play.sh 那几条。
+
+脚本本体留在仓库里，要用的时候手 scp（一次性，别写回 deploy.sh）：
 
 ```bash
-BOX=x98h ./deploy.sh          # 全套（播放器+rcd+桌面+遥控器+浏览器脚本）
-BOX=x98h ./deploy.sh -D -K    # 只发浏览器脚本 + 播放器链路（-D 跳桌面，-K 跳遥控器）
-BOX=x98h ./deploy.sh -C       # 跳过浏览器脚本
+ssh 121 'mkdir -p /root/cog'
+scp tools/cog/box-cog.sh tools/cog/startcage.sh 121:/root/cog/
+scp tools/cdp/cdp_do.lua 121:/root/cdp_do.lua
 ```
 
-行为：
-- `tar` 打包 → `/root/cog/`，`.deploy.tar.md5` 记录 tar 的 md5，**源码没改就跳过推送**（幂等）；
-- 盒子上没有 `cog` 二进制 → 只提示 `apt install cog`，**不推跑不起来的脚本**；
-- 不重启任何守护（cog 不是常驻服务，谁要显示谁 start）。
+`deploy.sh` 现在只有：全套（播放器 + rcinputd + 桌面 + 遥控器）和三个跳过开关：
+
+```bash
+BOX=121 ./deploy.sh           # 全套（播放器 + rcinputd + 桌面 + 遥控器）
+BOX=121 ./deploy.sh -D -K     # 只发播放器链路（-D 跳桌面，-K 跳遥控器）
+BOX=121 ./deploy.sh -n        # 不编译，只推现有产物
+```
+
+行为：编译 → 停守护 → scp 到 `/root` + 拷一份到 `/opt/drm` → tar 推桌面/kebord →
+按 md5 幂等（源码没改不重启守护）。
 
 查盒子状态：
 
@@ -387,14 +399,14 @@ ssh x96 '/root/cog/box-cog.sh stop'
 | `tools/cdp/cdp_control.lua` | 零依赖 CDP 客户端 + 百度流程演示（第 11.2 节） |
 | `tools/cdp/cdp_do.lua` | 通用 CDP 执行器：`cdp_do.lua <url|-> "<js>"`（第 11.6 节） |
 | `tools/cog/startcage.sh` | 一键起 cage+chromium，轮询 CDP 就绪（第 12 节）；仓库里的就是盒上跑的同一份 |
-| `/root/cog/startcage.sh`（盒子） | 部署落点（deploy 第 6 段） |
-| `/root/startcage.sh`（盒子） | 只是转发壳 `exec /root/cog/startcage.sh "$@"`，老敲法照旧 |
-| `tools/cdp/{prof,sc2,measure}.sh`、`tools/cdp/*.html` | 抓帧/性能测量与压测页，deploy 第 7 段推到 `/root/cdp/` |
+| `tools/cog/startcage.sh` → `/root/cog/startcage.sh`（盒子） | 手工 scp 落点（deploy.sh 2026-12-04 起不再推 `/root/cog`） |
+| `/root/startcage.sh`（盒子，可选） | 转发壳 `exec /root/cog/startcage.sh "$@"`，想要老敲法就自己 `printf` 一行 |
+| `tools/cdp/{prof,sc2,measure}.sh`、`tools/cdp/*.html` | 抓帧/性能测量与压测页，**手工 scp**（deploy 第 7 段的自动推送已删） |
 | `tools/cdp/probe/` | 一次性探针（字体族/平面/截图注入/CDP 恢复），不再靠盒子 `/tmp` |
 | `hevcdec/rollback-6.18.sh` | 内核回滚脚本，随 SCRIPTS 推到 `/root/` |
 | `/root/.config/chromium/`（盒子） | 持久 profile（约 16M），登录态靠它留下（第 12 节） |
-| `hevcdec/deploy.sh` 第 6 段 | 把 `box-cog.sh`/`startcage.sh`/`cog.lua` 推到 `/root/cog/`，md5 幂等，并生成 `/root/startcage.sh` 转发壳 |
-| `hevcdec/deploy.sh` 第 7 段 | 把 `cdp_do.lua`/`prof.sh`/`sc2.sh`/`measure.sh`/`*.html` 推到 `/root/cdp/`，md5 幂等（`-X` 跳过） |
+| ~~`hevcdec/deploy.sh` 第 6 段~~ | **已删**（2026-12-04）：浏览器走 `desktop/config.lua` 的 cage+chromium，跟 `/root/cog` 无关 |
+| ~~`hevcdec/deploy.sh` 第 7 段~~ | **已删**（2026-12-04）：`cdp_do.lua`/`cdplib.lua` 随桌面落在 `/opt/desktop/deploy/`，`/root/cdp` 是重复的第二份 |
 | `/root/cog/box-cog.sh`（盒子） | 部署落点 |
 | `/usr/bin/cog`（盒子） | apt 包 cog 0.18.4 |
 | `/usr/share/fonts/truetype/tsanger/` | 仓耳今楷硬链接 + `99-tsanger-zh.conf`（**仅 123 需要**；121 自带 CJK，不用） |
@@ -649,8 +661,8 @@ ssh x98h "strings /root/.config/chromium/Default/Cookies | grep -E '^\.weibo' | 
 ### 12.2 一键启动 `/root/startcage.sh`
 
 **已入仓**：现行版就是仓库里的 `tools/cog/startcage.sh`（含第 13 节调优参数与第 14 节字号修正），
-`BOX=x98h ./deploy.sh` 会推到 `/root/cog/startcage.sh`，并在 `/root/startcage.sh` 留一个转发壳
-（`exec /root/cog/startcage.sh "$@"`）—— 实体只有一份，别再像 rcup 那次在盒上手改出两个版本。
+deploy.sh 已经不再推这套（见 8.1）：要用就在盒子上手 scp `tools/cog/startcage.sh` 到 `/root/cog/`，
+（可选）再来一行转发壳 `exec /root/cog/startcage.sh "$@"` —— 实体只有一份，别再像 rcup 那次在盒上手改出两个版本。
 
 下面是**初版骨架**，只用来解释每一步为什么这么写；实际起浏览器请调 `/root/cog/startcage.sh`。
 
