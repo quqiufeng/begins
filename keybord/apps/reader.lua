@@ -28,9 +28,11 @@ M.map = {
 	LEFT = "prev", UP = "prev", PAGEUP = "prev", PREVIOUS = "prev",
 	PREVIOUSSONG = "prev", REWIND = "prev", SCROLLUP = "prev", CHANNELUP = "prev",
 	-- 面板
-	ENTER = "app.toc", KPENTER = "app.toc", OK = "app.toc", SELECT = "app.toc",
-	MENU = "app.toc", EPG = "app.toc", TEXT = "app.toc", SUBTITLE = "app.toc",
-	HELP = "app.toc",
+	-- OK/ENTER 是「确认」，MENU/EPG 之类是「开目录」：分开映射，否则目录
+	-- 打开后按 OK 走 app.toc 会被当成「再按一次目录键」直接关掉。
+	ENTER = "app.ok", KPENTER = "app.ok", OK = "app.ok", SELECT = "app.ok",
+	MENU = "app.menu", EPG = "app.menu", TEXT = "app.menu", SUBTITLE = "app.menu",
+	HELP = "app.menu",
 	-- BACK/ESC 走「后退」：关面板 → 退全屏 → 回书库 → 退出程序。
 	-- 阅读器没有别的退出键，映射成 app.toc 会让用户永远退不出来。
 	BACK = "app.back", ESC = "app.back",
