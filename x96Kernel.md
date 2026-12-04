@@ -2,7 +2,7 @@
 
 > 目标机：X96 Max（Amlogic S905X2 / meson-g12a）
 > 地址：`root@192.168.1.121`
-> 现役内核：`7.2.12-x96-trim`（`#5 SMP PREEMPT_DYNAMIC Mon Nov 16 14:28:01 CST 2026`）
+> 现役内核：`7.2.12-x96-trim`（`#1 SMP PREEMPT_DYNAMIC Fri Dec 4 11:03:21 CST 2026`，2026-12-04 编，USB 声卡 `=y` 内置）
 > 本机：6 核，交叉编译器 `aarch64-linux-gnu-gcc 13.3.0`
 > 状态：**这条链路已完整跑通并多次实机验证**（唯一缺口是 panic 时刻抓日志，见 §7）
 
@@ -13,7 +13,14 @@
 ### 0.0 树没了 / 换机器：从 NAS `x96max` 目录 cp 源码包 → 解压 → 走 §2 编译
 
 trim 源码树不长期压在本机（750M，且「解压 + trim-tools 裁剪」这套产物删了没法一键还原），
-所以**打好的 tar.zst 全部存在 NAS 的 `x96max` 目录**，要编译就从那里 cp 回来解压：
+所以**打好的 tar.zst 全部存在 NAS 的 `x96max` 目录**，要编译就从那里 cp 回来解压。
+
+> **2026-12-04 那次是编完就删**：为了把 `CONFIG_SND_USB_AUDIO` 改成 `=y` 内置，从 NAS 拉了
+> `linux-7.2.12-trim-src-20261116.tar.zst` 解到本机 `~/x96-build/`（源码树）+ 输出树 `out121/`，
+> Image md5 `aad5c7c33652db44046b6c93ea6bdcbb`（32981504 B）刷进 121 的 `/boot/zImage`（同 md5），
+> 重启跑起来（`#1 ... Dec 4 11:03:21`）+ USB 声卡 `card0 D480` 确认后，**`~/x96-build` 整个删掉**
+> （1.5G：源码 750M + out121 753M）。要再编就按下面重新拉包解压 —— 盒子 `/boot/zImage`
+> 留着的就是同一个 Image，不缺二进制，缺的只是「能直接 make」的树。
 
 | 项 | 值 |
 |---|---|
