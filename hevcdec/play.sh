@@ -610,6 +610,37 @@ do_play() {
 	fi
 	export RAWMODE VSCALE
 
+	# ── 视频源：走管道，还是一步到底 ──────────────────────────────────
+	# 4K NV12 一帧 3840*2160*1.5 = 12.4MB。ffmpeg 硬解 → 管道 → 播放器
+	# 再 memcpy 进 dma-buf，实测读一侧就 47ms/帧（≈264MB/s，管道带宽+
+	# 一次拷贝就到顶），24p 的 41.7ms 预算还没上屏就被吃光；1080p 一帧
+	# 才 3.1MB，同样链路 3ms，所以这个坑只在 4K 显形。
+	# v4l2hevc 的 run_raw_sink 本来就有 AVDEC= 这条：libavformat/
+	# libavcodec 在播放器进程内解，解码器吐的 dma-buf 直接交给 GL/KMS，
+	# 中间一次 memcpy 都没有。所以大分辨率默认走它，管道只当兜底。
+	AVMODE=${AVMODE:-auto}
+	case "$AVMODE" in
+	1|yes|on) AVMODE=1 ;;
+	0|no|off) AVMODE=0 ;;
+	*)
+		AVMODE=0
+		if [ "${RAWMODE:-0}" = 1 ] && [ "${NAKED:-0}" != 1 ]; then
+			case "${VW:-}:${VH:-}" in
+			[0-9]*:[0-9]*)
+				if [ "$VW" -ge 1920 ] || [ "$VH" -ge 1080 ]; then
+					AVMODE=1
+				fi ;;
+			esac
+		fi ;;
+	esac
+	# AVDEC 只在 RAW 上屏链路里生效（run_raw_sink 才读它）
+	[ "${RAWMODE:-0}" = 1 ] || AVMODE=0
+	if [ "$AVMODE" = 1 ]; then
+		export AVDEC="$SRC"
+		say "视频源：AVDEC 进程内零拷贝 ${VW}x${VH}（不过管道，省 12MB/帧拷贝）"
+	fi
+	export AVMODE
+
 	# ── GPU 填充率：2560x1440 屏上 GL 整屏渲染只有 ~15fps ────────────────
 	# 实测 1080p 源（960 帧/40s）：GL 渲染 2560x1440 → 63s（15.2fps，慢 1.6×，
 	# 画面追不上音频 ⇒ 观感就是音画不同步）；渲染 1920x1080 + DPU 1.33x 放大
@@ -926,6 +957,12 @@ done
 exit $rc'
 	else
 		set -- 'set -uf
+if [ "${AVMODE:-0}" = 1 ]; then
+	# 零拷贝：视频由播放器进程内解（AVDEC 已在环境里），stdin 不用，
+	# 视频管道整个不建 —— 4K 省掉 12.4MB/帧的管道传输 + 一次 memcpy。
+	PLAY=1 NOWRITE=1 RENDER="$RENDER" SCALE="$SCALE" PLAY_SOCK="$SOCK" \
+		"$BIN" - '"$VWH"' </dev/null >>"$LOG" 2>&1
+else
 if [ "$NAKED" = 1 ]; then
 	cat "$SRC"
 elif [ "${RAWMODE:-0}" = 1 ]; then
@@ -939,7 +976,8 @@ else
 		${SS:+-ss "$SS"} $DA $HTTP_OPT $IN_FMT \
 		-i "$SRC" -map 0:v:0 -c:v copy -f "$VF" - $AF 2>>"$LOG"
 fi | PLAY=1 NOWRITE=1 RENDER="$RENDER" SCALE="$SCALE" PLAY_SOCK="$SOCK" \
-	"$BIN" - $VWH >>"$LOG" 2>&1'
+	"$BIN" - $VWH >>"$LOG" 2>&1
+fi'
 	fi
 
 	# 输出模式兜底：preferred/auto 读不到 EDID 或模式表为空时，播放器会
