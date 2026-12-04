@@ -1,0 +1,28 @@
+# 遥控/键盘派发底座。desktop/core/automation.lua 与 launcher 都靠它拿键，
+# 它不在了表现是「遥控彻底没反应」，但桌面照样出图，很难一眼看出是谁的锅，
+# 所以单元必须跟着部署一起落盘，别只是盒上有一份。
+#
+# ExecStart 用绝对路径的 luajit：PATH 里命中哪个 luajit 不确定（盒上有多份）。
+# 缺 /opt/reader/bin/luajit 或 /opt/keybord/keybd.lua 时 deploy 会跳过 enable，
+# 否则就是 203/EXEC 的 failed。
+[Unit]
+Description=keybd remote/keyboard dispatcher (LuaJIT, per-app automation)
+After=multi-user.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/keybord
+Environment=KEYBD_ROOT=/opt/keybord
+Environment=LOG=/tmp/keybd.log
+Environment=GRAB=1
+Environment=REPEAT_MS=220
+Environment=DEDUP_MS=40
+Environment=DISPATCH=exec
+ExecStart=/opt/reader/bin/luajit /opt/keybord/keybd.lua
+Restart=always
+RestartSec=2
+StandardOutput=append:/tmp/keybd.log
+StandardError=append:/tmp/keybd.log
+
+[Install]
+WantedBy=multi-user.target
