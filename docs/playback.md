@@ -631,6 +631,26 @@ RAWIN: 起播锚点对齐音频（等声卡 178 ms，played=5 ms）
 
 预期：修后 `d` 落到 ±20ms 内（与 121 的 −38ms 同级），`wall ≈ frame_pos` 不变。
 
+### 7) 「打开视频要 2s 多」：起播脚本里的三处白等（2026-12-04 修）
+
+打点：`PLAY_TIMING=1 play.sh -d -a 1 片源` 会把每阶段累计毫秒打进输出
+（`probe`/`cleanup`/`yield`/`spawn`/首帧握手）。修前 123 端到端 3369ms，
+其中**脚本自己白等掉约 2s**：
+
+| 白等处 | 原先 | 现在 |
+| --- | --- | --- |
+| 起播后 `sleep 1.5` 再 grep 上屏握手 | 固定 1500ms | 每 0.1s 轮询，握手到就走（播放器先退了也立刻走），最长仍 1.5s |
+| 控制口 `$SOCK` 就绪 | 20×0.1s 死等（121 实测吃了 1s） | 不单独等，挪到上屏握手之后判，缺了才告警 |
+| `cleanup_old` 尾部 `sleep 0.15` | 无条件 150ms | 不睡；只做一次 `card0_holders` 名单（有残留才 50ms） |
+
+修后：123 端到端 **1682ms**（测试片 720p 在 123 上起不来，走的是失败快速返回），
+121 **2220ms**（真起播）。剩下的大头不再是脚本：
+`systemctl stop desktop` 让 DRM master ≈330ms、播放器自身 init→首帧握手 ≈800~1000ms。
+
+注意：`card0` 上可能长期挂着 `sleep infinity`（121 的 pid 346，ppid=1，是故意占着
+card0 的常驻进程）—— 它不在 `drm_sweep` 的"认识名单"里，**只报不动**是对的，
+别为此加等待。
+
 ### 6) `display-adapt.timer` 在两盒上统一为 active+enabled
 
 121 一直 active+enabled；123 在排查 EACCES 抢 master 时被手动 `stop` 过，
