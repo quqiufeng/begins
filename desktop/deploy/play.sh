@@ -411,6 +411,19 @@ EOF
 die() { echo "play.sh: $*" >&2; drm_restore >/dev/null 2>&1; exit 1; }
 say() { echo "play.sh: $*"; }
 
+# 起播各阶段计时。"打开视频要 2s 多"这种抱怨，光看日志一句句是看不出谁慢的：
+# 2026-12-04 那 2s 里 985ms 是逐个 cat /proc/*/comm、3.7s 是逐个 readlink
+# /proc/*/fd/*（都已经改成一次 ls/grep）。留个 PLAY_TIMING=1 的开关，下次
+# 再有人说慢，直接在日志里看是谁：`PLAY_TIMING=1 play.sh 片源 2>&1 | grep 用时`。
+# 不给开关时不输出，正常日志一行不多。
+PLAY_T0=$(date +%s%N 2>/dev/null)
+mark() {
+	[ "${PLAY_TIMING:-0}" = 1 ] || return 0
+	_now=$(date +%s%N 2>/dev/null)
+	[ -n "$_now" ] && [ -n "$PLAY_T0" ] || return 0
+	say "用时 $(( (_now - PLAY_T0) / 1000000 ))ms  ← $*"
+}
+
 # ── 记住「这部片所在的目录」──────────────────────────────────
 # 桌面是 play.sh 用 systemctl stop/start 停起的新进程，它只会从 DESKTOP_START
 # （默认首页虚拟根）开始 —— 播完回来就「退出直接回主页」。所以起播前把目录
@@ -647,15 +660,25 @@ stopped() {     # 进程组是否被 SIGSTOP 冻住：看组长的 State 字段
 # 按 comm 收所有播放器进程。comm 在核心里只有 15 字节，pkill -x 用全名
 # 永远匹配不上（"v4l2hevc-aarch6"），所以直接扫 /proc 自己比前缀。
 kill_players() {
-	for _d in /proc/[0-9]*; do
-		_c=$(cat "$_d/comm" 2>/dev/null) || continue
-		case "$_c" in
-		v4l2hevc*|hevcplay*) kill -9 "${_d#/proc/}" 2>/dev/null ;;
-		esac
+	# 别写成 for /proc/[0-9]* + cat comm：那是 863 次 fork，实测 985ms，
+	# 每次起播都白等一秒（2026-12-04 查"打开视频要 2s 多"）。grep -l 一次
+	# 扫完全部 comm 只要 14ms。comm 只有 15 字节，所以必须带 *（见下）。
+	# 用 -x 整行匹配，语义与原来的 case v4l2hevc*|hevcplay* 一致。
+	for _c in $(grep -l -x -E 'v4l2hevc.*|hevcplay.*' /proc/[0-9]*/comm 2>/dev/null); do
+		_p=${_c#/proc/}; _p=${_p%%/*}
+		[ "$_p" = "$$" ] && continue
+		kill -9 "$_p" 2>/dev/null
 	done
 	return 0
 }
 
+# 谁握着 /dev/dri/card0（pid 列表，去重）。一次 ls -l 扫完所有 fd 的软链目标：
+# 815 个 fd 逐个 readlink 要 3.7s，一次 ls 只要 60ms（同一台 123 实测）。
+card0_holders() {
+	ls -l /proc/[0-9]*/fd/* 2>/dev/null |
+	sed -n 's#^.* /proc/\([0-9][0-9]*\)/fd/[0-9][0-9]* -> /dev/dri/card0$#\1#p' |
+	sort -un
+}
 # 扫 /proc/*/fd 找**真的握着 /dev/dri/card0** 的进程，认识的（桌面/播放器/
 # 浏览器 KMS 壳）收掉，不认识的只报一声不动。kill_players 只看 comm，管不到
 # 「main.lua 挂了但还握着 master」「weston/cage 残留」这类 —— 那个状态就是
@@ -663,9 +686,10 @@ kill_players() {
 drm_sweep() {
 	[ "${DRM_SWEEP:-1}" = 0 ] && return 0
 	_mine=$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ')
-	for _f in /proc/[0-9]*/fd/*; do
-		[ "$(readlink "$_f" 2>/dev/null)" = /dev/dri/card0 ] || continue
-		_p=${_f#/proc/}; _p=${_p%%/*}
+	_killed=""
+	# 别按 fd 逐个 readlink：815 个 fd 就是 815 次 fork，实测 3711ms ——
+	# 比它要清的那个播放器起得还慢。一次 ls -l 全列出来（60ms）再筛。
+	for _p in $(card0_holders); do
 		[ "$_p" = "$$" ] && continue
 		_c=$(tr -d '\000' < "/proc/$_p/cmdline" 2>/dev/null | tr '\000' ' ')
 		_pg=$(ps -o pgid= -p "$_p" 2>/dev/null | tr -d ' ')
@@ -674,26 +698,29 @@ drm_sweep() {
 		*main.lua*|*desktop*|*luajit*|*v4l2hevc*|*mpv*|*SDL*|*weston*|*cage*|*Xorg*)
 			say "回收占着 card0 的野进程 $_p（${_c% }）"
 			kill -TERM "$_p" 2>/dev/null
+			_killed="$_killed $_p"
 			;;
 		*)
 			say "注意：$_p（${_c% }）握着 card0，不是认识的桌面/播放器，不动"
 			;;
 		esac
 	done
-	sleep 0.4
-	for _f in /proc/[0-9]*/fd/*; do
-		[ "$(readlink "$_f" 2>/dev/null)" = /dev/dri/card0 ] || continue
-		_p=${_f#/proc/}; _p=${_p%%/*}
-		[ "$_p" = "$$" ] && continue
-		_c=$(tr -d '\000' < "/proc/$_p/cmdline" 2>/dev/null | tr '\000' ' ')
-		case "$_c" in
-		*main.lua*|*desktop*|*luajit*|*v4l2hevc*|*mpv*|*SDL*|*weston*|*cage*|*Xorg*)
-			say "  还在，kill -KILL $_p"
-			kill -KILL "$_p" 2>/dev/null
-			;;
-		esac
+	# 一个没杀就别睡：绝大多数起播是这种情况，不该为它等 0.6s
+	[ -n "$_killed" ] || return 0
+	_i=0
+	while [ "$_i" -lt 20 ]; do
+		_alive=""
+		for _p in $_killed; do
+			kill -0 "$_p" 2>/dev/null && _alive="$_alive $_p"
+		done
+		[ -n "$_alive" ] || return 0
+		_i=$((_i + 1)); sleep 0.05
 	done
-	sleep 0.2
+	for _p in $_killed; do
+		kill -0 "$_p" 2>/dev/null || continue
+		say "  还在，kill -KILL $_p"
+		kill -KILL "$_p" 2>/dev/null
+	done
 	return 0
 }
 
@@ -730,19 +757,28 @@ cleanup_old() {
 	# "v4l2hevc-aarch"（真实 comm 是 "v4l2hevc-aarch6"），一条都匹配不上 ——
 	# 旧实例于是继续抢 DRM master（新起的黑屏）也继续往 fifo 里灌 PCM。
 	kill_players
+	mark "清场：杀旧实例完"
 	drm_sweep           # systemd 管不到的野进程照样握着 card0，不清就是一帧不上屏
-	pkill -9 -f 'ffmpeg .*-f hevc' 2>/dev/null
-	pkill -9 -f 'ffmpeg .*-f h264' 2>/dev/null
+	mark "清场：card0 野进程扫完"
+	# 三条并成一条：pkill -f 每跑一次都要自己走一遍全部 /proc/*/cmdline，
+	# 实测 48ms/次，三条就是 145ms。ERE 一次扫完。
+	pkill -9 -f 'ffmpeg .*-f (hevc|h264|s16le)' 2>/dev/null
 	# 音频那条独立 ffmpeg（-vn -f s16le）：它是 setsid 起来的一级孤儿，
 	# 不跟着播放器组走。漏了它，下次起播就有两路 PCM 抢同一个 fifo ——
 	# 听感就是「快进之后声音一顿一顿」（码流按 FIFO 页交错，等于混音）。
-	pkill -9 -f 'ffmpeg .*-f s16le' 2>/dev/null
+	# 并进上面那条 ERE 一次扫完（见上）。
 	# 上次异常退出会把 fifo 留在原地，ffmpeg 见到就 "File already exists" 收工
 	rm -f "$AFIFO" "$AFIFO".[0-9]*
 	# 老链路把声音交给游离的 mpv/mpvctl：不清掉就是两路抢同一个 PCM
 	pkill -9 -x mpv 2>/dev/null
+	mark "清场：ffmpeg/mpv/fifo 清完"
 	rm -f "$SOCK"
-	sleep 0.15
+	# 只查一次：drm_sweep 已经为它杀的那几个等过了；剩下的是不认识的
+	# （桌面/别人的进程），再等也不放，纯粹白花时间 —— 这里一次 ls（160ms）
+	# 拿到名单就够，不留无条件 sleep（老版本睡的 0.15s 每次起播都白付）。
+	_h=$(card0_holders)
+	[ -n "$_h" ] && { mark "清场：card0 仍有 $_h"; sleep 0.05; }
+	return 0
 }
 
 # ── 播放 ─────────────────────────────────────────────────────
@@ -889,6 +925,7 @@ do_play() {
 
 	# 探测/字幕/音量这些活干之前先踹桌面：stop desktop 那 0.5~1.4s 就
 	# 藏在这里面了（-n 只验片源，不碰屏也不停桌面）。
+	mark "参数/片源解析完"
 	[ "${DRYRUN:-0}" = 1 ] || drm_yield_kick
 
 	# 探测一次视频流（codec + 宽高）。$1 是额外输入格式（-f mpegts）。
@@ -1343,10 +1380,13 @@ do_play() {
 		return 0
 	fi
 
+	mark "探测/字幕/音量完（桌面已踹）"
 	fbcon_hold          # 必须在 cleanup_old 之前：老实例退出那一刻就要没人来抢屏
 	fbcon_watch
 	cleanup_old
+	mark "清完场（旧实例/card0 野进程）"
 	drm_yield           # 桌面握着 DRM master 时先让它撒手，否则一帧不上屏
+	mark "桌面已让出 master"
 	: > "$LOG"
 	# 每一次起播都是新的一场：上一场残留的排队量（/tmp/play.seek.pend）必须
 	# 清掉。实测残留 240s 被并进来 → 目标 277s 超过片长 → ffmpeg "Output file
@@ -1672,6 +1712,7 @@ fi >>"$LOG" 2>&1'
 	# 外层 sh 也要重定向：否则它握着调用者的 stdout，ssh 远端起播会一直等 EOF
 	setsid sh -c "$1" >>"$LOG" 2>&1 </dev/null &
 	VPID=$!
+	mark "播放器已拉起（后面等它自己上屏）"
 
 	# 声音不再单起进程：播放器内建 aout 直接从 $AFIFO 读 PCM，
 	# 遥控器控制也走它自己的 $SOCK（play.sh 用 `$BIN -c ...` 说话）。
@@ -1694,19 +1735,12 @@ fi >>"$LOG" 2>&1'
 		ASRC=$SRC setsid sh -c "$_acmd" >>"$LOG" 2>&1 </dev/null &
 		APID=$!
 	fi
+	# 控制口就绪别在这里死等：以前最多等 2s（20×0.1s），121 实测拖了 1s 才
+	# 返回 —— 那 1s 又算进「打开视频要 2s 多」里。播放器起来后本来就要等
+	# 上屏握手（见下面那个轮询），到那时 $SOCK 基本已经在了，判定挪过去。
+	SOCK_PENDING=0
 	if [ "$AUDIO" = 1 ] && [ -n "$AFIFO_USE" ]; then
-		# 控制口没起来就别假装能遥控：音量/暂停/位置全指着它
-		_w=0
-		while [ "$_w" -lt 20 ]; do
-			[ -S "$SOCK" ] && break
-			alive "$VPID" || break
-			_w=$((_w + 1)); sleep 0.1
-		done
-		if ! alive "$VPID"; then
-			say "警告：播放进程已退出，看 $LOG"
-		elif [ ! -S "$SOCK" ]; then
-			say "警告：控制口 $SOCK 没起来，遥控器音量/暂停会失效"
-		fi
+		SOCK_PENDING=1
 	fi
 
 	# SRC/SOCK/AUDIO 都要写进 state：遥控器 seek 要整条链重开，
@@ -1737,19 +1771,37 @@ fi >>"$LOG" 2>&1'
 	else
 		say "开始：$SRC  ${SS}s → $((SS + DUR))s（$DUR 秒），后端 $RENDER"
 	fi
-	sleep 1.5
 	# 上屏判据只认渲染器握手的这两行，别靠"屏幕亮了没"：
-	#   RENDER: gl (caps hdr)            ← 后端初始化完立刻打，1.5s 时必有
+	#   RENDER: gl (caps hdr)            ← 后端初始化完立刻打
 	#   RENDER: mode=gles tonemap=… src= ← 首帧配置完打
 	# PLAY: renderer= 是播完才出的收尾统计，拿它当判据必然误报（老版本的
 	# PLAY: plane= 更是早就不打了）。三者都认，只为兼容旧二进制。
-	if grep -qE '^RENDER: [A-Za-z0-9_]+ \(caps|^RENDER: mode=|^RAWIN: 首帧|^PLAY: (plane=|renderer=|submit=)' "$LOG" 2>/dev/null; then
+	#
+	# 别在这里睡死 1.5s：握手正常 0.3~0.6s 就打完了，剩下的一整秒是白等 ——
+	# 那正是「打开视频要 2s 多」里的那一秒（2026-12-04 实测：拉起播放器
+	# 1319ms，返回 3369ms，中间 2s 全是 sleep 1.5 + grep）。改成每 0.1s
+	# 探一次，命中立刻走；播放器自己先退了（片源/参数错）也不必等满。
+	_PAT='^RENDER: [A-Za-z0-9_]+ \(caps|^RENDER: mode=|^RAWIN: 首帧|^PLAY: (plane=|renderer=|submit=)'
+	_i=0
+	while [ "$_i" -lt 15 ]; do
+		grep -qE "$_PAT" "$LOG" 2>/dev/null && break
+		kill -0 "$VPID" 2>/dev/null || break
+		_i=$((_i + 1)); sleep 0.1
+	done
+	if grep -qE "$_PAT" "$LOG" 2>/dev/null; then
+		mark "上屏握手到位（等了 ${_i}00ms）"
 		grep -m2 -E '^RENDER: ([A-Za-z0-9_]+ \(caps|mode=)' "$LOG" | sed 's/^RENDER: /  /'
 		# RAW 链路没有 RENDER: 握手（解码在 ffmpeg 那边），判据是这两行
 		grep -m1 -E '^RAWIN: [0-9]+x[0-9]+' "$LOG" | sed 's/^RAWIN: /  /'
 		grep -m1 -E '^RAWIN: 首帧上屏' "$LOG" | sed 's/^RAWIN: /  /'
 		grep -m1 -E '^PLAY: ' "$LOG" | sed 's/^PLAY: /  /'
+		# 能上屏了再看控制口：控制口没起来就别假装能遥控（音量/暂停/位置
+		# 全指着它）。放在这里而不是起播前死等，省掉 0～2s 的纯等待。
+		if [ "$SOCK_PENDING" = 1 ] && [ ! -S "$SOCK" ]; then
+			say "警告：控制口 $SOCK 没起来，遥控器音量/暂停会失效"
+		fi
 	else
+		mark "上屏握手没等到（${_i}00ms 后放弃）"
 		say "警告：日志里没有 RENDER: <后端> (caps …) 行，渲染器没起来，可能没上屏"
 		say "      先看 $LOG，再查 head -4 /sys/kernel/debug/dri/0/state"
 	fi
