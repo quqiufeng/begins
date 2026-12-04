@@ -76,18 +76,53 @@ function M:back()
     return false
 end
 
+-- 遥控器（keybd / box-remote）把上下左右都映射成 reader.next / reader.prev。
+-- 面板开着时这两个键必须是「换选中项」，不能翻页；否则目录打开后按上下
+-- 没反应（页在面板背后翻），按 OK 又把目录关掉，等于选不了也跳不了。
+function M:nav_move(d)
+    local ctx = self.ctx
+    local b = ctx.browser
+    if b and b.open then return b:move(d) end
+    if ctx.toc.open then return ctx.toc:move(d) end
+    if ctx.bm.open then return ctx.bm:move(d) end
+    if ctx.st.open then return ctx.st:move(d) end
+    if ctx.lib.open then return ctx.lib:move(d) end
+    ctx.turn(d)
+end
+
+-- OK 是「确认」：有面板就执行选中项；没有面板才开目录。
+function M:nav_ok()
+    local ctx = self.ctx
+    local b = ctx.browser
+    if b and b.open then return b:activate() end
+    if ctx.toc.open then return ctx.toc:activate() end
+    if ctx.bm.open then return ctx.bm:activate() end
+    if ctx.st.open then return ctx.st:adjust(1) end
+    if ctx.lib.open then return ctx.lib:activate() end
+    ctx.toc:toggle()
+end
+
 function M:click(id)
     local ctx = self.ctx
     local v, lib, toc, bm, st = ctx.v, ctx.lib, ctx.toc, ctx.bm, ctx.st
     if id == "reader.next" then
-        -- 书库（阅读历史）开着时，翻页键就是「上下选择」
-        if lib.open then lib:move(1) else ctx.turn(1) end
+        self:nav_move(1)
         return { ok = true, state = self:state() }
     elseif id == "reader.prev" then
-        if lib.open then lib:move(-1) else ctx.turn(-1) end
+        self:nav_move(-1)
         return { ok = true, state = self:state() }
-    elseif id == "app.toc" or id == "app.ok" then
-        if lib.open then lib:activate() else toc:toggle() end
+    elseif id == "app.ok" then
+        self:nav_ok()
+        return { ok = true, open = toc.open, library = lib.open, state = self:state() }
+    elseif id == "app.toc" or id == "app.menu" then
+        -- 目录键：面板开着就关（MENU 是开关），没面板才打开。
+        if toc.open then
+            toc:close()
+        elseif lib.open or bm.open or st.open or (ctx.browser and ctx.browser.open) then
+            v.close_panels()
+        else
+            toc:show()
+        end
         return { ok = true, open = toc.open, library = lib.open, state = self:state() }
     elseif id == "app.bookmarks" then
         bm:toggle()
@@ -287,10 +322,10 @@ function M:call(fn, args)
         ctx.close_book()
         return { ok = true }
     elseif fn == "reader.next" then
-        if lib.open then lib:move(1) else ctx.turn(1) end
+        self:nav_move(1)
         return { ok = true, state = self:state() }
     elseif fn == "reader.prev" then
-        if lib.open then lib:move(-1) else ctx.turn(-1) end
+        self:nav_move(-1)
         return { ok = true, state = self:state() }
     elseif fn == "reader.state" then
         return { ok = true, state = self:state() }
@@ -373,13 +408,18 @@ function M:call(fn, args)
         end
         ctx.apply_settings()
         return { ok = true, settings = self:settings() }
-    elseif fn == "app.toc" or fn == "app.ok" then
-        if lib.open then
-            lib:activate()
-            return { ok = true, open = toc.open, library = lib.open, state = self:state() }
+    elseif fn == "app.ok" then
+        self:nav_ok()
+        return { ok = true, open = toc.open, library = lib.open, state = self:state() }
+    elseif fn == "app.toc" or fn == "app.menu" then
+        if toc.open then
+            toc:close()
+        elseif lib.open or bm.open or st.open or (ctx.browser and ctx.browser.open) then
+            v.close_panels()
+        else
+            toc:show()
         end
-        toc:toggle()
-        return { ok = true, open = toc.open }
+        return { ok = true, open = toc.open, library = lib.open, state = self:state() }
     elseif fn == "app.bookmarks" then
         bm:toggle()
         return { ok = true, open = bm.open }
