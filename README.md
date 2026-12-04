@@ -64,7 +64,7 @@ app 自己 open("/dev/dri/card0") → modeset 设分辨率 → drmModeSetPlane/p
 | app | 实现 | 直出方式 | 状态 |
 |---|---|---|---|
 | **桌面** | `desktop/`：LuaJIT + SDL2（6641 行 + `tools/kmsflip.c`） | SDL2 `kmsdrm` 后端独占 card0，自绘文件网格 | 121/123 日常在用 |
-| **播放器** | `hevcdec/`：C + V4L2（121 meson 自解 / 123 cedrus stateless 硬解） | 121：`vout.c` 直投 plane；123：进程内 libavcodec `v4l2request` → dmabuf → GL 零拷贝 | 日常在用；**123（120 块的 H618）4K 原样实时播**：H.264 4K 23.5fps、HEVC Main10 4K 硬解 45fps |
+| **播放器** | `hevcdec/`：C + V4L2，**一份源码/一个二进制，跑在两种 SoC 上，两边都是硬解**（121 meson-vdec stateful MPLANE 自解 / 123 cedrus stateless 进程内 `v4l2request`） | 121：`vout.c` 直投 plane；123：dmabuf → EGLImage → `present_atomic` 零拷贝，GPU 缩到 1440p | 日常在用；**123（120 块的 H618）4K 原样实时播**：H.264 4K 23.5fps、HEVC Main10 4K 硬解 45fps；121 4K 29fps（1.22×）。平面模式运行期自判，见 [`docs/box-matrix.md`](docs/box-matrix.md) |
 | **阅读器** | 独立仓 `quqiufeng/reader`：LuaJIT + MuPDF（39 个 .lua / 6250 行） | 同上，kmsdrm 全屏 | 日常在用 |
 | **浏览器** | `cog`（WPE WebKit，47 包）`-P drm`；备选 `cage + chromium`（74 包） | cog 自己占 DRM master 零拷贝直出；cage 那条多一次合成成线性 buffer | **已跑通**：123 2560×1440、121 4K 3840×2160@60；详见 [`chrome.md`](chrome.md) |
 | **微信** | 微信 Linux 版 4.1.13.29 arm64（Chromium 内核，718M） | `sway 1.10.1` 合成后贴 plane，独占 2560×1440（壁纸 + 窗口居中 1280×720） | **已跑通**（123）；遥控器按键还没接进去，鼠标可点 |
@@ -253,7 +253,8 @@ desktop/tools/direct-env.sh
                     （kmsflip.so、v4l2hevc-aarch64、grabplane-aarch64 同放 /opt/drm）
 tools/deploy-opt.sh 按 MANIFEST 用 md5 比对推单文件到盒上 /opt（run.sh、direct-env.sh、play.sh…）
 keybord/            遥控底座：evdev 独占取键 → apps/<app>.lua → 各 app 的自动化口
-hevcdec/            自研 V4L2 播放器（C）与 play.sh（两盒平面模式/硬解差异见 docs/box-matrix.md）
+hevcdec/            自研 V4L2 **多 SoC 高清硬解播放器**（C）+ play.sh：一份源码一个二进制，
+                    121 meson / 123 cedrus 两边都硬解，平面模式运行期自判（docs/box-matrix.md）
 ffmpeg-v4l2request/
                     编进播放器的 FFmpeg 改动存档：上游 chewitt/v4l2request-v3-rkvdec
                     基线 85a9aeb（基于官方 8.0.git，lavc 62.23.100），3 个补丁
@@ -277,9 +278,11 @@ docs/               设计文档
   build.md          **裁剪→编译→安装 完整流程**（照着敲就能复现装机内核）
   trim.md           裁剪方法与五轮账本（主文档）
   design.md         **分块重写方案**：驱动复用 + 实现层按块替换，M1~M7 路线
-  box-matrix.md     121/123 两盒播放适配矩阵（V4L2 平面模式、ffmpeg 硬解、二进制选择）
+  box-matrix.md     **多 SoC 高清硬解播放器**：121 S905X2 / 123 H618 硬解实测、
+                    平面模式运行期自判、一份源码一个二进制、历史回归复盘
   tracing-capture.md **动态追踪/网络抓包/TLS 明文依赖清单**（bpftrace、tcpdump、ecapture 真机实测）
-  playback.md       **高清播放**：4K/HDR 片源主机转码 → 盒子 mpv 直显（命令 + mpv.conf/stats.lua 全文 + 坑）
+  playback.md       **高清播放**：盒上硬解直出主路（4K 原样实时播、进程内零拷贝），
+                    历史 mpv/转码路仅作对照与坑账
   scope-box.md      **盒子侧范围定义**：交付什么 / 不做什么 / 怎么算成（本篇是主体）
   scope.md          内核层范围定义（自研 L0 那条线，暂停）
 ~~notes/~~              踩坑记录（已于 `b678ea3` 清空删除；历史内容只能在 git 里翻）
