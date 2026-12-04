@@ -1,96 +1,132 @@
-# 多盒子播放适配矩阵（121 x96max / 123 x98h）
+# 多 SoC 高清硬解播放器（121 Amlogic S905X2 / 123 全志 H618）
 
-一份播放器源码，**两个盒子在 V4L2 平面模式和 ffmpeg 硬解能力上不同**。适配不靠
-写死假设，靠两层：① 播放器打开设备时用 `VIDIOC_QUERYCAP` **运行期**判平面模式；
-② play.sh 运行期探测 ffmpeg 硬解能力。两盒推**同一个** `v4l2hevc-aarch64`。
+一句话：**一份 C 源码 ↔ 一个 `v4l2hevc-aarch64` 二进制 ↔ 两颗完全不同厂商的 SoC，
+两边都是真硬解（解码发生在 V4L2 M2M 驱动里，CPU 不参与解码），
+平面模式在打开设备时运行期自判，没有 `#if MPLANE`、没有两份二进制。**
 
-## 1. 两盒差异（实测）
+这条线不是「能播就行」：4K 是**原样实时播**——不转码、不降分辨率、不下载回 CPU、
+不借第二台机器。CPU 软解在这两颗 A53 上连 1080p 都过不了 24fps（实测 8.7fps），
+所以硬解不是优化项，是**唯一可行解**。
+
+---
+
+## 1. 硬解与否，用数字说话（实测，非推测）
+
+| 片子 / 盒子 | 路径 | 结果 |
+|---|---|---|
+| 1080p HEVC24 · 123 | **CPU 软解**（对照） | **8.7fps** → 24fps 片源永远追不上 |
+| 1080p HEVC24 · 123 | cedrus 硬解 → ffmpeg RAW → 播放器上屏 | 24–25fps，满帧 |
+| 1080p59.94 H.264 · 123 | 进程内 `v4l2request` 零拷贝（AVDEC） | 6s 推进 **334 帧 ≈55fps** |
+| 4K H.264 23.976 · 123 | AVDEC 零拷贝上屏 | 25s **582 帧**；走 play.sh **788 帧 / 33.58s ≈23.5fps**（满帧 23.976，xrun=0） |
+| 4K HEVC **Main10** · 123 | AVDEC | `AVDEC_BENCH=200` → 4.448s = **45fps** |
+| 4K HEVC（裸解上限）· 123 | cedrus 只解不上屏 | **54fps** |
+| 4K H.264 · 121 | 播放器自解 meson-vdec（MPLANE） | 300 帧 ≈**29fps（1.22×）** |
+| 1280x720 HEVC · 121 | 同一二进制 | `decoded=242/242 AUs, resets=0`，上屏 **29.7fps** |
+| 1280x720 HEVC · 123 | 同一二进制 | `RAWIN: 结束 240 帧`，30fps，xrun=0 |
+
+软解与硬解是数量级差距，不是百分比差距：**解码器认没认到 V4L2 M2M 设备，决定这条链生死**。
+`v4l2request` / `meson-vdec` 任一环没接上（设备号探错、media 设备挑成 uvcvideo），
+表现就是「一直卡、配速锚点反复重设」，而不是报错——这是本仓最容易踩的静默失败。
+
+## 2. 两盒差异（实测）
 
 | | 121 x96max | 123 x98h |
 |---|---|---|
-| 内核解码驱动 | `meson-vdec` (Amlogic)，7.2.12-x96-trim 起内置 `=y` | `sunxi-cedrus` |
-| `device_caps` | **Multiplanar** | 单平面 |
-| 接受的 V4L2 buf type | `*_MPLANE`（`NV12M`） | `VIDEO_CAPTURE/OUTPUT`（`NV12`） |
-| request/stateless API | 否 | 是（`supports_requests=true`） |
-| `/dev/media*` | **无** | `/dev/media0` |
-| ffmpeg | 7.1.5 Debian，`-hwaccels` **无** `v4l2request` | `/opt/ffmpeg-hw/ffmpeg`，**有** `v4l2request` |
-| 解码路径 | **播放器自解** | ffmpeg 硬解 → NV12 → 播放器 RAW 上屏 |
-| 播放器二进制 | 同一个（运行期自判） | 同一个（运行期自判） |
-| 实测 | 30.7 fps (1280x720 hevc) | 1080p 33fps / 4K 11fps |
+| SoC | Amlogic S905X2（4×A53 1.8G） | 全志 H618（4×A53 1.416G，无风扇，120 块） |
+| 内核解码驱动 | `meson-vdec`，7.2.12-x96-trim 起内置 `=y` | `sunxi-cedrus` |
+| V4L2 设备 | `/dev/video0`，`device_caps=0x04204000` = **M2M_MPLANE** | `/dev/video2`，`device_caps=0x04208000` = M2M（单平面） |
+| 平面模式 | **多平面**（`NV12M`，num_planes=2 两块独立缓冲） | **单平面**（`NV12`，UV 在 `+cap_ysize`） |
+| request / stateless | stateful，OUTPUT 只注册整帧 `'H264'`/`'HEVC'` | stateless，`supports_requests=true`，要 `H264_SLICE`/`HEVC_SLICE` |
+| `/dev/media*` | **无** | `/dev/media1`（`driver cedrus`） |
+| 系统 ffmpeg | 7.1.5 Debian，`-hwaccels` **无** `v4l2request` | `/opt/ffmpeg-hw/ffmpeg`，**有** `v4l2request` |
+| 解码归属 | **播放器自解**（meson 是 stateful，直接喂 AU 即可） | 进程内 libavcodec `v4l2request`（stateless 控制交给 ffmpeg） |
+| 上屏 | `vout.c` 直投 plane | dmabuf → EGLImage → FBO → `present_atomic`（GPU 缩到 1440p） |
+| 实测 4K | 29fps（1.22×） | H.264 23.5fps 满帧 / Main10 45fps |
 
-## 2. 播放器二进制：平面模式是**运行期**判定
+两盒推的是**同一个二进制**；差异全部由运行期探测决定，不靠部署时挑版本。
 
-`v4l2hevc.c` 里 `CAP_T`/`OUT_T`/`CAP_PF` 不再是编译期常量，而是 `vdec_open()` 里
-`probe_planes()` 依驱动的 `device_caps & V4L2_CAP_VIDEO_M2M_MPLANE` 设出来的
-`g_mp`，整套 buffer 管理（num_planes、逐平面 mmap、逐平面 dmabuf 与 pitch/offset）
-都跟着 `struct vbuf` 走双路。所以：
+## 3. 一份源码里的三处运行期判定
 
-- 121（meson-vdec，`device_caps=0x04204000`）→ MPLANE，capture `NV12M` 两块独立 fd
-- 123（cedrus，`device_caps=0x04208000`）→ 单平面，capture `NV12` 一块（UV 在 `+cap_ysize`）
+### ① 平面模式：`VIDIOC_QUERYCAP` → `g_mp`
 
-实测（2026-12-04，同一二进制 md5 `02ec0bc0…`）：
-- 121：1280x720 H.264 `RESULT decoded=242/242 AUs, resets=0`，上屏 29.7 fps
-- 123：同一片 `RAWIN: 结束 240 帧`，30 fps，xrun=0
+`vdec_open()` 里 `probe_planes()` 读 `device_caps & V4L2_CAP_VIDEO_M2M_MPLANE`，置 `g_mp`。
+之后 `CAP_T` / `OUT_T` / `CAP_PF` 这些原本是编译期常量的东西全跟着 `g_mp` 走：
 
-历史上的坑（已消除，留作教训）：11-25 前后平面模式是编译期 `#if MPLANE`，要维护两份
-二进制、按驱动名挑着推；推错就是 `S_FMT OUT/CAP 失败: EINVAL` 整条链断。改运行期后
-`deploy.sh` 里 `MPLANE_BIN` 挑选逻辑已删除，驱动探测只用于日志。
+- `g_mp=1`（meson）→ `*_MPLANE` + `pix_mp` + `NV12M`
+- `g_mp=0`（cedrus）→ `VIDEO_CAPTURE/OUTPUT` + `pix` + `NV12`
 
-stateful / stateless 的另一个差异：OUTPUT 队列的 fourcc 不同——meson（stateful）只注册
-整帧 `'H264'`/`'HEVC'`（`v4l2-ctl --list-formats-out` 就五个），cedrus（stateless）要
-`H264_SLICE`/`HEVC_SLICE`。这条也按 `g_mp` 走。
+缓冲管理不再写两遍：`struct vbuf`（`v4l2_buffer` + 可选 `v4l2_plane[]`）配一组存取器
+`vb_prep/vb_len/vb_off/vb_fd/vb_set_fd/vb_set_len/vb_set_used/vb_data_off`，
+`cap_setup` / `out_setup` / `qbuf_au` / `DQBUF` 取帧 / `cap_recycle` / `write_nv12` /
+`render_submit` 七个排队取队点只写一份。多平面时两块平面是**独立 fd**，
+不是 `base + cap_ysize` 的别名——这一点做错就是花屏/绿屏。
 
-## 3. play.sh 能力探测（多盒通用，别写死）
+### ② stateless / stateful：OUTPUT 的 fourcc 跟着 `g_mp` 走
 
-play.sh 开头探测一次，决定解码路径和 ffmpeg 路径：
+meson（stateful）只认整帧 `'H264'`/`'HEVC'`；cedrus（stateless）要
+`H264_SLICE`/`HEVC_SLICE`（外加 request 控制，那是 ffmpeg 的活）。同一条判断，零额外代码。
+
+### ③ 解码归属 + 4K 路由：play.sh 能力探测
 
 ```sh
-# 选 ffmpeg：优先能硬解 v4l2request 的，否则系统 ffmpeg（只解封装/音频）
-FFMPEG=            # 自动：/opt/ffmpeg-hw/ffmpeg → /usr/local/bin → /usr/bin
-
-# 硬解能力：ffmpeg 有 v4l2request 且存在 /dev/media*
-HW_DEC=0
-"$FFMPEG" -hide_banner -hwaccels 2>/dev/null | grep -qw v4l2request || HW_DEC=0
-[ -n "$(ls /dev/media* 2>/dev/null)" ] && HW_DEC=1
-
-RAWMODE=${RAWMODE:-$HW_DEC}   # 有硬解才走 RAW，否则播放器自解
-[ "$HW_DEC" = 0 ] && RAWMODE=0
+# ffmpeg：优先能 v4l2request 的，否则系统 ffmpeg（只解封装/音频）
+# 硬解 = ffmpeg 有 v4l2request **且** 按 driver 认到的 cedrus media 设备存在
+_find_cedrus_media() { ... media-ctl -p | grep -qiE '^driver[[:space:]]+cedrus' ... }
+HW_DEC=1 → HW_ARGS="-hwaccel v4l2request -hwaccel_device $MEDIA_DEV"
+RAWMODE=${RAWMODE:-$HW_DEC}      # 121：HW_DEC=0 → 自解；123：RAW 上屏
 ```
 
-效果：
-- 121：`HW_DEC=0` → `RAWMODE=0` → 播放器自解（meson MPLANE）。
-- 123：`HW_DEC=1` → `RAWMODE=1` → ffmpeg 硬解 + RAW。
-- `-hwaccel_device` 用实际 `/dev/media*`（`$MEDIA_DEV`），不再写死 `/dev/media0`。
+media 设备号**必须按 driver 认**，不能按编号：盒子上插着 USB 摄像头时 `/dev/media0`
+是 uvcvideo，`v4l2request` 去开它会报 `missing mem2mem capability`，然后**静默**退回软解
+（1080p 掉到 8.7fps）。
 
-## 4. 根因复盘（2026-11-25 121 播放回归）
+4K 再叠一层判据——**字节率**，不是像素数：
+`VW*VH*1.5*fps` 过管道要 ≤ ~87MB/s（这是「hwdownload 回 CPU → 管道」的天花板），
+所以 `像素 ≥ 6M` 或 `带宽 > 100MB/s` 一律进 `AVMODE`：字节流直接交给播放器里的
+libavcodec `v4l2request`，解出的 dmabuf **不落地**，`import_tex` 零拷贝上屏。
+1080p@59.94 要 177MB/s（2× 天花板）也走这条路——不是解不动，是搬不动。
 
-改 123 时把共享代码改成只适配 cedrus，导致 121 两条路同时断：
+## 4. 部署：一个二进制，不挑版本
 
-1. `v4l2hevc.c` 从 MPLANE 改单平面（commit `3088149`）→ 121 的 meson 拒收。
-2. `play.sh` 硬编码 `-hwaccel v4l2request -hwaccel_device /dev/media0` + `RAWMODE=1`
-   默认 → 121 的 ffmpeg 报 `Unrecognized hwaccel: v4l2request`，`RAWIN: 结束 0 帧`。
+```sh
+hevcdec/deploy.sh        # 交叉编译 → 推 /opt/drm/v4l2hevc-aarch64
+```
 
-修复：play.sh 能力探测（§3）+ 121 装回 MPLANE 二进制。实测 121 恢复 30.79 fps。
+`deploy.sh` 里**没有** `MPLANE_BIN` 之类按驱动挑版本的逻辑（曾经有，见 §6）。
+`/sys/class/video4linux/video0/name` 只用于日志。所以「推错盒子」这个故障类别被结构性删掉了。
 
-**收口**：平面模式改运行期自判后（§2），deploy.sh 不再分两套二进制，也不再需要
-`PLANE=` 强制；`/sys/class/video4linux/video0/name` 的探测只剩日志作用。
+## 5. 输出模式：别钉死分辨率
 
-## 5. 收口记录：不再需要 #if MPLANE
+`play.sh` 的 `VOUT_MODE` 默认 `preferred`（EDID 首选）。两盒实测播放全程几何不变：
+121 → 3840x2160@60，123 → 2560x1440@60。只按片源改刷新率（一帧一 vblank），
+不改分辨率；协商不出模式才 `$BIN -M` 退回 1080p。选择逻辑在 `vout_mode.c`，盒子间零差异。
 
-早先设想的方案是一份源码编两个版本（`-DMPLANE=1/0`）。实际落地的更彻底：完全不
-编译期切换，`g_mp` 由 `VIDIOC_QUERYCAP` 运行期决定（§2），一份二进制两盒通吃。
+## 6. 历史坑（已消除，留作教训）
 
-当年"旧版共享代码在 meson 上 STALL（`got=0 inflight=6`）"的回归，根因有两条，都在
-运行期方案里修掉了：
+**2026-11-25 121 播放回归**：改 123（cedrus 单平面）时把共享代码改成只适配 cedrus，
+121 两条路同时断：
 
-1. OUTPUT 的 fourcc 错用了 `H264_SLICE`（meson stateful 只认 `'H264'`）→ 驱动不解码。
-2. OUTPUT 的 `VIDIOC_DQBUF` 没带 `m.planes[]` → 驱动回 `EINVAL`，代码 `break` 掉不吭声，
-   8 个 output buffer 用完就永久 `STARVE`（`au=8 got=10 out_nfree=0/8`）。
+1. `v4l2hevc.c` 从 MPLANE 改单平面（commit `3088149`）→ meson 拒收，`S_FMT OUT/CAP: EINVAL`。
+2. `play.sh` 硬编码 `-hwaccel v4l2request -hwaccel_device /dev/media0` 且 `RAWMODE=1` 默认
+   → 121 的 ffmpeg 报 `Unrecognized hwaccel: v4l2request` → `RAWIN: 结束 0 帧`（黑屏）。
 
-## 6. 输出模式：别钉死分辨率（2026-11-25 修）
+修复路径不是「再维护两份二进制」，而是把差异全部变成运行期判定（§3），
+然后把 121 的二进制和 123 的合并成同一个。
 
-`play.sh` 曾把 `VOUT_MODE` 默认写成 `1920x1080`（躲太阳4i-hdmi 不认 user-defined
-模式的坑），结果「桌面 4K、一放片掉 1080p」。现默认 `preferred`（EDID 首选），
-两盒实测播放全程几何不变：121 → 3840x2160@60，123 → 2560x1440@60。
-只按片源改刷新率（一帧一 vblank），不改分辨率。起播前 `$BIN -M` 兜底，
-协商不出模式才退回 1080p。选择逻辑在 `vout_mode.c`，盒子间零差异。
+更早的 meson STALL（`got=0 inflight=6`、`au=8 out_nfree=0/8`）也是同一类问题的两个具体形态：
+
+- OUTPUT 的 fourcc 错用 `H264_SLICE`（stateful 只认 `'H264'`）→ 驱动不解码；
+- OUTPUT 的 `DQBUF` 没带 `m.planes[]` → 驱动回 `EINVAL`，代码 `break` 掉不吭声，
+  8 个 output buffer 用完就永久 STARVE。
+
+两者都在 `g_mp` 分支里被覆盖掉了——一份源码必须同时正确表达两种 API 形态，
+而不是选一个、另一个留坑。
+
+## 7. 验收清单（换盒子/升级内核时照做）
+
+1. `v4l2-ctl -d /dev/videoN --info` → 看 `device_caps` 是否仍带 `0x00004000`（MPLANE）
+2. 推完二进制看 `deploy: 盒子…驱动=…（平面模式运行期自判），播放器 <md5>` 两盒 md5 相同
+3. 720p 小片：`RESULT decoded=… AUs, resets=0`（121）/ `RAWIN: 结束 … 帧`（123）
+4. 4K 片：play.sh 日志出现 `4K 源：进程内硬解零拷贝上屏（AVDEC…）`，且
+   `AVDEC_BENCH=200` 单独跑一次确认解器是硬解（应看到 `Using V4L2 media driver cedrus/meson`）
+5. 全程 `xrun=0`、fd 不涨（`ls /proc/<pid>/fd | wc -l` 稳定在 30 上下）

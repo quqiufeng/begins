@@ -105,7 +105,7 @@ else
 fi
 
 for f in $BINS $SCRIPTS; do
-	# mplane 盒子推的是熟好版播放器，本地单平面 v4l2hevc-aarch64 不必存在
+	# 两盒推同一个二进制（平面模式运行期自判），产物就是本地这份
 	[ -f "$DIR/$f" ] || { say "缺文件 $f（先 make CROSS=1 && make CROSS=1 rcd）"; exit 1; }
 done
 if [ "$KEYB" = 1 ]; then

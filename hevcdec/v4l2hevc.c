@@ -1,4 +1,9 @@
-// V4L2 M2M HEVC decode smoke test for meson-vdec
+// 多 SoC 高清硬解播放器（一份源码一个二进制）
+//   121 x96max / Amlogic S905X2 : meson-vdec，stateful，VIDEO_M2M_MPLANE
+//   123 x98h   / 全志 H618     : sunxi-cedrus，stateless（request API），单平面
+// 平面模式在 vdec_open() 里按 VIDIOC_QUERYCAP 的 M2M_MPLANE 位运行期判定（g_mp），
+// 没有编译期分叉。两条链路都是硬解：meson 由本进程直接喂 AU；
+// cedrus 的 stateless 控制交给进程内 libavcodec（AVDEC 分支 → avdec.c）。
 // - feeds one access unit (AU) per OUTPUT buffer (driver matches frames by
 //   vififo offset in sess->timestamps)
 // - allocates >= DPB (16) capture buffers so amvdec_src_change() just resumes
