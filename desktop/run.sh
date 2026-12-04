@@ -12,8 +12,29 @@ export DESKTOP_FONT_DIR=/opt/reader/assets/fonts
 # 「桌面让 master 给播放器」那条路会被 systemd 连播放器一起收掉。代价是
 # 上一轮的音乐 mpv 能活过重启，继续握着 master，于是这里 SDL_Init 直接
 # "kmsdrm not available"，5 秒后 Restart=always 再撞一次，无限转。
-# 只清 mpv（音乐），播放器 v4l2hevc-aarch64 不碰：那是「让 master」场景，
-# 桌面此时本来就不该抢屏。
+# 播放器（v4l2hevc-aarch64）在「让 master」场景下不会被这里碰到：那时桌面
+# 本来就不该起（ExecStart 里 SDL 抢不到就退），真正的清理由 play.sh:do_stop
+# 负责；这里只在「桌面该上屏」时把早该退出的残留收掉。
+#
+# 光清 mpv 不够。2026-12-04 13:00 那次「123 卡住」就是：播放器被 kill 之后
+# 有一小段时间还持着 card0（退出路径在收尾），play.sh:do_stop 紧接着
+# `systemctl start desktop`，新桌面 kmsdrm not available → Restart=always 5s
+# 一次硬转 64 圈（六分钟），屏上一直黑着。现在按**谁持着 card0** 兜底：
+# 扫 /proc/*/fd，把还挂在 /dev/dri/card0 上的进程认出来，属于「早该退出」的
+# （mpv / music.sh / 播放器 / ffmpeg）就 kill -9，然后最多等 3 秒让它掉 fd；
+# 认不出的只记日志不动它 —— 别把别的拿卡进程莫名其妙杀了。
+card0_holders() {
+	for _d in /proc/[0-9]*; do
+		_p=${_d#/proc/}
+		[ "$_p" = "$$" ] && continue
+		for _f in "$_d"/fd/*; do
+			[ "$(readlink "$_f" 2>/dev/null)" = /dev/dri/card0 ] || continue
+			echo "$_p"
+			break
+		done
+	done
+}
+
 drm_evict_music() {
 	_killed=0
 	# 先清 music.sh 这个 while 循环外壳：只 kill mpv 的话它 2 秒后就把 mpv 又拉
@@ -26,10 +47,31 @@ drm_evict_music() {
 		tr '\0' ' ' < "/proc/$_pid/cmdline" 2>/dev/null | grep -q 'gpu-context=drm' || continue
 		kill "$_pid" 2>/dev/null && _killed=1
 	done
-	[ "$_killed" = 1 ] || return 0
-	echo "[run.sh] 清掉残留音乐 mpv（占着 DRM master）" >&2
-	# mpv 收到 SIGTERM 到真正 drop master 有间隙，和 play.sh:drm_yield 一样等一拍
-	sleep 0.3
+	if [ "$_killed" = 1 ]; then
+		echo "[run.sh] 清掉残留音乐 mpv（占着 DRM master）" >&2
+		# mpv 收到 SIGTERM 到真正 drop master 有间隙，和 play.sh:drm_yield 一样等一拍
+		sleep 0.3
+	fi
+
+	# 兜底：还有谁抓着 card0
+	_i=0
+	while [ "$_i" -lt 6 ]; do
+		_h=$(card0_holders)
+		[ -n "$_h" ] || return 0
+		for _p in $_h; do
+			_c=$(cat "/proc/$_p/comm" 2>/dev/null)
+			_s=$(awk '{print $3}' "/proc/$_p/stat" 2>/dev/null)
+			case "$_c" in
+			mpv|ffmpeg|v4l2hevc*|hevcplay*)
+				echo "[run.sh] card0 仍被残留 $_c($_p) 持有，kill -9" >&2
+				kill -9 "$_p" 2>/dev/null ;;
+			*)
+				echo "[run.sh] card0 被 $_c($_p) 持有（state=$_s，不是已知播放进程，不动它）" >&2 ;;
+			esac
+		done
+		_i=$((_i + 1))
+		sleep 0.5
+	done
 	return 0
 }
 drm_evict_music
