@@ -49,10 +49,11 @@ SOCK=${SOCK:-/tmp/play.sock}  # 播放器自己的控制口（音量/静音/暂�
 AFIFO=${AFIFO:-/tmp/play.afifo}  # ffmpeg 写 PCM 的管道，内建 aout 从这读
 
 # ── 解码器能力探测（多盒子通用，别写死）──────────────────────────────
-# 盒子差异：121 x96max = meson-vdec（只吃 MPLANE 多平面，系统 ffmpeg 无
-# v4l2request）→ 播放器自解；123 x98h = cedrus（只吃单平面，/opt/ffmpeg-hw
-# 有 v4l2request）→ ffmpeg 硬解 + RAW 上屏。平面模式由装哪个播放器二进制
-# 决定（每盒装对的版本），ffmpeg 硬解能力在这里探测决定要不要走 RAW。
+# 盒子差异：121 x96max = meson-vdec（MPLANE 多平面，系统 ffmpeg 无
+# v4l2request）→ 播放器自解；123 x98h = cedrus（单平面，/opt/ffmpeg-hw
+# 有 v4l2request）→ ffmpeg 硬解 + RAW 上屏。平面模式不用在这里判断：播放器
+# 打开设备时用 VIDIOC_QUERYCAP 的 M2M_MPLANE 位运行期自判，两盒同一个二进制。
+# ffmpeg 硬解能力在这里探测，决定要不要走 RAW。
 FFMPEG=${FFMPEG:-}
 if [ -z "$FFMPEG" ]; then
 	# 优先能硬解的 ffmpeg（v4l2request），否则退回系统 ffmpeg（只解封装/音频）
