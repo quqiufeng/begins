@@ -670,8 +670,10 @@ do_play() {
 	# 平滑、同步，代价是整体 0.32x（2h 片子约 6h，PLAY_RATE 可调）。
 	# PLAY_RATE=1 可强行原速（回到越放越落后），PLAY_RATE=0.6 可自定。
 	RATE=${PLAY_RATE:-}
+	RATE_EXPLICIT=0
 	case "$RATE" in
 	''|*[!0-9.]*) RATE="" ;;
+	*) RATE_EXPLICIT=1 ;;
 	esac
 	if [ -z "$RATE" ]; then
 		case "${VW:-0}" in
@@ -688,6 +690,19 @@ do_play() {
 			RATE=1
 		   fi ;;
 		esac
+	fi
+
+	# AVMODE=1（进程内零拷贝解码）实测 4K H.264 能跑满 23.98fps：123 上
+	# RAWSYNC n=913 frame_pos=38.08 wall=38.12 → 视频时间轴 1.0x 原速，
+	# 读 14~22ms/帧、上屏 19~27ms/帧，41.7ms 预算够用。此时再套 0.32x
+	# 降频纯属自伤 —— 视频原速跑、音频却被 atempo=0.5,atempo=0.64 压成
+	# 慢速，听感就是"卡顿 + 变声"（像慢放磁带），且两级 atempo 在
+	# 4 核 A53 上是实打实的 CPU 开销，反过来抢解码/上屏的时间片。
+	# 判降频该看"解码链能不能跟上"，AVDEC 已经证明能跟上，就不该降。
+	# PLAY_RATE 显式给了就尊重用户（想慢放听照样能慢放）。
+	if [ "$AVMODE" = 1 ] && [ "$RATE" != 1 ] && [ "$RATE_EXPLICIT" = 0 ]; then
+		RATE=1
+		say "降频关闭：AVMODE 零拷贝解码实测满帧（${VW}x${VH}），按原速播放"
 	fi
 	RE="-re"; ATEMPO=""
 	if [ "$RATE" != 1 ]; then
