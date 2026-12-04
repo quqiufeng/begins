@@ -29,7 +29,15 @@ fi
 LIST=${MUSIC_PLAYLIST:-/opt/player/music.m3u}
 GEN=${MUSIC_GEN:-/opt/player/gen-music-playlist.lua}
 SOCK=${MUSIC_SOCK:-/tmp/m.sock}
-DEV=${MUSIC_AO:-alsa/plughw:CARD=LC2100,DEV=0}
+# 出声的卡交给 /opt/player/audio-dev.sh 统一算：别写死 CARD=LC2100，
+# 换声卡/拔插换卡号就哑，而且用户没法自己切。
+#   audio-dev.sh list            看有哪些能放音的卡
+#   audio-dev.sh set HDMI        切到 HDMI；set LC2100 切回小尾巴；auto 恢复自动
+DEV=${MUSIC_AO:-}
+if [ -z "$DEV" ] && [ -x /opt/player/audio-dev.sh ]; then
+	DEV=$(/opt/player/audio-dev.sh get 2>/dev/null) || DEV=""
+fi
+DEV=${DEV:-alsa/plughw:CARD=LC2100,DEV=0}
 VOL=${MUSIC_VOL:-50}
 
 # 凭据：mpv 自己不读 .env，这里补给它（歌单里不留密码）
