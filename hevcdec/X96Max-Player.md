@@ -1477,6 +1477,24 @@ mpv `--cache=20` 意味着音频侧有 20s 余量，**几乎不可能欠载**—
 - 配速睡眠提前 `PACE_FWD` 毫秒提交（默认 0；`ATOMIC_WAIT=1` 时自动取半个
   vblank，等于 RAW 管道 `tgt = due - vbl/2` 那条老经验）
 
+### 6.7 恒定 −180ms 口型偏移：起播锚点没等声卡（2026-12-04 实测）
+
+123 上 4K H.264 修完读/上屏后，`RAWSYNC` 的 `d` 稳定在 −180 ~ −212ms 不动，
+`wall=frame_pos` 一致（视频时间轴 1.0x）。不是漂移，是起播零点没对齐。
+
+根因在 `aout.c:212`：`start_threshold = buf − period`（为防 xrun 故意垫满），
+USB 声卡要等 DMA 启动 `played_ms` 才从 0 动，实测 ~180ms。而 `run_raw_sink()`
+的 `t0 = now_s()` 紧跟 `audio_boot()` 取墙钟 —— 视频先走 4 帧多。
+
+修法（`v4l2hevc.c`）：起播前等 `aout_played_ms()` 离开 0（上限 1.5s），
+把 `t0` 与 `sync_ms0` 都锚在"第一声"上：
+
+```
+RAWIN: 起播锚点对齐音频（等声卡 178 ms，played=5 ms）
+```
+
+`played_ms<0`（没声卡）或 1.5s 内不出声（片头静音）按老路走，不引入黑屏等待。
+
 ---
 
 ## 7. 本节对 §1 的修订

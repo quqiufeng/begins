@@ -4369,6 +4369,35 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 	pctl_start();
 	pctl_set_sources(raw_pos_ms, raw_au);
 
+	/* 起播锚点：视频时间轴 t0 必须对齐音频"真正出声"的那一刻。
+	 * USB 声卡（LC2100/DUNU）的 start_threshold 要垫满（buf-period）才
+	 * 启动 DMA，实测 audio_boot() 之后 played_ms 还要 ~180 ms 才从 0 动
+	 * 起来。以前 t0 紧跟 audio_boot() 取墙钟：视频照墙钟走、音频还在垫
+	 * 缓冲，于是整段片子恒定 d≈-180ms —— 听觉上画面比声音早出约 4 帧
+	 * （0.18s），是"口型对不上"而不是抖动。
+	 * 这里先等 played_ms 动起来再把 t0 定在此刻，两条时间轴从同一零点
+	 * 出发；顺带把 RAWSYNC 的音频零点锚在同一处，d 才反映真偏移量。
+	 * 没声卡（played_ms<0）或 1.5 s 内不出声（片头静音/断流）按原样走。
+	 */
+	{
+		long ams0 = aout_played_ms();
+
+		if (ams0 >= 0) {
+			double tw = now_s();
+
+			while ((ams0 = aout_played_ms()) == 0 && now_s() - tw < 1.5)
+				usleep(2000);
+			if (ams0 > 0) {
+				sync_ms0 = ams0;	/* 音频零点 = 第一声 */
+				printf("RAWIN: 起播锚点对齐音频（等声卡 %.0f ms，played=%ld ms）\n",
+				       (now_s() - tw) * 1000.0, ams0);
+			} else {
+				printf("RAWIN: 声卡 1.5s 内未出声（played=%ld ms），视频按墙钟起播\n",
+				       ams0);
+			}
+			fflush(stdout);
+		}
+	}
 	t0 = now_s();
 	tw0 = t0;
 	t_pause0 = 0;
