@@ -20,7 +20,7 @@
 | 4K H.264 23.976 · 123 | AVDEC 零拷贝上屏 | 25s **582 帧**；走 play.sh **788 帧 / 33.58s ≈23.5fps**（满帧 23.976，xrun=0） |
 | 4K HEVC **Main10** · 123 | AVDEC | `AVDEC_BENCH=200` → 4.448s = **45fps** |
 | 4K HEVC（裸解上限）· 123 | cedrus 只解不上屏 | **54fps** |
-| 4K H.264 · 121 | 播放器自解 meson-vdec（MPLANE） | **实时满帧**：NAS 正片 60.6s → `PERF decode=24.46fps feed=24.53 e2e=24.42`（片源 23.976，102%），`RESULT decoded=1484/1489 AUs resets=0`，`aout xrun=0`；mpv `v4l2m2m` 长跑对照 29fps/1.22× |
+| 4K H.264 · 121 | 播放器自解 meson-vdec（MPLANE） | **实时满帧**：NAS 正片 60.6s → `PERF decode=24.46fps feed=24.53 e2e=24.42`（片源 23.976，102%），`RESULT decoded=1484/1489 AUs resets=0`，`aout xrun=0`；mpv `v4l2m2m` 长跑对照 29fps/1.22×。2026-12-04 修了两个会一帧不出的坑（见 §4.5）：**CAPTURE 必须最后 STREAMON**、**LEAD 背压默认关**；修完《风骚律师》S03E01 4K 60s `au=1255 got=1250` 满 24fps、`capbusy` 恒 0 |
 | 1280x720 HEVC · 121 | 同一二进制 | `decoded=242/242 AUs, resets=0`，上屏 **29.7fps**；2026-12-04 回归 30s 播到 `au=603` 满帧、无丢帧 |
 | 1280x720 HEVC · 123 | 同一二进制 | `RAWIN: 结束 240 帧`，30fps，xrun=0 |
 
@@ -191,6 +191,30 @@ hevcdec/deploy.sh        # 交叉编译 → 推 /opt/drm/v4l2hevc-aarch64
 
 `deploy.sh` 里**没有** `MPLANE_BIN` 之类按驱动挑版本的逻辑（曾经有，见 §6）。
 `/sys/class/video4linux/video0/name` 只用于日志。所以「推错盒子」这个故障类别被结构性删掉了。
+
+### 4.5 4K H.264 一帧都不出：STREAMON 次序 + LEAD 背压（2026-12-04）
+
+《风骚律师》S03E01 2160p H.264 在 121 上一帧都不出：`au=38 got=0 out_nfree=0`
+卡死，12 秒看门狗重建后跑几十帧又卡。**同一份 ES 用 `v4l2-ctl` 喂 `/dev/video0`
+却能正常出帧**，靠 `strace -e trace=ioctl` 逐条对比两边的调用序列才定位：
+
+1. **CAPTURE 必须最后开。** 原来 `start_stream()` 先 `STREAMON CAPTURE` 再送码流；
+   v4l2-ctl 是把 OUTPUT 数据+STREAMON 做在前面、CAPTURE 最后开。4K H.264 上这个
+   次序差别就是「出帧」和「一帧不出、OUTPUT buffer 也不归还」。现在 `start_stream()`
+   只开 OUT，CAPTURE 由 main 在第一批 AU 进驱动之后再开（poll 前另有兜底）。
+   1080p 两种次序都正常，所以一直没踩到。
+2. **`LEAD` 背压默认关。** 原来的「解码领先 6 帧就别再喂」在 4K 上有两条必死路径：
+   按 `au_idx-got` 卡时驱动压着 6 个 AU 迟迟不吐帧；按 `got-shown` 卡时 4K 渲染慢被
+   「落后丢帧」全丢、`shown` 不涨。改成 `LEAD=0`，只靠 OUTPUT(8)/CAPTURE(20) 两个
+   队列和驱动自己的 `esparser_queued_bufs` 限流。
+
+排查过程中**排除**过的（都试过无效，别再走回头路）：OUTPUT `sizeimage` 1/2/6 MiB、
+`CAPBUF` 4/8/20、`EXPBUF`、真实时钟 timestamp、把连续小 AU 合并成大 buffer。
+
+修完实测：121 NAS 4K H.264 60s → `au=1255 got=1250` 满 24fps、`capbusy=0/20` 恒为 0、
+零 STALL；1080p 287 帧 / 720p 479 帧无回归；123 走 cedrus+ffmpeg `v4l2request` 的
+RAW 路径不受影响（4K 919 帧）。诊断开关：`PLAYDBG`（每条 QBUF 的 len/key）、
+`FILLDBG`（供流缓冲水位）、HB 行的 `capbusy`（CAPTURE 未回收数，泄漏会一直涨）。
 
 ## 5. 输出模式：别钉死分辨率
 
