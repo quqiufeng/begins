@@ -606,3 +606,35 @@ play.sh: 注意：346（sleep infinity）握着 card0，不是认识的桌面/�
 只动认识的目标（main.lua/desktop/luajit/v4l2hevc/mpv/SDL/weston/cage/Xorg），
 其中先 `TERM` 再 `KILL`；不认识的一律只报不动——误杀比不杀更难查。`DRM_SWEEP=0` 可关。
 同时看门狗子 shell 起手关掉 3..63 的继承 fd，免得播放器退了还有人「握着」card0。
+
+### 5) 恒定 −180ms「口型对不上」：起播锚点没等声卡（2026-12-04 修）
+
+现象：121 上 `d` 稳定在 −38ms（正常），123 上 `d` 一路稳定在 −180 ~ −212ms，
+`wall ≈ frame_pos` 说明视频时间轴本身是 1.0x 准的，不是漂移。
+
+病因不在配速，在起播锚点：`run_raw_sink()` 里 `t0 = now_s()` 紧跟在
+`audio_boot()` 后面取墙钟，而 USB 声卡（LC2100 / DUNU DTC480）的
+`start_threshold = buf − period`（见 `aout.c:212`，为了防 xrun 故意垫满），
+`played_ms` 要等 DMA 真启动才从 0 动 —— 实测 ~180ms。这段时间视频已经按墙钟
+走了 4 帧多，音频还在垫缓冲，于是整段片子恒定差一口型。
+
+修（`v4l2hevc.c`，`RAWIN` 路径）：起播前先等 `aout_played_ms()` 从 0 动起来
+（最长 1.5s，片头静音/没声卡就按墙钟走），把 `t0` 定在"第一声"那一刻，
+并把 `RAWSYNC` 的音频零点 `sync_ms0` 锚在同一处 —— 这样 `d` 才是真偏移量，
+以前它锚在第一次打印的 `played_ms` 上，把偏移吃掉了一部分。
+
+日志新增：
+
+```
+RAWIN: 起播锚点对齐音频（等声卡 178 ms，played=5 ms）
+```
+
+预期：修后 `d` 落到 ±20ms 内（与 121 的 −38ms 同级），`wall ≈ frame_pos` 不变。
+
+### 6) `display-adapt.timer` 在两盒上统一为 active+enabled
+
+121 一直 active+enabled；123 在排查 EACCES 抢 master 时被手动 `stop` 过，
+后来只 `start` 没 `enable`（开机不自启）。现在两盒一致：
+`systemctl enable display-adapt.timer`。抢 master 的危害已由
+`display-adapt` 里的「播放器在跑就跳过」守卫兜住（`04e8a099…`），
+不用再靠停 timer 来换播放稳定。
