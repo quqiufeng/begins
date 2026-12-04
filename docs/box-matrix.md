@@ -91,44 +91,20 @@ HTTP 打开 + `find_stream_info`：121 上没装静态 ffmpeg，5×0.6s ≈ 3s �
 实测（NAS 1080p HEVC，`硅谷S01E04.mkv`，从按键到首帧上屏）：121 **8.0s → 3.4s**，
 123 3.5s → 4.4s 这个量级（RAW 链路要等 ffmpeg 硬解器起来），两盒现在是同一档。
 
-### 2.1 音频：121 的 USB 小尾巴为什么没声音（已修，驱动内置 `=y`）
+### 2.1 音频：121 的 USB 小尾巴为什么没声音（已修：驱动内置 `=y`）
 
 现象：HDMI 投电视有声音，插 DUNU DTC 480（`2fc6:f0e3` Comtrue）却一声没有，`lsusb` 认得设备、`aplay -l` 里却只有 `card0 X96MAX`。
 
-根因：`7.2.12-x96-trim` 的裁剪配置里 `# CONFIG_SND_USB_AUDIO is not set`（USB 小尾巴是 UAC 声卡，没这个驱动就只会被 `hid-generic` 认成一个 HID，`/proc/asound` 里连卡都不出现）。`CONFIG_SND_USB=y` 只是 USB 音频的公共底座，不含 UAC 驱动。
+根因：`7.2.12-x96-trim` 的裁剪配置里 `# CONFIG_SND_USB_AUDIO is not set`。USB 小尾巴是 UAC 声卡，没这个驱动只会被 `hid-generic` 认成一个 HID，`/proc/asound` 里连卡都不出现；`CONFIG_SND_USB=y` 只是公共底座，不含 UAC 驱动。
 
-**终态（2026-12-04 已刷 121）：把 `CONFIG_SND_USB_AUDIO` 编进内核 `=y`，重编内核自带，不再依赖 .ko。** 下文的 `=m` 应急法是过渡手段，留作命令备查。
-
-```sh
-# 1) 拿本机内核自己的配置当底座（.config 与盒子 /proc/config.gz 完全一致）
-zcat /proc/config.gz > box.config
-sed -i 's/^# CONFIG_SND_USB_AUDIO is not set$/CONFIG_SND_USB_AUDIO=m/' box.config
-# olddefconfig 会自动 select 出 SND_HWDEP=m / SND_RAWMIDI=m /
-# SND_USB_AUDIO_USE_MEDIA_CONTROLLER=y（本仓 config-7.2.12-x96-trim 已是这版）
-make O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig modules_prepare -j6
-make O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- KBUILD_MODPOST_WARN=1 \
-     sound/core/ sound/usb/ -j6
-make O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- KBUILD_MODPOST_WARN=1 \
-     sound/core/snd-hwdep.ko sound/core/snd-rawmidi.ko \
-     sound/usb/snd-usb-audio.ko sound/usb/snd-usbmidi-lib.ko -j6
-# 2) 装到盒子（4 个 .ko，共 ~750KB），depmod 后即插即用
-scp out/sound/core/*.ko out/sound/usb/*.ko root@<box>:/tmp/
-ssh root@<box> 'K=$(uname -r); D=/lib/modules/$K/kernel/sound; mkdir -p $D/core $D/usb;
-  cp /tmp/snd-hwdep.ko /tmp/snd-rawmidi.ko $D/core/; cp /tmp/snd-usb-audio.ko /tmp/snd-usbmidi-lib.ko $D/usb/;
-  depmod -a; modprobe snd-usb-audio'
-```
-`=m` 时代的坑（现在仍适用于只会补模块的场景）：
-
-- `KBUILD_MODPOST_WARN=1` 必需：只做子目录构建时没有全量 `Module.symvers`，modpost 会把 `kfree`/`snd_pcm_new` 之类当成"未导出"报错；符号实际由 vmlinux 导出，insmod 时正常解析。**不能**用它编出真正缺符号的模块——加载时会 `Unknown symbol`。
-- `CONFIG_MODVERSIONS` 关闭，所以只校验 `vermagic`：`7.2.12-x96-trim SMP preempt mod_unload aarch64`。
-
-终态 `=y` 的做法（本仓 `config-7.2.12-x96-trim` / `x96-trim.fragment` 已改成 `=y`）：
+修法（2026-12-04 已刷 121）：不再补 `.ko`，直接 `CONFIG_SND_USB_AUDIO=y` 编进内核，开机即用、热插靠 modalias 直接 probe。本仓 `x96max/kernel/config-7.2.12-x96-trim` 与 `x96-trim.fragment` 都已是 `=y`（`olddefconfig` 会连带落 `SND_HWDEP=y` / `SND_RAWMIDI=y`）。
 
 ```sh
-# 源码树：NAS x96max/linux-7.2.12-trim-src-20261116.tar.zst，解到 ~/x96-build（--strip-components=1）
+# 源码树底座：NAS x96max/linux-7.2.12-trim-src-20261116.tar.zst
+#   解到 ~/x96-build（--strip-components=1）；别用 -clean-20261129 那份，见 src-archive/README.md
 cp kernel-repo/x96max/kernel/config-7.2.12-x96-trim ~/x96-build/out121/.config
 cd ~/x96-build
-make O=out121 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig   # SND_USB_AUDIO=y，连带 SND_HWDEP=y / SND_RAWMIDI=y
+make O=out121 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig   # 落成 SND_USB_AUDIO=y
 make O=out121 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j6            # Image + dtb + 155 个 .ko
 make O=out121 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
      INSTALL_MOD_PATH=$PWD/out121/_mods INSTALL_MOD_STRIP=1 modules_install
@@ -136,11 +112,31 @@ make O=out121 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
 
 装到 121：`/boot/zImage`（booti 直接吃未压缩 Image）、`/boot/dtb/amlogic/meson-g12a-x96-max.dtb`、`/boot/config-*`、`/boot/System.map-*`、`/lib/modules/7.2.12-x96-trim/`（先 `tar` 备份旧的全套到 `/root/kbak-20261204/`）。`uInitrd` 不用重做——initramfs 自带模块副本，与 `/lib/modules` 无关。
 
-- **内置验收**：`lsmod | grep snd_usb` 为空；`/sys/module/snd_usb_audio/` 只有 `drivers parameters uevent`，**没有 `refcnt`/`holders`**（那是模块才有的）；`modules.builtin` 里有一行 `kernel/sound/usb/snd-usb-audio.ko`（builtin 也写成 .ko 路径，别按"有没有 .ko 文件"判断，`sound/usb/*.ko` 编 `=y` 后本来就不产出）。
+坑与验证：
+
+- **内置验收**：`lsmod | grep snd_usb` 为空；`/sys/module/snd_usb_audio/` 只有 `drivers parameters uevent`，**没有 `refcnt`/`holders`**（那是模块才有的）；`modules.builtin` 里有 `kernel/sound/usb/snd-usb-audio.ko` —— builtin 也写成 `.ko` 路径，别按"有没有 .ko 文件"判断，`=y` 之后 `sound/usb/*.ko` 本来就不产出。
 - **卡号会变**：内置驱动在启动早期就 probe，`D480` 成了 card0、`X96MAX` 成 card1（`=m` 时代是反的）。播放器/音乐都按名字解析（`plughw:CARD=<id>`、`/proc/asound/card*/usbid`），别写死卡号；`/etc/modules-load.d/snd-usb-audio.conf` 内置后无意义，已删。
 - `audio-dev.sh` 仍**优先 USB 卡**，插上就自动走小尾巴（想回 HDMI：`audio-dev.sh set HDMI` 或 `AUDIO_PREFER_USB=0`）。
 - 小尾巴的 PCM 硬件音量可能是压着的，`play.sh` 的 `_mixer_open` 起播前会推到 100% + 解静音。
 - 刷机后实测：121 起播 `/root/t30.mp4`，日志 `音频设备 /dev/snd/pcmC0D0p（D480 卡）`，屏 `3840x2160` 正常，播完桌面正常回来。
+
+<details><summary>旧应急法：只补 4 个 <code>=m</code> 模块（已不用，仅留命令备查）</summary>
+
+```sh
+zcat /proc/config.gz > box.config        # 与盒子 /proc/config.gz 逐字节一致的底座
+sed -i 's/^# CONFIG_SND_USB_AUDIO is not set$/CONFIG_SND_USB_AUDIO=m/' box.config
+make O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig modules_prepare -j6
+make O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- KBUILD_MODPOST_WARN=1 \
+     sound/core/snd-hwdep.ko sound/core/snd-rawmidi.ko \
+     sound/usb/snd-usb-audio.ko sound/usb/snd-usbmidi-lib.ko -j6
+# 4 个 .ko 拷到 /lib/modules/$(uname -r)/kernel/sound/{core,usb}/，
+#   再 depmod -a && modprobe snd-usb-audio（即插即用靠 modalias）
+```
+
+- `KBUILD_MODPOST_WARN=1` 必需：只做子目录构建时没有全量 `Module.symvers`，modpost 会把 `kfree`/`snd_pcm_new` 当"未导出"报错；符号实际由 vmlinux 导出，insmod 时正常解析。但它**不能**用来编真缺符号的模块——加载时会 `Unknown symbol`。
+- `CONFIG_MODVERSIONS` 关闭，只校验 `vermagic`：`7.2.12-x96-trim SMP preempt mod_unload aarch64`。
+
+</details>
 
 ## 3. 一份源码里的三处运行期判定
 
