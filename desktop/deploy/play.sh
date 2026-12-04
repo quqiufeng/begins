@@ -1090,12 +1090,17 @@ do_play() {
 	''|*[!0-9.]*) RATE="" ;;
 	esac
 	if [ -z "$RATE" ]; then
-		case "${VW:-0}" in
-		''|0|*[!0-9]*) RATE=1 ;;
-		# 0.32 是实测值：4K 单帧解码 0.42x，但叠加 GL 放大到 1440p 后整条
-		# 链路只有 ~0.32x；定 0.45 会变成"画面追不上被放慢的音频"，越放越落后。
-		*) if [ "$VW" -gt 1920 ]; then RATE=0.32; else RATE=1; fi ;;
-		esac
+		# AVMODE（进程内 v4l2request 硬解）实测 4K H.264 已能 23.5fps 实时，
+		# 按原速播即可；再套 0.32x 会把声音拖慢到 1/3，反而制造不同步。
+		# 0.32 只留给老的 ffmpeg 管道路径：那条 4K 是 11fps 量级。
+		if [ "${AVMODE:-0}" = 1 ]; then
+			RATE=1
+		else
+			case "${VW:-0}" in
+			''|0|*[!0-9]*) RATE=1 ;;
+			*) if [ "$VW" -gt 1920 ]; then RATE=0.32; else RATE=1; fi ;;
+			esac
+		fi
 	fi
 	RE="-re"; ATEMPO=""
 	if [ "$RATE" != 1 ]; then
