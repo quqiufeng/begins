@@ -78,8 +78,25 @@ static size_t rbsp_un(unsigned char *dst, size_t cap,
 #define NBUF_CAP() (getenv("CAPBUF") ? atoi(getenv("CAPBUF")) : 20)
 #define NBUF_OUT 32
 #define OUT_DEPTH() (getenv("NBUF_OUT") ? atoi(getenv("NBUF_OUT")) : 8)
-#define CAP_T V4L2_BUF_TYPE_VIDEO_CAPTURE
-#define OUT_T V4L2_BUF_TYPE_VIDEO_OUTPUT
+/* ---- 平面模式：同一份源码吃两种 SoC，运行时判 ----
+ * 以前靠编译期 #if 出两个二进制（cedrus 一个、meson 一个），装错就黑屏，
+ * 换板子还得重编。两个驱动的差异摆在 device_caps 里，一目了然：
+ *   123 X98/cedrus : 0x04208000 VIDEO_M2M          → 单平面 + NV12
+ *                    capture 只注册 NV12/ST12/NV21/YU12/YV12（全 8-bit）
+ *   121 X96/meson  : 0x04204000 VIDEO_M2M_MPLANE   → 多平面 + NV12M
+ *                    capture 只注册 V4L2_PIX_FMT_NV12M（v4l2-ctl 显示
+ *                    成 'NM12' 是它的 fourcc 串），num_planes=2 两块独立
+ *                    缓冲（Y、UV 各自 offset/length，UV 不在 Y 之后）。
+ * 所以 g_mp 一开，缓冲要按 plane 逐个 mmap/EXPBUF/QBUF，格式换成 pix_mp。
+ */
+static int g_mp;
+static unsigned g_cap_planes = 1;	/* CAPTURE 的平面数（G_FMT 回填） */
+static unsigned g_out_planes = 1;	/* OUTPUT  的平面数（S_FMT 回填） */
+#define CAP_T (g_mp ? V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE \
+		    : V4L2_BUF_TYPE_VIDEO_CAPTURE)
+#define OUT_T (g_mp ? V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE \
+		    : V4L2_BUF_TYPE_VIDEO_OUTPUT)
+#define CAP_PF (g_mp ? V4L2_PIX_FMT_NV12M : V4L2_PIX_FMT_NV12)
 
 static volatile sig_atomic_t g_reinit;	/* 定义在下方，xioctl 要先看到 */
 /* 驱动 abort 会话（POLLERR）后的连续自愈次数。meson-vdec 偶发
@@ -298,16 +315,98 @@ static struct capbuf capbuf[NBUF_CAP_MAX];
 static int cap_busy[NBUF_CAP_MAX];
 static unsigned cap_count;
 static unsigned cap_memory = V4L2_MEMORY_MMAP;
-static unsigned cap_psize[2];	/* [0]=整块 NV12 字节数（单平面） */
-static unsigned cap_bpl, cap_ysize;	/* Y 面行宽 / Y 面字节数（UV 偏移） */
+static unsigned cap_psize[2];	/* [0]=Y 面字节数 [1]=C 面字节数（多平面各自独立） */
+static unsigned cap_bpl, cap_bpl2 = 0;	/* Y 面行宽 / C 面行宽（0=用 Y 面） */
+static unsigned cap_ysize;	/* Y 面字节数（单平面时 = UV 起始偏移） */
 
 static struct { void *mem; size_t len; } outbuf[NBUF_OUT];
 static int out_free[NBUF_OUT], out_nfree, n_out;
 
+/* ---- 一个队列项的统一视图：单平面 / 多平面一套代码 ----
+ * 多平面（meson）必须自带 planes 数组，且 b.length 填的是**平面数**、
+ * 不是字节数（填字节数直接 EINVAL）；字节数在 pl[i].length 里。单平面
+ * （cedrus）全在 b.length/b.m.offset/b.bytesused 上。差别就这几处，收进
+ * 下面几个存取器，7 个排队/取队/查询点就不用各写一遍 if (g_mp)。
+ */
+struct vbuf {
+	struct v4l2_buffer b;
+	struct v4l2_plane pl[VIDEO_MAX_PLANES];
+};
+
+static void vb_prep(struct vbuf *v, unsigned type, unsigned mem, unsigned idx)
+{
+	memset(v, 0, sizeof *v);
+	v->b.type = type;
+	v->b.memory = mem;
+	v->b.index = idx;
+	if (g_mp) {
+		/* length 填的是**平面数**，不是字节数（填字节数直接 EINVAL）。
+		 * CAPTURE 的平面数要等 G_FMT 才准，所以 cap_setup 里先 G_FMT
+		 * 再进这个循环；OUTPUT 永远是 1 个平面。 */
+		v->b.length = (type == CAP_T) ? g_cap_planes : 1u;
+		v->b.m.planes = v->pl;
+	}
+}
+static unsigned vb_len(const struct vbuf *v, int p)
+{
+	return g_mp ? v->pl[p].length : (p ? 0 : v->b.length);
+}
+static unsigned long long vb_off(const struct vbuf *v, int p)
+{
+	return g_mp ? v->pl[p].m.mem_offset : v->b.m.offset;
+}
+static int vb_fd(const struct vbuf *v, int p)
+{
+	return g_mp ? v->pl[p].m.fd : v->b.m.fd;
+}
+static void vb_set_fd(struct vbuf *v, int p, int f)
+{
+	if (g_mp) v->pl[p].m.fd = f;
+	else v->b.m.fd = f;
+}
+static void vb_set_len(struct vbuf *v, int p, unsigned n)
+{
+	if (g_mp) v->pl[p].length = n;
+	else v->b.length = n;
+}
+static void vb_set_used(struct vbuf *v, int p, unsigned n)
+{
+	if (g_mp) v->pl[p].bytesused = n;
+	else v->b.bytesused = n;
+}
+static unsigned vb_used(const struct vbuf *v, int p)
+{
+	return g_mp ? v->pl[p].bytesused : (p ? 0 : v->b.bytesused);
+}
+static unsigned vb_data_off(const struct vbuf *v, int p)
+{
+	return g_mp ? v->pl[p].data_offset : 0;
+}
+
+static int fd = -1;
+
+/* 一份源码跑两种驱动：cedrus（123，stateless，单平面 NV12）与
+ * meson-vdec（121，stateful，MPLANE + NV12M）。平面模式只能运行期问
+ * 驱动，绝不编译出两个二进制。判据就是 device_caps 里的 M2M_MPLANE 位。
+ */
+static int probe_planes(void)
+{
+	struct v4l2_capability qc = {0};
+
+	if (xioctl(fd, VIDIOC_QUERYCAP, &qc) < 0) {
+		g_mp = 0;
+		printf("QUERYCAP 失败(%s)，按单平面走\n", strerror(errno));
+		return 0;
+	}
+	g_mp = (qc.device_caps & V4L2_CAP_VIDEO_M2M_MPLANE) ? 1 : 0;
+	printf("QUERYCAP: %s / %s caps=%08x → %s\n", qc.driver, qc.card,
+	       qc.device_caps, g_mp ? "多平面(NV12M)" : "单平面(NV12)");
+	return 0;
+}
+
 static unsigned char *stream;
 static size_t stream_size;
 
-static int fd = -1;
 /* 会话生命周期三个入口（实现在下发码流解析之后）：一个进程同一时刻
  * 只有一个会话，所有资源的生灭都只经过这三个函数。 */
 static int vdec_open(unsigned w, unsigned h);
@@ -512,10 +611,17 @@ static int g_v4l_cs = -1, g_v4l_xf = -1, g_v4l_enc = -1, g_v4l_q = -1;
 
 static void v4l_color_read(const struct v4l2_format *f)
 {
-	g_v4l_cs = (int)f->fmt.pix.colorspace;
-	g_v4l_xf = (int)f->fmt.pix.xfer_func;
-	g_v4l_enc = (int)f->fmt.pix.ycbcr_enc;
-	g_v4l_q = (int)f->fmt.pix.quantization;
+	if (g_mp) {
+		g_v4l_cs = (int)f->fmt.pix_mp.colorspace;
+		g_v4l_xf = (int)f->fmt.pix_mp.xfer_func;
+		g_v4l_enc = (int)f->fmt.pix_mp.ycbcr_enc;
+		g_v4l_q = (int)f->fmt.pix_mp.quantization;
+	} else {
+		g_v4l_cs = (int)f->fmt.pix.colorspace;
+		g_v4l_xf = (int)f->fmt.pix.xfer_func;
+		g_v4l_enc = (int)f->fmt.pix.ycbcr_enc;
+		g_v4l_q = (int)f->fmt.pix.quantization;
+	}
 }
 
 /* V4L2 枚举 → 码流枚举。对不上（没写/是 DEFAULT）返 0 = 不参与比较。
@@ -720,24 +826,54 @@ static int s_fmt_cap(unsigned w, unsigned h)
 
 	f.type = CAP_T;
 
-	/* cedrus 的 capture 队列只注册单平面 NV12（cedrus_video.c 没有任何
-	 * _mplane ops）；填 NV12M/MPLANE 会 S_FMT EINVAL。bytesperline/sizeimage
-	 * 都留 0 让驱动按对齐规则自己算，之后一律以 G_FMT 回填的值为准。 */
-	f.fmt.pix.width = w;
-	f.fmt.pix.height = h;
-	f.fmt.pix.pixelformat = V4L2_PIX_FMT_NV12;
-	f.fmt.pix.field = V4L2_FIELD_NONE;
-	f.fmt.pix.bytesperline = 0;
-	f.fmt.pix.sizeimage = 0;
+	/* 单平面（cedrus）只认 NV12（cedrus_video.c 没有任何 _mplane ops，
+	 * 填 NV12M/MPLANE 直接 EINVAL）；多平面（meson）只认 NV12M 且必须
+	 * num_planes=2。bytesperline/sizeimage 一律留 0 —— 驱动的对齐规则
+	 * 各不相同（cedrus: bpl=ALIGN(w,16)、h=ALIGN(h,16)），自算必错，
+	 * 之后一律以 G_FMT 回填的值为准。 */
+	if (g_mp) {
+		f.fmt.pix_mp.width = w;
+		f.fmt.pix_mp.height = h;
+		f.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12M;
+		f.fmt.pix_mp.num_planes = 2;
+		f.fmt.pix_mp.field = V4L2_FIELD_NONE;
+		f.fmt.pix_mp.plane_fmt[0].bytesperline = 0;
+		f.fmt.pix_mp.plane_fmt[0].sizeimage = 0;
+		f.fmt.pix_mp.plane_fmt[1].bytesperline = 0;
+		f.fmt.pix_mp.plane_fmt[1].sizeimage = 0;
+	} else {
+		f.fmt.pix.width = w;
+		f.fmt.pix.height = h;
+		f.fmt.pix.pixelformat = V4L2_PIX_FMT_NV12;
+		f.fmt.pix.field = V4L2_FIELD_NONE;
+		f.fmt.pix.bytesperline = 0;
+		f.fmt.pix.sizeimage = 0;
+	}
 	if (xioctl(fd, VIDIOC_S_FMT, &f) < 0) {
 		printf("S_FMT CAP %ux%u 失败: %s\n", w, h, strerror(errno));
 		return -errno;
 	}
-	g_w = f.fmt.pix.width;
-	g_h = f.fmt.pix.height;
-	v4l_color_read(&f);
-	printf("S_FMT CAP : %ux%u pf=%08x bpl=%u sizeimage=%u\n", g_w, g_h,
-	       f.fmt.pix.pixelformat, f.fmt.pix.bytesperline, f.fmt.pix.sizeimage);
+	if (g_mp) {
+		g_w = f.fmt.pix_mp.width;
+		g_h = f.fmt.pix_mp.height;
+		g_cap_planes = f.fmt.pix_mp.num_planes;
+		v4l_color_read(&f);
+		printf("S_FMT CAP : %ux%u pf=%08x planes=%u bpl=%u/%u "
+		       "sizeimage=%u/%u\n", g_w, g_h, f.fmt.pix_mp.pixelformat,
+		       f.fmt.pix_mp.num_planes,
+		       f.fmt.pix_mp.plane_fmt[0].bytesperline,
+		       f.fmt.pix_mp.plane_fmt[1].bytesperline,
+		       f.fmt.pix_mp.plane_fmt[0].sizeimage,
+		       f.fmt.pix_mp.plane_fmt[1].sizeimage);
+	} else {
+		g_w = f.fmt.pix.width;
+		g_h = f.fmt.pix.height;
+		g_cap_planes = 1;
+		v4l_color_read(&f);
+		printf("S_FMT CAP : %ux%u pf=%08x bpl=%u sizeimage=%u\n", g_w, g_h,
+		       f.fmt.pix.pixelformat, f.fmt.pix.bytesperline,
+		       f.fmt.pix.sizeimage);
+	}
 	return 0;
 }
 
@@ -747,8 +883,15 @@ static void g_fmt_cap(void)
 
 	f.type = CAP_T;
 	if (xioctl(fd, VIDIOC_G_FMT, &f) < 0) return;
-	g_w = f.fmt.pix.width;
-	g_h = f.fmt.pix.height;
+	if (g_mp) {
+		g_w = f.fmt.pix_mp.width;
+		g_h = f.fmt.pix_mp.height;
+		g_cap_planes = f.fmt.pix_mp.num_planes;
+	} else {
+		g_w = f.fmt.pix.width;
+		g_h = f.fmt.pix.height;
+		g_cap_planes = 1;
+	}
 	v4l_color_read(&f);
 	/* §4.3.6 要实测的一行：meson vdec 到底填不填这四个字段？
 	 * 只打印，不参与计算（真值一律取 VUI）。 */
@@ -764,9 +907,16 @@ static void cap_release(void)
 	int p;
 
 	for (i = 0; i < cap_count; i++) {
-		/* 单平面：mem[1] 只是 mem[0]+Y 面的别名，munmap 只能对基址做一次 */
-		if (capbuf[i].mem[0])
-			munmap(capbuf[i].mem[0], capbuf[i].len[0] + cap_ysize);
+		if (g_mp) {
+			/* 多平面：每个 plane 各自一块独立映射，逐个撤 */
+			for (p = 0; p < VIDEO_MAX_PLANES; p++)
+				if (capbuf[i].mem[p])
+					munmap(capbuf[i].mem[p], capbuf[i].len[p]);
+		} else if (capbuf[i].mem[0]) {
+			/* 单平面：mem[1] 只是 mem[0]+Y 面的别名，munmap 只能
+			 * 对基址做一次，长度就是 len[0]（已含 UV） */
+			munmap(capbuf[i].mem[0], capbuf[i].len[0]);
+		}
 		for (p = 0; p < VIDEO_MAX_PLANES; p++) {
 			capbuf[i].mem[p] = NULL;
 			capbuf[i].len[p] = 0;
@@ -790,9 +940,15 @@ static void close_cap_dmabufs(void)
 	int p;
 
 	for (i = 0; i < cap_count; i++) {
-		/* 单平面：dmabuf[1] 与 dmabuf[0] 是同一个 fd，只能关一次 */
-		if (capbuf[i].dmabuf[0] >= 0)
+		if (g_mp) {
+			/* 多平面：Y/UV 是两个各自 EXPBUF 出来的 fd */
+			for (p = 0; p < 2; p++)
+				if (capbuf[i].dmabuf[p] >= 0)
+					close(capbuf[i].dmabuf[p]);
+		} else if (capbuf[i].dmabuf[0] >= 0) {
+			/* 单平面：dmabuf[1] 与 dmabuf[0] 是同一个 fd，只关一次 */
 			close(capbuf[i].dmabuf[0]);
+		}
 		for (p = 0; p < 2; p++)
 			capbuf[i].dmabuf[p] = -1;
 	}
@@ -828,9 +984,37 @@ static int cap_geom(void)
 		printf("G_FMT CAP 失败: %s\n", strerror(errno));
 		return -errno;
 	}
+	if (g_mp) {
+		/* 多平面：两块**独立**缓冲，YU 各自有 sizeimage/bytesperline，
+		 * UV 不在 Y 之后 —— 这块几何直接取自驱动，不用反推。 */
+		g_cap_planes = f.fmt.pix_mp.num_planes;
+		cap_psize[0] = f.fmt.pix_mp.plane_fmt[0].sizeimage;
+		cap_psize[1] = f.fmt.pix_mp.num_planes > 1
+			     ? f.fmt.pix_mp.plane_fmt[1].sizeimage : 0;
+		cap_bpl = f.fmt.pix_mp.plane_fmt[0].bytesperline
+			  ? f.fmt.pix_mp.plane_fmt[0].bytesperline
+			  : f.fmt.pix_mp.width;
+		cap_bpl2 = f.fmt.pix_mp.plane_fmt[1].bytesperline
+			   ? f.fmt.pix_mp.plane_fmt[1].bytesperline
+			   : f.fmt.pix_mp.width;	/* NV12M 的 C 面一行 = w */
+		cap_ysize = cap_psize[0];
+		if (!cap_bpl || !cap_psize[0] || !cap_psize[1]) {
+			printf("G_FMT CAP 多平面几何不可用(planes=%u bpl=%u Y=%u C=%u)\n",
+			       f.fmt.pix_mp.num_planes, cap_bpl, cap_psize[0],
+			       cap_psize[1]);
+			return -EINVAL;
+		}
+		printf("cap geom(mplane): %ux%u planes=%u bpl=%u Y=%u C=%u\n",
+		       f.fmt.pix_mp.width, f.fmt.pix_mp.height,
+		       f.fmt.pix_mp.num_planes, cap_bpl, cap_psize[0],
+		       cap_psize[1]);
+		return 0;
+	}
+	g_cap_planes = 1;
 	cap_psize[0] = f.fmt.pix.sizeimage;
 	cap_psize[1] = 0;
 	cap_bpl = f.fmt.pix.bytesperline ? f.fmt.pix.bytesperline : f.fmt.pix.width;
+	cap_bpl2 = 0;	/* 单平面：C 面跟 Y 面同一个 pitch */
 	cap_ysize = 0;
 	if (cap_psize[0] && cap_bpl)
 		cap_ysize = (unsigned)((ysz = (unsigned long long)cap_psize[0] * 2 / 3)
@@ -913,85 +1097,116 @@ static int cap_setup(void)
 	}
 
 	for (i = 0; i < cap_count; i++) {
-		struct v4l2_buffer b = {0};
+		struct vbuf vb;
+		int np = g_mp ? (int)g_cap_planes : 1;
 
-		b.type = CAP_T;
-		b.memory = cap_memory;
-		b.index = i;
+		vb_prep(&vb, CAP_T, cap_memory, i);
 
 		if (cap_memory == V4L2_MEMORY_DMABUF) {
-			int hfd = dma_heap_alloc(cap_psize[0]);
+			/* 每块平面一个 dma_heap 的 fd（多平面时 Y/C 是两块
+			 * 独立缓冲，不是同一块靠偏移分）。
+			 */
+			for (p = 0; p < np; p++) {
+				int hfd = dma_heap_alloc(g_mp ? cap_psize[p]
+							     : cap_psize[0]);
 
-			if (hfd < 0) {
-				printf("dma_heap cap[%u] 失败: %s\n", i,
-				       strerror(errno));
-				r = -errno;
-				goto fail;
+				if (hfd < 0) {
+					printf("dma_heap cap[%u/%d] 失败: %s\n",
+					       i, p, strerror(errno));
+					r = -errno;
+					goto fail;
+				}
+				capbuf[i].dmabuf[p] = hfd;
+				capbuf[i].len[p] = g_mp ? cap_psize[p]
+							: cap_psize[0] - (p ? cap_ysize : 0);
+				capbuf[i].mem[p] = mmap(NULL, g_mp ? cap_psize[p]
+							   : cap_psize[0],
+							PROT_READ | PROT_WRITE,
+							MAP_SHARED, hfd, 0);
+				if (capbuf[i].mem[p] == MAP_FAILED) {
+					capbuf[i].mem[p] = NULL;
+					printf("mmap cap[%u/%d] 失败: %s\n",
+					       i, p, strerror(errno));
+					r = -errno;
+					goto fail;
+				}
+				vb_set_fd(&vb, p, hfd);
+				vb_set_len(&vb, p, g_mp ? cap_psize[p]
+							: cap_psize[0]);
 			}
-			capbuf[i].dmabuf[0] = hfd;
-			capbuf[i].dmabuf[1] = hfd;	/* 同一块，UV 靠偏移 */
-			capbuf[i].len[0] = cap_psize[0];
-			capbuf[i].len[1] = cap_psize[0] - cap_ysize;
-			capbuf[i].mem[0] = mmap(NULL, cap_psize[0],
-						PROT_READ | PROT_WRITE,
-						MAP_SHARED, hfd, 0);
-			if (capbuf[i].mem[0] == MAP_FAILED) {
-				capbuf[i].mem[0] = NULL;
-				printf("mmap cap[%u] 失败: %s\n", i,
-				       strerror(errno));
-				r = -errno;
-				goto fail;
+			if (!g_mp) {
+				/* 单平面：UV 在同一块里，mem[1] 只是 Y 之后的
+				 * 别名（回收时只能按基址 munmap 一次）。
+				 */
+				capbuf[i].dmabuf[1] = capbuf[i].dmabuf[0];
+				capbuf[i].mem[1] = (unsigned char *)capbuf[i].mem[0]
+						 + cap_ysize;
 			}
-			capbuf[i].mem[1] = (unsigned char *)capbuf[i].mem[0] + cap_ysize;
-			b.m.fd = hfd;
-			b.length = cap_psize[0];
 		} else {
-			if (xioctl(fd, VIDIOC_QUERYBUF, &b) < 0) {
+			if (xioctl(fd, VIDIOC_QUERYBUF, &vb.b) < 0) {
 				printf("QUERYBUF cap[%u] 失败: %s\n", i,
 				       strerror(errno));
 				r = -errno;
 				goto fail;
 			}
-			capbuf[i].len[0] = b.length;
-			capbuf[i].len[1] = b.length - cap_ysize;
-			if (getenv("NOMAP")) {	/* 零拷贝：只导出 */
-				capbuf[i].mem[0] = NULL;
-				capbuf[i].mem[1] = NULL;
-			} else {
-				capbuf[i].mem[0] = mmap(NULL, b.length,
-							PROT_READ | PROT_WRITE,
-							MAP_SHARED, fd, b.m.offset);
-				if (capbuf[i].mem[0] == MAP_FAILED) {
-					capbuf[i].mem[0] = NULL;
-					printf("mmap cap[%u] 失败: %s\n", i,
-					       strerror(errno));
-					r = -errno;
-					goto fail;
-				}
-				capbuf[i].mem[1] = (unsigned char *)capbuf[i].mem[0]
-						   + cap_ysize;
-			}
-			if (getenv("EXPBUF") || getenv("PLAY")) {
-				struct v4l2_exportbuffer eb = {0};
+			for (p = 0; p < np; p++) {
+				unsigned len = vb_len(&vb, p);
+				unsigned long long off = vb_off(&vb, p);
 
-				eb.type = CAP_T;
-				eb.index = i;
-				eb.plane = 0;
-				eb.flags = O_CLOEXEC;
-				if (xioctl(fd, VIDIOC_EXPBUF, &eb) < 0) {
-					printf("EXPBUF cap[%u] 失败: %s\n", i,
-					       strerror(errno));
-					r = -errno;
-					goto fail;
+				capbuf[i].len[p] = len;
+				if (getenv("NOMAP")) {	/* 零拷贝：只导出 */
+					capbuf[i].mem[p] = NULL;
+				} else {
+					capbuf[i].mem[p] = mmap(NULL, len,
+								PROT_READ | PROT_WRITE,
+								MAP_SHARED, fd, off);
+					if (capbuf[i].mem[p] == MAP_FAILED) {
+						capbuf[i].mem[p] = NULL;
+						printf("mmap cap[%u/%d] 失败: %s\n",
+						       i, p, strerror(errno));
+						r = -errno;
+						goto fail;
+					}
 				}
-				capbuf[i].dmabuf[0] = eb.fd;
-				capbuf[i].dmabuf[1] = eb.fd;
-				if (i == 0)
+				if (getenv("EXPBUF") || getenv("PLAY")) {
+					struct v4l2_exportbuffer eb = {0};
+
+					eb.type = CAP_T;
+					eb.index = i;
+					eb.plane = p;
+					eb.flags = O_CLOEXEC;
+					if (xioctl(fd, VIDIOC_EXPBUF, &eb) < 0) {
+						printf("EXPBUF cap[%u/%d] 失败: %s\n",
+						       i, p, strerror(errno));
+						r = -errno;
+						goto fail;
+					}
+					capbuf[i].dmabuf[p] = eb.fd;
+				}
+			}
+			if (!g_mp) {
+				/* 单平面 NV12：UV 紧跟在 Y 面之后，同一块 dma-buf
+				 * 里靠 offset 分；mem[1] 是 Y 面之后的别名。
+				 */
+				capbuf[i].len[1] = vb_len(&vb, 0) - cap_ysize;
+				if (capbuf[i].mem[0])
+					capbuf[i].mem[1] =
+						(unsigned char *)capbuf[i].mem[0]
+						+ cap_ysize;
+				capbuf[i].dmabuf[1] = capbuf[i].dmabuf[0];
+			}
+			if (i == 0) {
+				if (g_mp)
+					printf("dmabuf: buf0 fd=%d/%d（NV12M 两块，%u+%u）\n",
+					       capbuf[0].dmabuf[0],
+					       capbuf[0].dmabuf[1],
+					       cap_psize[0], cap_psize[1]);
+				else if (capbuf[0].dmabuf[0] >= 0)
 					printf("dmabuf: buf0 fd=%d（NV12 单块，UV@%u）\n",
 					       capbuf[0].dmabuf[0], cap_ysize);
 			}
 		}
-		if (xioctl(fd, VIDIOC_QBUF, &b) < 0) {
+		if (xioctl(fd, VIDIOC_QBUF, &vb.b) < 0) {
 			printf("QBUF cap[%u] 失败: %s\n", i, strerror(errno));
 			r = -errno;
 			goto fail;
@@ -1039,19 +1254,17 @@ static int out_setup(void)
 	n_out = rb.count;
 	printf("out buffers=%u\n", rb.count);
 	for (i = 0; i < (int)rb.count; i++) {
-		struct v4l2_buffer b = {0};
+		struct vbuf vb;
 
-		b.type = OUT_T;
-		b.memory = V4L2_MEMORY_MMAP;
-		b.index = i;
-		if (xioctl(fd, VIDIOC_QUERYBUF, &b) < 0) {
+		vb_prep(&vb, OUT_T, V4L2_MEMORY_MMAP, (unsigned)i);
+		if (xioctl(fd, VIDIOC_QUERYBUF, &vb.b) < 0) {
 			printf("QUERYBUF out[%d] 失败: %s\n", i, strerror(errno));
 			r = -errno;
 			goto fail;
 		}
-		outbuf[i].len = b.length;
+		outbuf[i].len = vb_len(&vb, 0);
 		outbuf[i].mem = mmap(NULL, outbuf[i].len, PROT_READ | PROT_WRITE,
-				     MAP_SHARED, fd, b.m.offset);
+				     MAP_SHARED, fd, (off_t)vb_off(&vb, 0));
 		if (outbuf[i].mem == MAP_FAILED) {
 			outbuf[i].mem = NULL;
 			printf("mmap out[%d] 失败: %s\n", i, strerror(errno));
@@ -1109,24 +1322,22 @@ static unsigned g_au_seq;
 static void qbuf_au(const unsigned char *data, size_t len, int key)
 {
 	int oi = out_free[--out_nfree];
-	struct v4l2_buffer b = {0};
+	struct vbuf vb;
 
 	if (len > outbuf[oi].len)
 		die("AU 大于 OUTPUT 缓冲（调大 MAXAU）");
 	memcpy(outbuf[oi].mem, data, len);
-	b.type = OUT_T;
-	b.memory = V4L2_MEMORY_MMAP;
-	b.index = oi;
-	b.length = outbuf[oi].len;
-	b.bytesused = len;
-	b.field = V4L2_FIELD_NONE;
-	b.flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
+	vb_prep(&vb, OUT_T, V4L2_MEMORY_MMAP, (unsigned)oi);
+	vb_set_len(&vb, 0, outbuf[oi].len);
+	vb_set_used(&vb, 0, (unsigned)len);
+	vb.b.field = V4L2_FIELD_NONE;
+	vb.b.flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	if (key)
-		b.flags |= V4L2_BUF_FLAG_KEYFRAME;
-	b.timestamp.tv_sec = g_au_seq / 25;
-	b.timestamp.tv_usec = (g_au_seq % 25) * 40000;
+		vb.b.flags |= V4L2_BUF_FLAG_KEYFRAME;
+	vb.b.timestamp.tv_sec = g_au_seq / 25;
+	vb.b.timestamp.tv_usec = (g_au_seq % 25) * 40000;
 	g_au_seq++;
-	if (xioctl(fd, VIDIOC_QBUF, &b) < 0) {
+	if (xioctl(fd, VIDIOC_QBUF, &vb.b) < 0) {
 		fprintf(stderr, "QBUF out: idx=%d n_out=%d nfree=%d len=%zu/%zu\n",
 			oi, n_out, out_nfree, len, outbuf[oi].len);
 		die("QBUF out");
@@ -1223,21 +1434,29 @@ static FILE *out;
 /* plane0 常按 64 行对齐（如 720->768），必须按 stride 逐行取，不能整块 blob 写 */
 static void write_nv12(unsigned idx, unsigned w, unsigned h)
 {
-	unsigned ph = (h + 63) & ~63u, stride = w, y;
+	unsigned ph = (h + 63) & ~63u, stride = w, stride2, y;
 	unsigned char *p0 = capbuf[idx].mem[0], *p1 = capbuf[idx].mem[1];
 
-	if (capbuf[idx].len[0] % ph == 0 && capbuf[idx].len[0] / ph >= w)
-		stride = capbuf[idx].len[0] / ph;
+	if (g_mp) {
+		/* 多平面：两块独立缓冲，pitch 直接取驱动的 bytesperline */
+		stride = cap_bpl ? cap_bpl : w;
+		stride2 = cap_bpl2 ? cap_bpl2 : stride;
+	} else {
+		/* 单平面 NV12：UV 在 Y 之后，同一 pitch */
+		if (capbuf[idx].len[0] % ph == 0 && capbuf[idx].len[0] / ph >= w)
+			stride = capbuf[idx].len[0] / ph;
+		stride2 = stride;
+	}
 	for (y = 0; y < h; y++)
 		fwrite(p0 + (size_t)y * stride, 1, w, out);
 	for (y = 0; y < h / 2; y++)
-		fwrite(p1 + (size_t)y * stride, 1, w, out);
+		fwrite(p1 + (size_t)y * stride2, 1, w, out);
 }
 
 static void dump_frame(unsigned idx, struct v4l2_plane *pl)
 {
 	static unsigned char pat[64];
-	unsigned i, n = capbuf[idx].len[0];
+	unsigned i, n = g_mp ? cap_psize[0] : capbuf[idx].len[0];
 	unsigned char *y = capbuf[idx].mem[0];
 
 	if (got == 0) {
@@ -1256,7 +1475,9 @@ static void dump_frame(unsigned idx, struct v4l2_plane *pl)
 		for (i = 0; i < n; i += 97)
 			sum += y[i];
 		printf("  bytes=%u/%u ysum=%lu\n", pl[0].bytesused,
-		       (unsigned)(capbuf[idx].len[0] - cap_ysize), sum);
+		       g_mp ? cap_psize[0]
+			    : (unsigned)(capbuf[idx].len[0] - cap_ysize),
+		       sum);
 	}
 }
 
@@ -3148,7 +3369,7 @@ static void render_dump_state(const struct render_stats *rs)
  */
 static void cap_recycle(int idx)
 {
-	struct v4l2_buffer b = {0};
+	struct vbuf vb;
 
 	if (idx < 0 || idx >= NBUF_CAP_MAX)
 		return;
@@ -3161,18 +3382,21 @@ static void cap_recycle(int idx)
 	cap_busy[idx] = 0;
 	if (g_drop_owners || fd < 0)
 		return;
-	b.type = CAP_T;
-	b.memory = cap_memory;
-	b.index = idx;
+	vb_prep(&vb, CAP_T, cap_memory, (unsigned)idx);
 	if (cap_memory == V4L2_MEMORY_DMABUF) {
 		/* DMABUF 的 QBUF 每次都要重报 fd 与长度：不带的话驱动回
 		 * EINVAL，而这里的 EINVAL 是被当成"重复回收"忽略掉的，
 		 * 于是 buffer 永远回不了队 —— 表现是放十几帧后 STALL
-		 * （inflight 只增不减）→ 重建会话。 */
-		b.m.fd = capbuf[idx].dmabuf[0];
-		b.length = capbuf[idx].len[0];
+		 * （inflight 只增不减）→ 重建会话。多平面两块各自一份。 */
+		int np = g_mp ? (int)g_cap_planes : 1;
+
+		for (int p2 = 0; p2 < np; p2++) {
+			vb_set_fd(&vb, p2, capbuf[idx].dmabuf[p2]);
+			vb_set_len(&vb, p2, g_mp ? capbuf[idx].len[p2]
+						 : capbuf[idx].len[0]);
+		}
 	}
-	if (ioctl(fd, VIDIOC_QBUF, &b) < 0 && errno != EINVAL)
+	if (ioctl(fd, VIDIOC_QBUF, &vb.b) < 0 && errno != EINVAL)
 		perror("QBUF recycle(renderer)");
 }
 
@@ -3235,21 +3459,43 @@ static int out_fmt_setup(unsigned w, unsigned h)
 	/* cedrus(stateless) 的 OUTPUT 队列只注册 *_SLICE 变体
 	 * （cedrus_video.c: H264_SLICE/HEVC_SLICE/MPEG2_SLICE/VP8_FRAME）。
 	 * 填非 slice 的 H264/HEVC 会 S_FMT EINVAL → 会话开不了、直接黑屏。
-	 * 2026-11-24 曼达洛人 S02E03 就栽在这。
+	 * 2026-11-24 曼达洛人 S02E03 就栽在这。meson 的 OUTPUT 也认 slice
+	 * 变体（同一套 V4L2 码流缓冲），只是换成 pix_mp + 1 个平面。
 	 */
-	f.fmt.pix.pixelformat = g_h264 ? V4L2_PIX_FMT_H264_SLICE
-				       : V4L2_PIX_FMT_HEVC_SLICE;
-	f.fmt.pix.width = w;
-	f.fmt.pix.height = h;
-	f.fmt.pix.field = V4L2_FIELD_NONE;
-	f.fmt.pix.sizeimage = (max + 8191) & ~4095UL;
+	if (g_mp) {
+		/* meson 是 stateful：OUTPUT 只注册整帧 'H264'/'HEVC'
+		 * （v4l2-ctl --list-formats-out 实测就这五个），没有 *_SLICE
+		 * 变体——那是 stateless（cedrus）才有的。
+		 */
+		f.fmt.pix_mp.pixelformat = g_h264 ? V4L2_PIX_FMT_H264
+						  : V4L2_PIX_FMT_HEVC;
+		f.fmt.pix_mp.width = w;
+		f.fmt.pix_mp.height = h;
+		f.fmt.pix_mp.field = V4L2_FIELD_NONE;
+		f.fmt.pix_mp.num_planes = 1;
+		f.fmt.pix_mp.plane_fmt[0].sizeimage = (max + 8191) & ~4095UL;
+		f.fmt.pix_mp.plane_fmt[0].bytesperline = 0;
+	} else {
+		f.fmt.pix.pixelformat = g_h264 ? V4L2_PIX_FMT_H264_SLICE
+					       : V4L2_PIX_FMT_HEVC_SLICE;
+		f.fmt.pix.width = w;
+		f.fmt.pix.height = h;
+		f.fmt.pix.field = V4L2_FIELD_NONE;
+		f.fmt.pix.sizeimage = (max + 8191) & ~4095UL;
+	}
 	if (xioctl(fd, VIDIOC_S_FMT, &f) < 0) {
 		printf("S_FMT OUT 失败: %s\n", strerror(errno));
 		return -errno;
 	}
-	printf("S_FMT OUT : %ux%u sizeimage=%u (max AU %zu)\n",
-	       f.fmt.pix.width, f.fmt.pix.height,
-	       f.fmt.pix.sizeimage, max);
+	if (g_mp)
+		printf("S_FMT OUT : %ux%u sizeimage=%u planes=%u (max AU %zu)\n",
+		       f.fmt.pix_mp.width, f.fmt.pix_mp.height,
+		       f.fmt.pix_mp.plane_fmt[0].sizeimage,
+		       f.fmt.pix_mp.num_planes, max);
+	else
+		printf("S_FMT OUT : %ux%u sizeimage=%u (max AU %zu)\n",
+		       f.fmt.pix.width, f.fmt.pix.height,
+		       f.fmt.pix.sizeimage, max);
 	return 0;
 }
 
@@ -3320,7 +3566,10 @@ static int vdec_open(unsigned w, unsigned h)
 	}
 	/* 注意：这里**不**递增 g_sess —— 拿到 fd 不等于会话成立（§3.2.3）。
 	 * 号在 vdec_tx_commit() 里才给，失败的事务连号都占不到。
+	 * 平面模式必须在任何 S_FMT/REQBUFS 之前问清：S_FMT 用什么结构体
+	 * （pix 还是 pix_mp）、QBUF 的 length 填什么，全看这一位。
 	 */
+	probe_planes();
 	r = out_fmt_setup(w, h);
 	if (!r) r = s_fmt_cap(w, h);
 	if (!r) r = cap_setup();
@@ -4979,17 +5228,23 @@ no_stall:;
 		/* capture frames */
 		for (;;) {
 			struct v4l2_buffer b = {0};
-			/* 单平面没有 pl[]；下游用 pl[0].bytesused/data_offset，
-			 * 这里用一个本地影子填好，改动面最小。 */
-			struct v4l2_plane sh = {0};
-			struct v4l2_plane *pl = &sh;
+			/* 多平面（meson）时驱动会填 b.m.planes[]；单平面（cedrus）
+			 * 没有 pl[]，下游用 pl[0].bytesused/data_offset，就先用一个
+			 * 本地影子顶上，改动面最小。 */
+			struct v4l2_plane pls[VIDEO_MAX_PLANES];
+			struct v4l2_plane *pl = pls;
 			int rendered = 0;
 			int dropped = 0;	/* 落后丢帧：这一帧不上屏 */
 			double due = 0;
 			int have_due = 0;
 
+			memset(pls, 0, sizeof(pls));
 			b.type = CAP_T;
 			b.memory = cap_memory;
+			if (g_mp) {
+				b.m.planes = pls;
+				b.length = g_cap_planes;
+			}
 			double t_rx;
 
 			{
@@ -5001,8 +5256,10 @@ no_stall:;
 				if (qr < 0)
 					break;
 			}
-			sh.bytesused = b.bytesused;
-			sh.data_offset = 0;	/* 单平面没有 data_offset */
+			if (!g_mp) {
+				pls[0].bytesused = b.bytesused;
+				pls[0].data_offset = 0;	/* 单平面没有 data_offset */
+			}
 			t_rx = now_s();
 			t_frame0 = t_rx;
 			/* 先留一份"这是重建后的首帧"，再清标志：下面的开闸判定
@@ -5093,7 +5350,8 @@ no_stall:;
 				{
 				double ts = now_s();
 				rc = render_submit(rend, capbuf[b.index].dmabuf,
-						   capw, caph, cap_bpl, cap_bpl,
+						   capw, caph, cap_bpl,
+						   cap_bpl2 ? cap_bpl2 : cap_bpl,
 						   (have_due && render_has_pace(rend)) ?
 						   due : 0,
 						   &capbuf[b.index]);
@@ -5217,13 +5475,17 @@ no_stall:;
 
 		/* recycle output buffers */
 		for (;;) {
-			struct v4l2_buffer b = {0};
+			struct vbuf vb;
 
-			b.type = OUT_T;
-			b.memory = V4L2_MEMORY_MMAP;
-			if (xioctl(fd, VIDIOC_DQBUF, &b) < 0)
+			/* 多平面时 OUTPUT 的 DQBUF 也要带 planes[]：
+			 * length=0/m.planes=NULL 驱动直接 EINVAL，这里以前
+			 * `break` 掉不吭声 —— OUTPUT 缓冲永远回不来，8 个用完
+			 * 就"驱动手里没有 AU"永久 STARVE（121 实测：got=10 卡死）。
+			 */
+			vb_prep(&vb, OUT_T, V4L2_MEMORY_MMAP, 0);
+			if (xioctl(fd, VIDIOC_DQBUF, &vb.b) < 0)
 				break;
-			out_free[out_nfree++] = b.index;
+			out_free[out_nfree++] = vb.b.index;
 		}
 
 	}

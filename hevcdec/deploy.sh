@@ -66,30 +66,16 @@ say() { echo "deploy: $*"; }
 
 cd "$DIR" || exit 1
 
-# --------------------------------------------------- 0) 先探盒子要哪种平面
-# 播放器二进制没法一套通吃：V4L2 平面模式（CAP_T/OUT_T）是编译期常量，
-# meson(121) 只收 MPLANE，cedrus(123) 只收单平面，同一份源码编不出两种。
-# 所以先探驱动再决定编不编/推哪个 —— 别再像 11-25 那样把单平面推给 121，
-# 盒子上直接 S_FMT OUT EINVAL、整条播放链断掉（docs/box-matrix.md §2/§4）。
-# 探测失败（老盒子没 sysfs 名字）时按 BOX 名兜底，仍不确定才认 PLANE 变量。
-MPLANE_BIN="$DIR/dist/hevcdec-20261128-1717-50e246b-drop/v4l2hevc-aarch64"
+# --------------------------------------------------- 0) 播放器二进制
+# 一份源码通吃两种驱动：平面模式（CAP_T/OUT_T/planes[]）在 vdec_open 里用
+# VIDIOC_QUERYCAP 的 V4L2_CAP_VIDEO_M2M_MPLANE 位运行期判定，所以 121
+# （meson-vdec，MPLANE）和 123（cedrus，单平面）推的是同一个二进制。
+# 老的做法是编译期 #if MPLANE 出两个版本、再按驱动名挑一个推（11-25 挑错
+# 直接把单平面推给 121，S_FMT OUT EINVAL 整条链断），那套已经删了。
+# 这里探驱动名只为日志好读，不影响推什么。
+PLAYER_SRC="$DIR/v4l2hevc-aarch64"
 BOX_DRV=$(ssh "$BOX" 'cat /sys/class/video4linux/video0/name 2>/dev/null' 2>/dev/null)
-case "$BOX_DRV" in
-*meson*)		BOX_PLANE=mplane ;;
-*cedrus*|*sunxi*)	BOX_PLANE=single ;;
-*)	case "$BOX" in
-	x96*) BOX_PLANE=mplane ;;
-	*)    BOX_PLANE=single ;;
-	esac ;;
-esac
-[ -n "${PLANE:-}" ] && BOX_PLANE=$PLANE
-if [ "$BOX_PLANE" = mplane ]; then
-	[ -f "$MPLANE_BIN" ] || { say "缺 MPLANE 二进制 $MPLANE_BIN"; exit 1; }
-	PLAYER_SRC=$MPLANE_BIN
-else
-	PLAYER_SRC="$DIR/v4l2hevc-aarch64"
-fi
-say "盒子 $BOX 驱动=${BOX_DRV:-未知} → 平面=$BOX_PLANE，播放器 $(md5sum "$PLAYER_SRC" | cut -c1-8)"
+say "盒子 $BOX 驱动=${BOX_DRV:-未知}（平面模式运行期自判），播放器 $(md5sum "$PLAYER_SRC" | cut -c1-8)"
 
 # ---------------------------------------------------------------- 1) 编译
 if [ "$BUILD" = 1 ]; then
@@ -100,13 +86,9 @@ if [ "$BUILD" = 1 ]; then
 	}
 	say "编译 rcinputd → make CROSS=1 rcd"
 	make CROSS=1 rcd || { say "rcinputd 编译失败，已中止（盒子上什么都没动）"; exit 1; }
-	if [ "$BOX_PLANE" = single ]; then
-		say "编译播放器（单平面）→ make CROSS=1"
-		make CROSS=1 || { say "播放器编译失败，已中止（盒子上什么都没动）"; exit 1; }
-		# 不编 aout：它不在 BINS 里（见文件头注释）。要单独测就手动 make CROSS=1 aout。
-	else
-		say "盒子是 MPLANE → 不编本地单平面播放器，推熟好版 $(basename "$MPLANE_BIN")"
-	fi
+	say "编译播放器 → make CROSS=1"
+	make CROSS=1 || { say "播放器编译失败，已中止（盒子上什么都没动）"; exit 1; }
+	# 不编 aout：它不在 BINS 里（见文件头注释）。要单独测就手动 make CROSS=1 aout。
 	if [ "$DESK" = 1 ]; then
 		# 桌面只有 kmsflip.so 是 C；产物固定落在 /tmp/kmsflip.so（见该脚本）。
 		say "编译桌面 LD_PRELOAD → desktop/tools/build-kmsflip.sh"
@@ -124,7 +106,6 @@ fi
 
 for f in $BINS $SCRIPTS; do
 	# mplane 盒子推的是熟好版播放器，本地单平面 v4l2hevc-aarch64 不必存在
-	[ "$f" = v4l2hevc-aarch64 ] && [ "$BOX_PLANE" = mplane ] && continue
 	[ -f "$DIR/$f" ] || { say "缺文件 $f（先 make CROSS=1 && make CROSS=1 rcd）"; exit 1; }
 done
 if [ "$KEYB" = 1 ]; then

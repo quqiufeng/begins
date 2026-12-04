@@ -1,7 +1,8 @@
 # 多盒子播放适配矩阵（121 x96max / 123 x98h）
 
-一份播放器源码，但**两个盒子在 V4L2 平面模式和 ffmpeg 硬解能力上不同**。适配不靠
-写死假设，靠两层：① play.sh 运行期能力探测；② 每盒安装对应平面模式的播放器二进制。
+一份播放器源码，**两个盒子在 V4L2 平面模式和 ffmpeg 硬解能力上不同**。适配不靠
+写死假设，靠两层：① 播放器打开设备时用 `VIDIOC_QUERYCAP` **运行期**判平面模式；
+② play.sh 运行期探测 ffmpeg 硬解能力。两盒推**同一个** `v4l2hevc-aarch64`。
 
 ## 1. 两盒差异（实测）
 
@@ -14,23 +15,30 @@
 | `/dev/media*` | **无** | `/dev/media0` |
 | ffmpeg | 7.1.5 Debian，`-hwaccels` **无** `v4l2request` | `/opt/ffmpeg-hw/ffmpeg`，**有** `v4l2request` |
 | 解码路径 | **播放器自解** | ffmpeg 硬解 → NV12 → 播放器 RAW 上屏 |
-| 播放器二进制 | MPLANE 版 | 单平面版 |
+| 播放器二进制 | 同一个（运行期自判） | 同一个（运行期自判） |
 | 实测 | 30.7 fps (1280x720 hevc) | 1080p 33fps / 4K 11fps |
 
-## 2. 播放器二进制：平面模式是**编译期**
+## 2. 播放器二进制：平面模式是**运行期**判定
 
-`v4l2hevc.c` 的 `CAP_T` / `OUT_T` 决定走哪种 buf type，改了它就改了整条 buffer
-管理（num_planes、逐平面 mmap、逐平面 dmabuf）。cedrus 只实现单平面 ops，meson
-只接受 MPLANE，二者不能在同一二进制里共存。所以**每盒装对应版本**：
+`v4l2hevc.c` 里 `CAP_T`/`OUT_T`/`CAP_PF` 不再是编译期常量，而是 `vdec_open()` 里
+`probe_planes()` 依驱动的 `device_caps & V4L2_CAP_VIDEO_M2M_MPLANE` 设出来的
+`g_mp`，整套 buffer 管理（num_planes、逐平面 mmap、逐平面 dmabuf 与 pitch/offset）
+都跟着 `struct vbuf` 走双路。所以：
 
-| 盒子 | 二进制 | 来源 |
-|---|---|---|
-| 121 x96max | MPLANE 版 | `dist/hevcdec-20261119-1949-84d7124/v4l2hevc-aarch64`（md5 `c9245402…`，熟好版） |
-| 123 x98h | 单平面版 | `hevcdec/v4l2hevc-aarch64`（仓库当前版） |
+- 121（meson-vdec，`device_caps=0x04204000`）→ MPLANE，capture `NV12M` 两块独立 fd
+- 123（cedrus，`device_caps=0x04208000`）→ 单平面，capture `NV12` 一块（UV 在 `+cap_ysize`）
 
-部署：`/root/v4l2hevc-aarch64`（play.sh 首选路径）。装错版本的现象：
-- 单平面版装到 121 → `S_FMT OUT 失败: EINVAL`（meson 拒单平面）
-- MPLANE 版装到 123 → `S_FMT CAP 失败: EINVAL`（cedrus 无 `_mplane`）
+实测（2026-12-04，同一二进制 md5 `02ec0bc0…`）：
+- 121：1280x720 H.264 `RESULT decoded=242/242 AUs, resets=0`，上屏 29.7 fps
+- 123：同一片 `RAWIN: 结束 240 帧`，30 fps，xrun=0
+
+历史上的坑（已消除，留作教训）：11-25 前后平面模式是编译期 `#if MPLANE`，要维护两份
+二进制、按驱动名挑着推；推错就是 `S_FMT OUT/CAP 失败: EINVAL` 整条链断。改运行期后
+`deploy.sh` 里 `MPLANE_BIN` 挑选逻辑已删除，驱动探测只用于日志。
+
+stateful / stateless 的另一个差异：OUTPUT 队列的 fourcc 不同——meson（stateful）只注册
+整帧 `'H264'`/`'HEVC'`（`v4l2-ctl --list-formats-out` 就五个），cedrus（stateless）要
+`H264_SLICE`/`HEVC_SLICE`。这条也按 `g_mp` 走。
 
 ## 3. play.sh 能力探测（多盒通用，别写死）
 
@@ -64,18 +72,20 @@ RAWMODE=${RAWMODE:-$HW_DEC}   # 有硬解才走 RAW，否则播放器自解
 
 修复：play.sh 能力探测（§3）+ 121 装回 MPLANE 二进制。实测 121 恢复 30.79 fps。
 
-**已固化进 deploy.sh**：推送前先 `ssh $BOX cat /sys/class/video4linux/video0/name` 探驱动——
-含 `meson` → `BOX_PLANE=mplane`，推 `dist/.../v4l2hevc-aarch64`（84d7124 熟好版）；
-含 `cedrus`/`sunxi` → `BOX_PLANE=single`，推现场编的单平面二进制。探测失败按 BOX 名
-兜底（`x96*`→mplane），仍可 `PLANE=mplane|single` 强制。再不会把错的平面模式推错盒子。
+**收口**：平面模式改运行期自判后（§2），deploy.sh 不再分两套二进制，也不再需要
+`PLANE=` 强制；`/sys/class/video4linux/video0/name` 的探测只剩日志作用。
 
-## 5. 待办：统一到 #if MPLANE
+## 5. 收口记录：不再需要 #if MPLANE
 
-理想是**一份源码两种平面模式**（`-DMPLANE=1/0`），新修复同时惠及两盒，不必维护
-两份二进制。拦路点：`v4l2hevc.c.bak-before-mplane`（11-24 新版加 `#if` 前的状态）
-在 meson 上会 STALL（`got=0 inflight=6` 重建风暴），说明**新版共享代码对 meson
-有回归**（刷新率切换 / STALL 重建 / 配速之一）。需先在 meson 上定位这个回归，
-再上 `#if MPLANE`。当前先用 `84d7124` 熟好版顶上。
+早先设想的方案是一份源码编两个版本（`-DMPLANE=1/0`）。实际落地的更彻底：完全不
+编译期切换，`g_mp` 由 `VIDIOC_QUERYCAP` 运行期决定（§2），一份二进制两盒通吃。
+
+当年"旧版共享代码在 meson 上 STALL（`got=0 inflight=6`）"的回归，根因有两条，都在
+运行期方案里修掉了：
+
+1. OUTPUT 的 fourcc 错用了 `H264_SLICE`（meson stateful 只认 `'H264'`）→ 驱动不解码。
+2. OUTPUT 的 `VIDIOC_DQBUF` 没带 `m.planes[]` → 驱动回 `EINVAL`，代码 `break` 掉不吭声，
+   8 个 output buffer 用完就永久 `STARVE`（`au=8 got=10 out_nfree=0/8`）。
 
 ## 6. 输出模式：别钉死分辨率（2026-11-25 修）
 
