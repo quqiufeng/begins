@@ -633,14 +633,36 @@ do_play() {
 	esac
 	[ -x "$BIN" ] || die "找不到播放器：$BIN（scp 到盒子上，或用 -B 指定）"
 
-	# ── 4K 片源：先找同目录的低分辨率版本 ───────────────────────────
+	# ── 4K 片源：只在没有硬解的老机器上才退而求其次换片源 ─────────────
 	# 实测（黄石 2160p 10bit，本地文件，网络不参与）：cedrus 这条路径
 	# 3840x2160 只有 7.4fps，1080p 是 33fps、像素量正好差 3 倍 —— 卡在
 	# 解码吞吐上。解码在缩放之前，所以「把输出分辨率降下来」一点忙都帮
 	# 不上（GL/DPU 那边本来就是小事）。真能变流畅的只有换低分辨率片源。
 	# NAS 上不少剧同时存了 2160p 和 1080p/SDR 两套，起播前到同目录找一遍
 	# 同名（去掉 2160p/编码这些标记后一致）的 1080p/720p，命中就播它。
-	# PLAY_4K=keep 强制原片，PLAY_4K=ask 只提示不替换（默认 auto）。
+	# PLAY_4K=keep 强制原片，PLAY_4K=ask 只提示不替换。
+	#
+	# 但这段是 cedrus「hwdownload 回 CPU」时代的兜底，早就过期了：现在 4K
+	# 走播放器进程内 v4l2request 零拷贝上屏（AVDEC），123 实测 23.5fps、
+	# 121 24.4fps，片源 23.976 —— 满帧。留着「命中 1080p 就静默换片」等于
+	# 把能放的 4K 强行降成 1080p，表现就是「123 没有 4K」。所以默认
+	# PLAY_4K=auto = **有硬解就原片直出**，只给真的只剩 CPU 软解的机器换：
+	#   PLAY_4K=sd   强制找低分辨率版本（省带宽/软解机）
+	#   PLAY_4K=auto 有 V4L2 M2M 硬解就原片，没有才换（默认）
+	#   PLAY_4K=keep 永远原片，连软解机也不换
+	vdec_probe() {
+		case "${VDEC_HW:-}" in 0|1) return 0 ;; esac
+		VDEC_HW=0
+		for _v in /sys/class/video4linux/video*; do
+			case "$(cat "$_v/name" 2>/dev/null)" in
+			cedrus | meson-video-decoder | meson-vdec* | rkvdec* | hantro*)
+				VDEC_HW=1
+				break
+				;;
+			esac
+		done
+		export VDEC_HW
+	}
 	_norm_name() {
 		printf '%s' "$1" | tr 'A-Z' 'a-z' | sed \
 			-e 's/\.\(2160p\|1080p\|1080i\|720p\|576p\|480p\)\././g' \
@@ -654,6 +676,11 @@ do_play() {
 		*2160p*|*2160P*|*4K*|*4k*|*UHD*|*Uhd*) ;;
 		*) return 0 ;;
 		esac
+		# 有硬解就原片直出，不去翻同目录的 1080p（PLAY_4K=sd 除外）
+		if [ "${PLAY_4K:-auto}" != sd ]; then
+			vdec_probe
+			[ "$VDEC_HW" = 1 ] && return 0
+		fi
 		_sdir=; _sbase=
 		case "$SRC" in
 		http://*|https://*)
@@ -701,7 +728,7 @@ do_play() {
 			say "提示：同目录有低分辨率版本，可直接播它：$_hit"
 			return 0
 		fi
-		say "4K 片源硬解只有 ~7fps，改播同目录的低分辨率版本：$_hit"
+		say "这台没有 V4L2 硬解，4K 只能软解跟不上，改播同目录的低分辨率版本：$_hit"
 		PLAY_OSD="${PLAY_OSD:+$PLAY_OSD  ·  }已换 1080p"
 		export PLAY_OSD
 		return 0
@@ -1119,16 +1146,7 @@ do_play() {
 	# 播放器自己有没有 V4L2 M2M 硬解设备（运行期自判，两盒一份脚本）：
 	# 121 = meson-video-decoder（stateful，MPLANE），123 = cedrus（stateless，单平面）。
 	# 之前这根线是按 VW>1920 一刀切降频，121 上就把本来实时的 4K 判成"跟不上"了。
-	VDEC_HW=0
-	for _v in /sys/class/video4linux/video*; do
-		case "$(cat "$_v/name" 2>/dev/null)" in
-		cedrus | meson-video-decoder | meson-vdec* | rkvdec* | hantro*)
-			VDEC_HW=1
-			break
-			;;
-		esac
-	done
-	export VDEC_HW
+	vdec_probe
 	if [ -z "$RATE" ]; then
 		# 三条硬解路径（AVMODE 进程内 v4l2request / ffmpeg v4l2request RAW /
 		# 播放器自解 meson-vdec）实测 4K 都能实时：121 4K H.264 1440 帧 / 60.6s
