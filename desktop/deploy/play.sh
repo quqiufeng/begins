@@ -1117,11 +1117,26 @@ do_play() {
 	case "$RATE" in
 	''|*[!0-9.]*) RATE="" ;;
 	esac
+	# 播放器自己有没有 V4L2 M2M 硬解设备（运行期自判，两盒一份脚本）：
+	# 121 = meson-video-decoder（stateful，MPLANE），123 = cedrus（stateless，单平面）。
+	# 之前这根线是按 VW>1920 一刀切降频，121 上就把本来实时的 4K 判成"跟不上"了。
+	VDEC_HW=0
+	for _v in /sys/class/video4linux/video*; do
+		case "$(cat "$_v/name" 2>/dev/null)" in
+		cedrus | meson-video-decoder | meson-vdec* | rkvdec* | hantro*)
+			VDEC_HW=1
+			break
+			;;
+		esac
+	done
+	export VDEC_HW
 	if [ -z "$RATE" ]; then
-		# AVMODE（进程内 v4l2request 硬解）实测 4K H.264 已能 23.5fps 实时，
-		# 按原速播即可；再套 0.32x 会把声音拖慢到 1/3，反而制造不同步。
-		# 0.32 只留给老的 ffmpeg 管道路径：那条 4K 是 11fps 量级。
-		if [ "${AVMODE:-0}" = 1 ]; then
+		# 三条硬解路径（AVMODE 进程内 v4l2request / ffmpeg v4l2request RAW /
+		# 播放器自解 meson-vdec）实测 4K 都能实时：121 4K H.264 1440 帧 / 60.6s
+		# = 24.4fps（片源 23.976，102%），123 23.5fps。按原速播；
+		# 再套 0.32x 只会把声音拖慢到 1/3，反而制造不同步。
+		# 0.32 只留给真的只剩 CPU 软解的那种机器（4K 是 11fps 量级）。
+		if [ "${AVMODE:-0}" = 1 ] || [ "${HW_DEC:-0}" = 1 ] || [ "$VDEC_HW" = 1 ]; then
 			RATE=1
 		else
 			case "${VW:-0}" in
@@ -1139,7 +1154,7 @@ do_play() {
 		else
 			ATEMPO="atempo=$(echo "$RATE" | awk '{printf "%.4f", $1}')"
 		fi
-		say "降频播放：${VW}x${VH} 硬解跟不上，整体 ${RATE}x（画面不节流 + 声音 atempo 放慢）"
+		say "降频播放：${VW}x${VH} 无硬件解码器（软解跟不上），整体 ${RATE}x（画面不节流 + 声音 atempo 放慢）"
 		PLAY_OSD="${PLAY_OSD:+$PLAY_OSD  ·  }降频 ${RATE}x"
 		export PLAY_OSD
 	fi
