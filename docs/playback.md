@@ -647,7 +647,8 @@ RAWIN: 起播锚点对齐音频（等声卡 178 ms，played=5 ms）
 
 1. **脚本里根本没有字幕代码**。两盒 `/opt/player/play.sh` 一直是
    `hevcdec/play.sh` 这份（70820B），只有 `desktop/deploy/play.sh` 里才有
-   `pick_side_sub()`。换句话说：`SUB` 从来没被 export 给播放器，
+   `pick_side_sub()`（后来 123 被 `deploy-opt.sh` 换成了桌面那份，于是
+   两盒各跑一份，见下面第 8 节）。换句话说：`SUB` 从来没被 export 给播放器，
    `v4l2hevc.c` 的 `getenv("SUB")` 恒为 NULL，sub.c/libass 一次都没被打开。
 2. **匹配规则太死**。原来只认「字幕名 = 片名去扩展名」或以它开头：
    `"$_sbn"|"$_sbn".*`。实际字幕名常写成
@@ -680,3 +681,42 @@ PLAY: submit=139 shown=139 drop=0 … -> 24.8 fps
 
 反向也验过：`show.S03E01.zh.ass` + `show.S03E02.chs.ass` 放同一目录，
 E01 只吃 E01 的、E02 只吃 E02 的；没有 sidecar 的片源仍然无字幕。
+
+### 8) 收编：播放器不是「一个 play.sh」（2026-12-04）
+
+用户那句话是对的疑问：「播放器不就是一个 play.sh 吗」。不是。真正解码上屏的
+是 `/opt/drm/v4l2hevc-aarch64`（4.2MB 的 aarch64 ELF），`play.sh` 只干四件事：
+拼管道、管进程组、清场、写状态。所以在收编前，**盒上跑得到底是哪份二进制**
+完全没人管 —— 全靠手工 scp，谁记得推哪份就推哪份。
+
+收编前实测的现场（同一天、同一句命令）：
+
+| | 121 | 123 |
+|---|---|---|
+| `/opt/player/play.sh` | `3a31c136…` = `hevcdec/play.sh`（75KB） | `3e0cc167…` = `desktop/deploy/play.sh`（100KB） |
+| 差异 | 1124 行 diff（`drm_sweep`、`AVMODE=auto` 只在 121 那份） | `drm_yield_kick`、`dl_fetch`/`net_cap_mbps` 只在 123 那份 |
+| 播放器二进制 | `/root` + `/opt/drm` 两份真身 | 同上，另有 6 个 `.bak-*`（25MB） |
+
+也就是说 4K 的修补（AVMODE=auto 零拷贝、drm_sweep、降频按 AVDEC 判）当时是
+打在 `hevcdec/play.sh` 上的，而部署清单推的是 `desktop/deploy/play.sh`：
+**同一个功能在两台机器上是两套代码，谁修好谁坏看运气**。
+
+收法：
+
+- `desktop/deploy/play.sh` 是唯一源（它本来就有全套：侧挂字幕、AVMODE、
+  降频按 `HW_DEC`/`AVDEC` 判、`drm_yield_kick`）。把只在 `hevcdec` 那份的
+  `drm_sweep`（扫 `/proc/*/fd` 找真握着 `/dev/dri/card0` 的野进程）并进来，
+  `cleanup_old` 里跟在 `kill_players` 后面调用。
+- `hevcdec/play.sh` 收编成 677B 的 `exec` 空壳，老命令还能跑，逻辑一行不许再写。
+- `tools/deploy-opt.sh` 新增 `ensure_player()`：和 `ensure_grabplane` 同款
+  「源码比产物新才 `make CROSS=1` 重编」，推 `/opt/drm/v4l2hevc-aarch64`，
+  然后把 `/root/v4l2hevc-aarch64` 做成软链 —— 一个文件只有一个真身。
+  盒上那份与真身逐字节不同时不动它（留给人看，不静默覆盖）。
+- `verify` 增加播放器一栏：缺了直接判异常（`play.sh` 找不到 BIN = 起播即失败），
+  `/root` 与 `/opt/drm` 不一致会显式提示「脚本探测顺序决定跑哪份」。
+- 两个盒子上的 `.bak-*` 全清（用户口径：讨厌备份，git 里都有）。
+
+收编后：两盒 `/opt/player/play.sh` 都是 `b599e7f2…`，
+播放器都是 `aa655aa61457a445b83f94f05a0bbc31`，`/root/v4l2hevc-aarch64`
+是软链。以后 `tools/deploy-opt.sh --host root@192.168.1.121|123` 一条命令
+把壳和本体一起对齐。

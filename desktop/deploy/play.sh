@@ -2,8 +2,10 @@
 # play.sh — 一条命令把电影放上屏（X96Max / meson-vdec 硬解 + GLES3 出图）
 #
 # 部署位置：盒上 /opt/player/play.sh，由 tools/deploy-opt.sh 推送。
-# 这里是可写源；hevcdec/play.sh 是只读区里的历史副本（构建参考），两者
-# 已分叉（BIN 探测、kmsflip 注释改走 /opt/drm）。要改逻辑改这份。
+# **这是唯一源**。hevcdec/play.sh 已经收编成一个 exec 空壳（以前它是只读区里
+# 的历史副本，结果 4K 的修补全打在那边：AVMODE=auto / drm_sweep / 降频按
+# AVDEC 判，两盒于是跑着两份不同的 play.sh）。要改逻辑只改这份，改完
+# `tools/deploy-opt.sh --host root@192.168.1.121|123` 推下去，两盒一致。
 #
 #   ./play.sh 片子.mkv                    # 从头放，前台，Ctrl-C 停
 #   ./play.sh 片子.mkv 600                # 从第 600 秒放
@@ -654,6 +656,47 @@ kill_players() {
 	return 0
 }
 
+# 扫 /proc/*/fd 找**真的握着 /dev/dri/card0** 的进程，认识的（桌面/播放器/
+# 浏览器 KMS 壳）收掉，不认识的只报一声不动。kill_players 只看 comm，管不到
+# 「main.lua 挂了但还握着 master」「weston/cage 残留」这类 —— 那个状态就是
+# 一帧不上屏、日志里一个错都没有。DRM_SWEEP=0 可关。
+drm_sweep() {
+	[ "${DRM_SWEEP:-1}" = 0 ] && return 0
+	_mine=$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ')
+	for _f in /proc/[0-9]*/fd/*; do
+		[ "$(readlink "$_f" 2>/dev/null)" = /dev/dri/card0 ] || continue
+		_p=${_f#/proc/}; _p=${_p%%/*}
+		[ "$_p" = "$$" ] && continue
+		_c=$(tr -d '\000' < "/proc/$_p/cmdline" 2>/dev/null | tr '\000' ' ')
+		_pg=$(ps -o pgid= -p "$_p" 2>/dev/null | tr -d ' ')
+		[ -n "$_mine" ] && [ "$_pg" = "$_mine" ] && continue   # 自己这条管道
+		case "$_c" in
+		*main.lua*|*desktop*|*luajit*|*v4l2hevc*|*mpv*|*SDL*|*weston*|*cage*|*Xorg*)
+			say "回收占着 card0 的野进程 $_p（${_c% }）"
+			kill -TERM "$_p" 2>/dev/null
+			;;
+		*)
+			say "注意：$_p（${_c% }）握着 card0，不是认识的桌面/播放器，不动"
+			;;
+		esac
+	done
+	sleep 0.4
+	for _f in /proc/[0-9]*/fd/*; do
+		[ "$(readlink "$_f" 2>/dev/null)" = /dev/dri/card0 ] || continue
+		_p=${_f#/proc/}; _p=${_p%%/*}
+		[ "$_p" = "$$" ] && continue
+		_c=$(tr -d '\000' < "/proc/$_p/cmdline" 2>/dev/null | tr '\000' ' ')
+		case "$_c" in
+		*main.lua*|*desktop*|*luajit*|*v4l2hevc*|*mpv*|*SDL*|*weston*|*cage*|*Xorg*)
+			say "  还在，kill -KILL $_p"
+			kill -KILL "$_p" 2>/dev/null
+			;;
+		esac
+	done
+	sleep 0.2
+	return 0
+}
+
 # 字幕抽后台那条 ffmpeg 的进程号。它必须跟着播放器一起死：按 http 顺序流
 # 拉整片（4K 一集 5G+）会吃满百兆口，残留一条就够把正在播的那条拖卡。
 SUBPIDF=/tmp/play.sub.pid
@@ -687,6 +730,7 @@ cleanup_old() {
 	# "v4l2hevc-aarch"（真实 comm 是 "v4l2hevc-aarch6"），一条都匹配不上 ——
 	# 旧实例于是继续抢 DRM master（新起的黑屏）也继续往 fifo 里灌 PCM。
 	kill_players
+	drm_sweep           # systemd 管不到的野进程照样握着 card0，不清就是一帧不上屏
 	pkill -9 -f 'ffmpeg .*-f hevc' 2>/dev/null
 	pkill -9 -f 'ffmpeg .*-f h264' 2>/dev/null
 	# 音频那条独立 ffmpeg（-vn -f s16le）：它是 setsid 起来的一级孤儿，
