@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 
 #include <ass/ass.h>
+#include <fontconfig/fontconfig.h>
 
 #include <ctype.h>
 
@@ -156,20 +157,195 @@ static void look_library_overrides(void)
 	ass_set_style_overrides(g_lib, list);
 }
 
-/* 样式表：只换字体名，其余（字号/颜色/描边/阴影/对齐）一律用片源的 */
+/* ── 缺字体替换 ────────────────────────────────────────────────────
+ * 片源点名的字体（微软雅黑、黑体、方正准圆…）盒子上没有时，libass 交给
+ * fontconfig 模糊匹配，实测 121 上「微软雅黑」被匹配成 Noto Sans CJK
+ * （黑体），字幕组排的楷体观感就没了 —— ass_set_fonts 的默认族在这里
+ * 不管用，只有「精确名不存在」才会用到它。所以自己判一次：名字在
+ * fontconfig 里找不到精确族名，就换成仓耳今楷02（SUB_FONT 可覆盖）。
+ *
+ * 只管中文字体名（含非 ASCII 字节，或下面那张西文拼写的常见中文名表）；
+ * Arial / Helvetica / Times 这类纯西文名不动，让 fontconfig 挑 DejaVu/
+ * Noto，英文行不会跟着变成楷体。
+ * SUB_FONT_FIX=0 可以整体关掉（调试/片源自带内嵌字体时用）。
+ */
+static const char *const cn_latin_names[] = {
+	"Microsoft YaHei", "Microsoft YaHei UI", "Microsoft JhengHei",
+	"SimHei", "SimSun", "NSimSun", "FangSong", "KaiTi", "STKaiti",
+	"STHeiti", "STSong", "MS Gothic", "MS Mincho", "Meiryo",
+	"Yu Gothic", "Yu Mincho", "Malgun Gothic", "MingLiU", "PMingLiU",
+	NULL
+};
+
+struct fam_cache {
+	char name[64];
+	int exists;
+};
+
+static struct fam_cache fam_tab[64];
+static int fam_n;
+
+/* fontconfig 里有没有叫这个名字的字体（精确族名，不看它模糊匹配到谁） */
+static int fam_exists(const char *name)
+{
+	FcPattern *pat, *m;
+	FcResult res;
+	FcChar8 *fam;
+	int i, ok = 0;
+
+	for (i = 0; i < fam_n; i++)
+		if (!strcmp(fam_tab[i].name, name))
+			return fam_tab[i].exists;
+
+	pat = FcPatternCreate();
+	if (pat) {
+		FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)name);
+		FcConfigSubstitute(NULL, pat, FcMatchPattern);
+		FcDefaultSubstitute(pat);
+		m = FcFontMatch(NULL, pat, &res);
+		if (m) {
+			/* 匹配结果的族名链里只要有一个和请求同名，就算装了：
+			 * fontconfig 会把回退族（sans-serif 等）挂在后面。 */
+			for (i = 0; FcPatternGetString(m, FC_FAMILY, i, &fam) == FcResultMatch; i++)
+				if (fam && !strcasecmp((const char *)fam, name)) {
+					ok = 1;
+					break;
+				}
+			FcPatternDestroy(m);
+		}
+		FcPatternDestroy(pat);
+	}
+	if (!ok && getenv("SUB_DEBUG"))
+		fprintf(stderr, "SUB: 缺字体 %s -> %s\n", name, look_font());
+	if (fam_n < (int)(sizeof fam_tab / sizeof fam_tab[0])) {
+		snprintf(fam_tab[fam_n].name, sizeof fam_tab[0].name, "%s", name);
+		fam_tab[fam_n].exists = ok;
+		fam_n++;
+	}
+	return ok;
+}
+
+/* 这个名字该不该换成仓耳 */
+static int need_sub(const char *name)
+{
+	const char *fix;
+	int i, cjk = 0;
+
+	if (!name || !*name)
+		return 0;
+	fix = getenv("SUB_FONT_FIX");
+	if (fix && *fix == '0')
+		return 0;
+	if (!strcmp(name, look_font()))
+		return 0;
+	for (i = 0; name[i]; i++)
+		if ((unsigned char)name[i] >= 0x80) {
+			cjk = 1;
+			break;
+		}
+	if (!cjk) {
+		for (i = 0; cn_latin_names[i]; i++)
+			if (!strcasecmp(name, cn_latin_names[i])) {
+				cjk = 1;
+				break;
+			}
+		if (!cjk)
+			return 0;	/* 纯西文名：交给 fontconfig */
+	}
+	return !fam_exists(name);
+}
+
+/* 行内标签 \fn<字体名>：字幕组常在单行里换字体，样式表管不到，得改正文 */
+static char *inline_fix(const char *s)
+{
+	size_t cap = strlen(s) + 64, len = 0;
+	char *o = malloc(cap);
+	const char *p = s;
+
+	if (!o)
+		return NULL;
+#define PUTB(c) do {						\
+		if (len + 1 >= cap) {				\
+			char *np = realloc(o, cap *= 2);	\
+			if (!np) { free(o); return NULL; }	\
+			o = np;					\
+		}						\
+		o[len++] = (char)(c);				\
+	} while (0)
+	while (*p) {
+		if (p[0] == '\\' && p[1] == 'f' && p[2] == 'n') {
+			const char *b = p + 3, *e = b;
+			char name[64];
+			size_t n;
+
+			while (*e && *e != '\\' && *e != '}')
+				e++;
+			n = (size_t)(e - b);
+			if (n >= sizeof name)
+				n = sizeof name - 1;
+			memcpy(name, b, n);
+			name[n] = 0;
+			while (n && name[n - 1] == ' ')
+				name[--n] = 0;
+			PUTB('\\'); PUTB('f'); PUTB('n');
+			if (need_sub(name)) {
+				const char *fn = look_font();
+
+				while (*fn)
+					PUTB(*fn++);
+			} else {
+				size_t k;
+
+				for (k = 0; k < n; k++)
+					PUTB(name[k]);
+			}
+			p = e;
+			continue;
+		}
+		PUTB(*p++);
+	}
+#undef PUTB
+	o[len] = 0;
+	return o;
+}
+
+static void fix_inline_fonts(ASS_Track *t)
+{
+	int i;
+
+	for (i = 0; i < t->n_events; i++) {
+		ASS_Event *ev = &t->events[i];
+		char *n;
+
+		if (!ev->Text || !strstr(ev->Text, "\\fn"))
+			continue;
+		n = inline_fix(ev->Text);
+		if (!n)
+			continue;
+		free(ev->Text);
+		ev->Text = n;
+	}
+}
+
+/* 样式表/行内：SUB_LOOK=1 一律换仓耳；否则只把「盒上没有的中文字体」换掉，
+ * 其余（字号/颜色/描边/阴影/对齐/双语分行）全听片源的 */
 static void look_track(ASS_Track *t)
 {
 	int i;
 
-	if (!t || !look_on())
+	if (!t)
 		return;
-	ass_process_force_style(t);
+	if (look_on())
+		ass_process_force_style(t);
 	for (i = 0; i < t->n_styles; i++) {
 		ASS_Style *st = &t->styles[i];
 
+		if (!look_on() && !need_sub(st->FontName))
+			continue;
 		free(st->FontName);
 		st->FontName = strdup(look_font());
 	}
+	fix_inline_fonts(t);
 }
 
 int sub_open(const char *path, int sw, int sh, double scale)

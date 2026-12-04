@@ -31,10 +31,9 @@ CROSSLIB := crosslib
 GL_LIBS  := $(CROSSLIB)/libEGL.so.1 $(CROSSLIB)/libGLESv2.so.2 $(CROSSLIB)/libgbm.so.1 \
             $(CROSSLIB)/libdrm.so.2 $(CROSSLIB)/libGLdispatch.so.0 $(CROSSLIB)/libexpat.so.1
 
-# 字幕：libass（盒子自带的 libass.so.9 + fontconfig，跨板链接用）
-# 只放 libass 本身：它依赖的 fontconfig/harfbuzz/freetype/fribidi 盒上都有，
-# 链接期靠 --allow-shlib-undefined 放行，运行期由 /lib 解析。
-SUB_LIB  := $(CROSSLIB)/libass.so.9
+# 字幕：libass（盒子自带的 libass.so.9）+ fontconfig（缺中文字体替换要精确族名
+# 查询，盒子 /lib/aarch64-linux-gnu/libfontconfig.so.1 也拷进 crosslib 链接）
+SUB_LIB  := $(CROSSLIB)/libass.so.9 $(CROSSLIB)/libfontconfig.so.1
 
 GL_CFLAGS := -O2 -Wall -Wformat
 
@@ -69,7 +68,7 @@ $(BIN): $(PLAY_SRC) glout.c avdec.c $(PLAY_HDR) avdec.h $(GL_LIBS) $(SUB_LIB) $(
 	  -pthread $(AV_CFLAGS) -o $@ \
 	  $(PLAY_SRC) glout.c avdec.c \
 	  -idirafter /usr/include -idirafter /usr/include/libdrm -lm $(GL_LIBS) \
-	  -L$(CROSSLIB) -l:libass.so.9 -Wl,--allow-shlib-undefined \
+	  -L$(CROSSLIB) -l:libass.so.9 -l:libfontconfig.so.1 -Wl,--allow-shlib-undefined \
 	  $(AV_LIBS) $(FFBUILD)/sysroot/lib/libz.a $(FFBUILD)/sysroot/lib/libdrm.a -lpthread -lm
 endif
 
@@ -209,10 +208,19 @@ $(PCTL_SO): pctl_ffi.c
 
 
 clean:
-	rm -f $(PROBE_BIN)  v4l2hevc v4l2hevc-aarch64 v4l2hevc-drm v4l2hevc-drm-aarch64 \
+	rm -f $(PROBE_BIN) subselftest subselftest-aarch64  v4l2hevc v4l2hevc-aarch64 v4l2hevc-drm v4l2hevc-drm-aarch64 \
 	      v4l2hevc-gl-aarch64 glout glout-aarch64 *.yuv \
 	      glselftest glselftest-aarch64 \
 	      aout aout-aarch64 aoutctl aoutctl-aarch64 aoutprobe-aarch64 \
 	      mpvctl mpvctl-aarch64 rcinputd rcinputd-aarch64 \
 	      vout.o vout-aarch64.o voutprobe voutprobe-aarch64 modetest raptest autest hdr-selftest hcvisual osdtest osd.ppm \
 	      libpctl.so libpctl-aarch64.so
+
+# 字幕离线自检：把 sub.c 渲的一帧烘成 PPM（黑底+字），验缺字体替换/SUB_FONT
+SUBST_BIN := subselftest$(if $(filter 1,$(CROSS)),-aarch64,)
+
+subselftest: $(SUBST_BIN)
+
+$(SUBST_BIN): sub-selftest.c sub.c sub.h $(SUB_LIB)
+	$(CC) $(GL_CFLAGS) -o $@ sub-selftest.c sub.c -L$(CROSSLIB) \
+	  -l:libass.so.9 -l:libfontconfig.so.1 -Wl,--allow-shlib-undefined
