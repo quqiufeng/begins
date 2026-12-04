@@ -4250,6 +4250,13 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 	int fdy, fdc;
 	unsigned char *py, *pc, *ty, *tc;
 	double t0;
+	/* 绝对墙钟起点，只种一次，之后永不动。t0 会被 seek/落后重新锚定，
+	 * 拿它跟音频比只能看出"配速有没有跟上"，看不出"视频时间轴本身跟
+	 * 真实时间有没有偏差"——后者才是 RAWSYNC 的 d 一路漂下去的两大嫌疑
+	 * 之一（另一个是声卡时钟慢）。wall 值一问就分得开：
+	 *   wall ≈ frame_pos      视频按真实时间走 → d 的漂移是音频时钟慢
+	 *   wall < frame_pos      视频比真实时间快 → g_raw_fps 对不上片源 */
+	double tw0;
 	/* 暂停起点（0=没在暂停）。RAW 这条路的时间轴是纯墙钟 t0 + n/fps，
 	 * 暂停期间墙钟照走、n 不动 —— 不把暂停时长补回 t0，恢复后 due 就
 	 * 永久落在 now 后面，每帧都"落后"，一路被丢光：音频照走，画面冻死
@@ -4363,6 +4370,7 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 	pctl_set_sources(raw_pos_ms, raw_au);
 
 	t0 = now_s();
+	tw0 = t0;
 	t_pause0 = 0;
 	for (;;) {
 		double due, now;
@@ -4500,11 +4508,12 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 				if (sync_ms0 < 0) sync_ms0 = ams;
 				printf("RAWSYNC n=%lu audio_ms=%ld frame_pos=%.2f "
 				       "audio_pos=%.2f d=%+ldms drop=%ld "
-				       "读=%.1fms 上屏=%.1fms\n",
+				       "读=%.1fms 上屏=%.1fms wall=%.2f\n",
 				       n, ams, (double)n / g_raw_fps,
 				       (double)(ams - sync_ms0) / 1000.0,
 				       (ams - sync_ms0) - (long)(n * 1000.0 / g_raw_fps),
-				       dropped, t_read * 1000.0 / 24, t_rend * 1000.0 / 24);
+				       dropped, t_read * 1000.0 / 24, t_rend * 1000.0 / 24,
+				       now_s() - tw0);
 				t_read = t_rend = 0;
 				fflush(stdout);
 			}
