@@ -89,6 +89,15 @@ static int           g_underruns_recovered;
 static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  cv = PTHREAD_COND_INITIALIZER;
 
+/* 排障开关：AOUT_DBG=1 才吐线程/水位日志（无声问题靠它定位，平时别刷） */
+static int aout_dbg(void)
+{
+	static int v = -1;
+
+	if (v < 0) v = getenv("AOUT_DBG") && *getenv("AOUT_DBG") != '0';
+	return v;
+}
+
 static double now_s(void)
 {
 	struct timespec ts;
@@ -566,6 +575,9 @@ static int ring_init(void)
 static void *read_thread(void *arg)
 {
 	(void)arg;
+	pthread_setname_np(pthread_self(), "aout-read");
+	if (aout_dbg())
+		fprintf(stderr, "aout-read: 线程启动 fd=%d\n", g_in_fd);
 	while (!g_quit && !g_in_eof) {
 		size_t space, cont;
 
@@ -650,10 +662,29 @@ static void *play_thread(void *arg)
 
 	(void)arg;
 	if (!buf) die("malloc");
+	pthread_setname_np(pthread_self(), "aout-play");
+	if (aout_dbg())
+		fprintf(stderr, "aout-play: 线程启动 chunk=%u chunk_bytes=%zu pcmfd=%d ring_cap=%zu\n",
+			chunk, chunk_bytes, pcmfd, g_ring_cap);
 
 	while (!g_quit) {
 		unsigned int frames;
 		int eof;
+		{
+			static double dbg_t;
+			double nt = now_s();
+
+			if (dbg_t == 0) dbg_t = nt;
+			if (aout_dbg() && nt - dbg_t >= 2.0) {
+				dbg_t = nt;
+				pthread_mutex_lock(&rlk);
+				fprintf(stderr, "aout-play: ring=%zu/%zu drop=%d paused=%d "
+					"pcmfd=%d written=%ld\n",
+					g_ring_used, g_ring_cap, g_drop_req,
+					g_paused, pcmfd, g_written);
+				pthread_mutex_unlock(&rlk);
+			}
+		}
 
 		/* seek：闸门放下、ring 已清空后由这里动手 —— DROP 必须在写线程
 		 * 里做，别在别人的线程上跟 writei 抢同一个 pcm。 */

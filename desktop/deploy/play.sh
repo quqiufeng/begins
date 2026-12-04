@@ -1199,7 +1199,14 @@ do_play() {
 				-show_entries stream=index,codec_name \
 				-of csv=p=0 "$SRC" 2>/dev/null)
 			case "$_a" in
-			"") ;;
+			"")
+				# 探测为空=失败（WebDAV 抖动、401、超时），不是"没音轨"。
+				# 之前这里当成无音轨：fifo 建都不建，播放器 aout 退回默认
+				# /tmp/play.afifo 打不开 → 整片静音，日志只剩一行"打不开"。
+				# 有音轨的片子被探测抖动判成静音，才是"现在播放没声音"的真凶。
+				_ha=1
+				say "音轨探测失败，按有音轨处理（出声优先）"
+				;;
 			*) _ha=1; _ac=${_a#*,} ;;   # "1,aac" -> aac
 			esac
 		else
@@ -1499,7 +1506,10 @@ fi >>"$LOG" 2>&1'
 	# RAW 链路（RAWMODE=1）：视频解码在脚本这条 ffmpeg 里，播放器没有 SPAWN
 	# 模板、也就不 fork 音频那条（AUDIO_SPAWN 只在 g_spawn_mode 分支里读）。
 	# 结果就是 aout 起来了却没人写 fifo → 全程无声。所以这里脚本自己起。
-	if [ "${RAWMODE:-0}" = 1 ] && [ -n "${AUDIO_SPAWN:-}" ]; then
+	# AVMODE（4K 进程内解）同样走这条 pipe 链：播放器只上屏、不 fork 音频
+	# （没有 SPAWN 环境变量 → g_spawn_mode=0），音频只能由脚本起。漏了它
+	# 就是 aout 空空等 fifo —— 4K 全程无声。
+	if { [ "${RAWMODE:-0}" = 1 ] || [ "${AVMODE:-0}" = 1 ]; } && [ -n "${AUDIO_SPAWN:-}" ]; then
 		# URL 里有 `$$`（WebDAV 密码），绝不能让 URL 文本参与 sh -c 的
 		# 二次解析：实测被展开成 PID → 401 Unauthorized。所以把命令拆成
 		# 「-i 之前」「URL」「URL 之后」三段，URL 只经 $ASRC 变量传进去。
