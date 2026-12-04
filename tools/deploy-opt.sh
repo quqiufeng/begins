@@ -53,6 +53,13 @@ tools/chrome3/browser-nav.js                    /opt/desktop/deploy/browser-nav.
 tools/chrome3/navinject.lua                     /opt/desktop/deploy/navinject.lua                 755
 tools/cdp/cdp_do.lua                            /opt/desktop/deploy/cdp_do.lua                    644
 tools/cdp/cdplib.lua                            /opt/desktop/deploy/cdplib.lua                    644
+# systemd 单元：新盒子第一次部署时 /etc/systemd/system 里一个都没有，
+# 光推 /opt 下的脚本是起不来的（桌面/鼠标守护/wx 检测全靠它们）。
+# 到这里只落文件；要不要 enable/restart 由 deploy 末尾的 ensure_units 决定。
+desktop/deploy/desktop.service                  /etc/systemd/system/desktop.service                644
+desktop/deploy/vmoused.service                  /etc/systemd/system/vmoused.service                644
+desktop/deploy/wx-detect.service                /etc/systemd/system/wx-detect.service              644
+desktop/deploy/display-adapt.service            /etc/systemd/system/display-adapt.service          644
 
 desktop/config.lua                              /opt/desktop/config.lua                           644
 desktop/main.lua                                /opt/desktop/main.lua                             644
@@ -115,8 +122,13 @@ deploy() {
 			printf '  待推  %s  (%s -> %s)\n' "$dst" "${rmd5:-无}" "$lmd5"
 			continue
 		fi
-		if scp -q "$ROOT/$src" "$HOST:$dst.new" &&
-			ssh -n "$HOST" "chmod $perm $dst.new && mv -f $dst.new $dst"; then
+		# 远端目录可能整个不存在（新盒子第一次部署：/opt/player、/opt/desktop/deploy
+		# 都是空的）。scp 不会帮你建目录，会报 "dest open ...: No such file or
+		# directory"，所以每个文件落盘前先 mkdir -p 一次；-q 之外再加一次是
+		# 免得每条都建连 —— 用一次远端 sh 把目录和 chmod/mv 一起做完。
+		if ssh -n "$HOST" "mkdir -p \$(dirname $dst)" && \
+			scp -q "$ROOT/$src" "$HOST:$dst.tmp" &&
+			ssh -n "$HOST" "chmod $perm $dst.tmp && mv -f $dst.tmp $dst"; then
 			printf '  更新  %s  (%s -> %s)\n' "$dst" "${rmd5:-无}" "$lmd5"
 			CHANGED=$((CHANGED + 1))
 		else
@@ -125,30 +137,81 @@ deploy() {
 	done < "$LIST"
 	rm -f "$LIST" "$RMAP"
 	echo "  变更 $CHANGED 个文件"
+	[ "$MODE" = deploy ] && ensure_units
+}
+
+# 单元落地后收尾：改了文件必须 daemon-reload 才生效，新盒子还得 enable 才不会
+# 重启就没了。desktop.service 只 enable 不 start —— 它正在跑当前会话，重启会把
+# 用户桌面掀掉；其余三个守护进程（鼠标/微信检测/分辨率适配）没跑就直接拉起来。
+ensure_units() {
+	units=""
+	for u in desktop vmoused wx-detect display-adapt; do
+		ssh -n "$HOST" "[ -e /etc/systemd/system/$u.service ]" && units="$units $u"
+	done
+	[ -n "$units" ] || return 0
+	ssh -n "$HOST" "systemctl daemon-reload; systemctl enable $units 2>/dev/null >/dev/null
+		for u in $units; do
+			[ \"\$u\" = desktop ] && continue
+			systemctl is-active \"\$u\" >/dev/null 2>&1 || systemctl start \"\$u\" 2>/dev/null
+		done
+		echo 单元已加载:$(echo $units | tr ' ' ',')"
 }
 
 verify() {
 	echo "== 校验 $HOST =="
 	bad=0
 	# 1) lua 语法
-	err=$(ssh -n "$HOST" 'for f in /opt/desktop/*.lua /opt/desktop/deploy/*.lua \
-		/opt/desktop/core/*.lua /opt/desktop/ui/*.lua /opt/desktop/util/*.lua \
-		/opt/desktop/ffi/*.lua /opt/desktop/bin/*.lua /opt/player/*.lua \
-		$(find /opt/keybord -name "*.lua"); do
-		luajit -bl "$f" /dev/null >/dev/null 2>&1 || echo "$f"; done')
+	# 用 loadfile 而不是 luajit -bl：-bl 走 jit.bc 模块，盒上那份自编译 luajit
+	# 没装 jit.* 时会统一报 "unknown luaJIT command or jit.* modules not
+	# installed"，于是每个文件都被当成语法错（整段假警报）。loadfile 只过解析器。
+	# 文件名走环境变量传，不能当 luajit 的位置参数 —— 那样会把文件直接执行掉。
+	err=$(ssh "$HOST" 'LU=
+	for c in /opt/reader/bin/luajit luajit; do
+		command -v "$c" >/dev/null 2>&1 && { LU=$c; break; }
+	done
+	if [ -z "$LU" ]; then echo "--找不到 luajit"; exit 0; fi
+	for f in /opt/desktop/*.lua /opt/desktop/deploy/*.lua /opt/desktop/core/*.lua \
+		/opt/desktop/ui/*.lua /opt/desktop/util/*.lua /opt/desktop/ffi/*.lua \
+		/opt/desktop/bin/*.lua /opt/player/*.lua $(find /opt/keybord -name "*.lua" 2>/dev/null); do
+		[ -f "$f" ] || continue
+		LUCHK="$f" "$LU" -e "local _,e=loadfile(os.getenv(\"LUCHK\")) if e then io.stderr:write(e) os.exit(1) end" 2>/dev/null || echo "$f"
+	done')
 	if [ -n "$err" ]; then
 		printf '  语法错 %s\n' $err; bad=$((bad + 1))
 	fi
 	[ $bad -eq 0 ] && echo "  lua 语法 全部通过"
-	# 2) 服务
-	for s in desktop vmoused keybd wx-detect asrd ttsd ocrd; do
-		st=$(ssh -n "$HOST" "systemctl is-active $s.service 2>/dev/null")
-		printf '  %-12s %s\n' "$s" "${st:-unknown}"
-		[ "$st" = active ] || bad=$((bad + 1))
+	# 2) 服务 + 3) 套接字
+	# 只查「这台机器上确实装了 unit」的服务：asrd/ttsd/ocrd 这些语音/OCR 守护
+	# 仓库里没有实现，一直是 123 上手工装的，新盒子没有很正常 —— 硬查就是误报。
+	# 另外三种 inactive 也不算异常，它们本来就不会长期 active：
+	#   oneshot  跑完就退（display-adapt 由 timer 触发）
+	#   条件未满足 ConditionPathExists 不成立（wx-detect 要等微信登录过）
+	#   没装 unit
+	# 真算异常的只有 failed，以及想常驻却起不来的 simple/notify 服务。
+	for s in desktop vmoused keybd wx-detect display-adapt asrd ttsd ocrd; do
+		# is-active 不加 --quiet 会把 inactive/failed 打到 stdout，跟兜底词叠成两行
+		st=$(ssh -n "$HOST" "
+			if ! systemctl list-unit-files $s.service --no-legend 2>/dev/null | grep -q .; then
+				echo 未安装; exit 0
+			fi
+			if systemctl is-failed --quiet $s.service; then echo failed; exit 0; fi
+			if systemctl is-active --quiet $s.service; then echo active; exit 0; fi
+			set -- \$(systemctl show $s.service -p Type -p ConditionResult)
+			case \"\$1\$2\" in
+			*oneshot*) echo 'oneshot(跑完即退)' ;;
+			*ConditionResult=no*) echo '条件未满足' ;;
+			*) echo 未启用 ;;
+			esac")
+		printf '  %-14s %s\n' "$s" "$st"
+		case "$st" in
+		active|未安装|oneshot*|条件*) ;;
+		*) bad=$((bad + 1)) ;;
+		esac
 	done
-	# 3) 套接字
 	for s in /run/asrd.sock /run/ttsd.sock /run/ocrd.sock; do
-		ssh -n "$HOST" "[ -S $s ]" || { echo "  缺 socket $s"; bad=$((bad + 1)); }
+		unit=/etc/systemd/system/$(basename "$s" .sock)d.service
+		ssh -n "$HOST" "[ -S $s ] || [ ! -e $unit ]" ||
+			{ echo "  缺 socket $s（$unit 已安装却没起 socket）"; bad=$((bad + 1)); }
 	done
 	# 4) 播放器 ↔ play.sh 的发布约定（pctl.c: PLAY_SH_CANON）
 	#    pctl 里首选 /opt/player/play.sh，所以清单必须真的落在那儿、且可执行；

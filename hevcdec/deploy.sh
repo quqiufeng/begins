@@ -40,7 +40,10 @@ DESK_ITEMS="assets config.lua core ffi main.lua tools ui util"
 # 落点 /opt/keybord，由 keybd.service 常驻；它就是遥控器的最终实现，
 # 老的 rcinputd 只在 keybd 没接管时才拉（见 3) 里的判断）。
 KEYBORD_D="$DIR/../keybord"
-KEYB_ITEMS="act.lua config.lua evdev.lua explore.lua keybd.lua keynames.lua pctl.lua sock.lua apps keys maps tools"
+# proc.lua 曾经漏在这张表外面：仓库有、盒上没，推完 keybd.lua:35 的
+# require("proc") 立刻 "module 'proc' not found" → systemd 无限重启、
+# 全盘按键失灵。加模块时对着 keybord/*.lua 核一遍这张表。
+KEYB_ITEMS="act.lua config.lua evdev.lua explore.lua keybd.lua keynames.lua pctl.lua proc.lua sock.lua apps keys maps tools"
 PCTL_SO="$DIR/libpctl-aarch64.so"
 
 PLAY=0; SRC=; SS=0; BUILD=1; DESK=1; KEYB=1; COG=1; CDP=1
@@ -176,6 +179,13 @@ fi
 # keybord 接管后 rcinputd 就是多余的那一份：两个守护抢同一批 evdev，
 # 谁先抓谁赢（keybd 抓不到就完全没按键）。所以 keybd.service 已启用时
 # 干脆不拉 rcinputd；要回退成老链路就 systemctl disable keybd。
+# play.sh 找播放器的顺序是 /opt/drm → /tmp → 自己旁边（见 play.sh:33），
+# 而这里一直只推到 /root —— 新盒子（如 121）上 /opt/drm 里没这份文件，
+# play.sh 拿起播就报「播放器缺失」，其实二进制就在 /root。放一份到首选路径。
+mkdir -p /opt/drm
+cp -f /root/v4l2hevc-aarch64 /opt/drm/v4l2hevc-aarch64 2>/dev/null &&
+	chmod 755 /opt/drm/v4l2hevc-aarch64 &&
+	echo "播放器 → /opt/drm/v4l2hevc-aarch64"
 if systemctl is-enabled keybd.service >/dev/null 2>&1; then
 	echo "遥控器由 keybd.service 接管 → 不拉 rcinputd"
 	# || true 是必须的：pkill 没匹配到人（已经退了）返回 1，会把整段 ssh
