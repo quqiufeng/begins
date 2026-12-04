@@ -173,6 +173,7 @@ deploy() {
 	rm -f "$LIST" "$RMAP"
 	echo "  变更 $CHANGED 个文件"
 	ensure_grabplane
+	ensure_player
 	[ "$MODE" = deploy ] && [ "$BOOT" = 0 ] && ensure_units
 }
 
@@ -214,6 +215,55 @@ ensure_grabplane() {
 	else
 		echo "  失败  /opt/drm/grabplane-aarch64"
 		FAILED=$((FAILED + 1))
+	fi
+}
+
+# 播放器本体 —— play.sh 只是个壳，真正解码上屏的是这份 aarch64 ELF。以前它
+# 从来不进清单，全靠手工 scp 落 /root 或 /opt/drm：于是同一台盒子上两份各自
+# 漂移（/root 是新的、/opt/drm 是旧的，而 play.sh 挑哪个看的是脚本里的探测
+# 顺序），121 就吃过这个亏。现在和 grabplane 一样「源码比产物新才重编」，
+# 推完把 /root 上的软链到 /opt/drm，一个文件只有一个真身。
+PLAY_SRC=hevcdec
+PLAY_BIN=hevcdec/v4l2hevc-aarch64
+PLAY_DST=/opt/drm/v4l2hevc-aarch64
+ensure_player() {
+	[ -f "$ROOT/$PLAY_SRC/Makefile" ] || return 0
+	if [ ! -x "$ROOT/$PLAY_BIN" ] || \
+	   [ -n "$(find "$ROOT/$PLAY_SRC" -maxdepth 2 \( -name '*.c' -o -name '*.h' \) \
+	         -newer "$ROOT/$PLAY_BIN" -print -quit 2>/dev/null)" ]; then
+		if ! command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+			echo "  跳过播放器（本机没有 aarch64-linux-gnu-gcc，盒上那份不动）"
+			return 0
+		fi
+		if ! make -C "$ROOT/$PLAY_SRC" CROSS=1 >/tmp/deploy-player-build.log 2>&1; then
+			echo "  失败 播放器编译（见 /tmp/deploy-player-build.log）"
+			FAILED=$((FAILED + 1))
+			return 1
+		fi
+		echo "  编译 $PLAY_BIN（$(wc -c < "$ROOT/$PLAY_BIN") B）"
+	fi
+	lmd5=$(md5sum "$ROOT/$PLAY_BIN" | cut -d' ' -f1)
+	rmd5=$(ssh -n "$HOST" "md5sum $PLAY_DST 2>/dev/null" | cut -d' ' -f1)
+	if [ "$lmd5" != "$rmd5" ]; then
+		if [ "$MODE" = check ]; then
+			echo "  待推  $PLAY_DST  (${rmd5:-无} -> $lmd5)"
+		elif ssh -n "$HOST" "mkdir -p /opt/drm" &&
+			scp -q "$ROOT/$PLAY_BIN" "$HOST:$PLAY_DST.tmp" &&
+			ssh -n "$HOST" "chmod 755 $PLAY_DST.tmp && mv -f $PLAY_DST.tmp $PLAY_DST"; then
+			echo "  更新  $PLAY_DST  (${rmd5:-无} -> $lmd5)"
+			CHANGED=$((CHANGED + 1))
+		else
+			echo "  失败  $PLAY_DST"
+			FAILED=$((FAILED + 1))
+		fi
+	else
+		echo "  一致  $PLAY_DST"
+	fi
+	# /root 那份收编成软链：play.sh 只认一个真身，谁都不会再拿到旧二进制。
+	# 只有当它不存在、是软链、或与真身逐字节相同时才动 —— 盒上真有人手放过
+	# 一份不同的，就留给人看，别静默覆盖。
+	if [ "$MODE" != check ]; then
+		ssh -n "$HOST" "if [ -e /root/v4l2hevc-aarch64 ] && [ ! -L /root/v4l2hevc-aarch64 ] && [ \"\$(md5sum /root/v4l2hevc-aarch64 | cut -d' ' -f1)\" != '$lmd5' ]; then echo '  保留 /root/v4l2hevc-aarch64（与真身不同，未收编）'; else ln -sfn $PLAY_DST /root/v4l2hevc-aarch64; fi"
 	fi
 }
 
@@ -355,6 +405,23 @@ verify_bootstrap() {
 	else
 		echo "  失败 grabplane  /opt/drm/grabplane-aarch64 缺失（shot.sh 第 2 档不可用，"
 		echo "        121 曾经就没有这份；盒子同款也请跑一遍 tools/deploy-opt.sh --host）"
+		bad=$((bad + 1))
+	fi
+	if ssh -n "$HOST" '[ -x /opt/drm/v4l2hevc-aarch64 ]'; then
+		echo "  播放器  /opt/drm/v4l2hevc-aarch64 可执行（$(ssh -n "$HOST" 'md5sum /opt/drm/v4l2hevc-aarch64' | cut -d' ' -f1)）"
+		if ssh -n "$HOST" '[ -L /root/v4l2hevc-aarch64 ]'; then
+			echo "  收编  /root/v4l2hevc-aarch64 -> /opt/drm/v4l2hevc-aarch64"
+		elif ssh -n "$HOST" '[ -e /root/v4l2hevc-aarch64 ]'; then
+			_r=$(ssh -n "$HOST" 'md5sum /root/v4l2hevc-aarch64' | cut -d' ' -f1)
+			_l=$(ssh -n "$HOST" 'md5sum /opt/drm/v4l2hevc-aarch64' | cut -d' ' -f1)
+			if [ "$_r" = "$_l" ]; then
+				echo "  一致  /root/v4l2hevc-aarch64（同一份二进制，只是还没做成软链）"
+			else
+				echo "  注意  /root/v4l2hevc-aarch64（$_r）与真身（$_l）不同 —— 脚本探测顺序决定跑哪份"
+			fi
+		fi
+	else
+		echo "  失败 播放器  /opt/drm/v4l2hevc-aarch64 缺失（play.sh 找不到 BIN，起播即失败）"
 		bad=$((bad + 1))
 	fi
 	if ssh -n "$HOST" '[ -s /opt/lite/ws/AGENTS.md ]'; then
