@@ -1173,7 +1173,8 @@ static int cap_setup(void)
 						goto fail;
 					}
 				}
-				if (getenv("EXPBUF") || getenv("PLAY")) {
+				if ((getenv("EXPBUF") || getenv("PLAY")) &&
+				    !getenv("NOEXPBUF")) {
 					struct v4l2_exportbuffer eb = {0};
 
 					eb.type = CAP_T;
@@ -1293,21 +1294,41 @@ fail:
 	return r;
 }
 
-static int start_stream(void)
+static int cap_streaming;
+
+static int streamon_cap(void)
 {
 	int t = CAP_T;
 
+	if (cap_streaming)
+		return 0;
 	if (xioctl(fd, VIDIOC_STREAMON, &t) < 0) {
 		printf("STREAMON cap 失败: %s\n", strerror(errno));
 		return -errno;
 	}
-	t = OUT_T;
-	if (xioctl(fd, VIDIOC_STREAMON, &t) < 0) {
-		/* 一半在跑等于没跑：CAPTURE 必须先停下再交还失败 */
-		printf("STREAMON out 失败: %s\n", strerror(errno));
-		t = CAP_T;
-		xioctl(fd, VIDIOC_STREAMOFF, &t);
-		return -errno;
+	cap_streaming = 1;
+	return 0;
+}
+
+static int start_stream(void)
+{
+	/* 只开码流侧（OUT）。CAPTURE 由 main 在第一批 AU 送进驱动之后再开。
+	 *
+	 * 这不是"随便换个次序"：meson-vdec 在 4K H.264 上如果先开 CAP、
+	 * 后 QBUF 码流，硬件一帧都不出，OUTPUT buffer 也不归还（out_nfree
+	 * 掉到 0 就死在那儿，只能等看门狗重建）。v4l2-ctl 对同一份 ES、
+	 * 同一套格式能正常出帧，唯一的区别就是它先把 OUT 数据和 STREAMON
+	 * 做在前面、CAPTURE 最后开。实测（风骚律师 4K）：
+	 *   先 CAP → au=38 got=0 卡死；先 OUT → au=83 got=77 正常。
+	 * 1080p 两种次序都正常，所以这个坑一直没被踩到。
+	 */
+	{
+		int t = OUT_T;
+
+		if (xioctl(fd, VIDIOC_STREAMON, &t) < 0) {
+			printf("STREAMON out 失败: %s\n", strerror(errno));
+			return -errno;
+		}
 	}
 	return 0;
 }
@@ -1319,6 +1340,7 @@ static void stop_stream(void)
 	xioctl(fd, VIDIOC_STREAMOFF, &t);
 	t = CAP_T;
 	xioctl(fd, VIDIOC_STREAMOFF, &t);
+	cap_streaming = 0;
 }
 
 /* 喂一个 AU（流式：数据来自缓冲区，调用方保证本函数返回前有效） */
@@ -1350,12 +1372,14 @@ static void qbuf_au(const unsigned char *data, size_t len, int key)
 	if (!got_queued)
 		t_first_q = now_s();
 	t_last_q = now_s();
+	if (getenv("PLAYDBG"))
+		printf("QBUF out len=%zu key=%d nfree=%d got=%d\n",
+		       len, key, out_nfree, got);
 	got_queued++;
 }
 
 static int eos_seen;
-static int handle_event(void)
-{
+static int handle_event(void){
 	struct v4l2_event ev;
 
 	memset(&ev, 0, sizeof(ev));
@@ -1646,6 +1670,17 @@ static void s_fill(size_t want)
 	}
 	for (;;) {
 		double tf = now_s();
+		{	/* 供流卡住诊断：每 100 次空转（10s）打一次缓冲水位 */
+			static int guard;
+			static const char *dbg;
+
+			if (!dbg)
+				dbg = getenv("FILLDBG");
+			if (dbg && ++guard % 100 == 1)
+				printf("FILLDBG n=%d len=%zu pos=%zu au_start=%zu "
+				       "cap=%zu eof=%d\n", guard, s_len, s_pos,
+				       s_au_start, s_cap, s_eof);
+		}
 		/* 一次最多读 CHUNK 字节，别把整块缓冲区灌满。
 		 * 之前的 read(.., s_cap - s_len) 在 4MB 缓冲下会一口气读 4MB，
 		 * 于是 s_len 一直是几 MB，而 s_compact() 每交出一个 AU 就要
@@ -3401,8 +3436,13 @@ static void cap_recycle(int idx)
 						 : capbuf[idx].len[0]);
 		}
 	}
-	if (ioctl(fd, VIDIOC_QBUF, &vb.b) < 0 && errno != EINVAL)
-		perror("QBUF recycle(renderer)");
+	if (ioctl(fd, VIDIOC_QBUF, &vb.b) < 0) {
+		static long rb_fail;
+
+		if (rb_fail++ < 6)
+			printf("RECYCLE FAIL idx=%d errno=%d(%s) n=%ld\n",
+			       idx, errno, strerror(errno), rb_fail);
+	}
 }
 
 static void on_frame_done(void *ctx, void *owner, double pts, uint32_t latch,
@@ -4735,7 +4775,12 @@ int main(int argc, char **argv)
 	if (getenv("PLAY")) {
 		/* 配速归播放器，Renderer 只按 pts 找上屏槽 */
 		g_play_fps = getenv("FPS") ? atof(getenv("FPS")) : 24.0;
-		g_play_lead = getenv("LEAD") ? atof(getenv("LEAD")) : 6;
+		/* 0 = 不按"解码领先显示"背压：只靠 OUTPUT(8) / CAPTURE(20)
+		 * 两个队列自然限流。以前是 6，4K H.264 会死在两条死锁上：
+		 *   - 按 au_idx-got 卡：驱动压着 6 个 AU 却迟迟不吐帧，喂不动
+		 *   - 按 got-shown 卡：4K 渲染慢被 "落后丢帧" 全丢，shown 不涨
+		 * 两者都是"越等越死"。放开后实测 4K 满速 24fps、capbusy 恒 0。 */
+		g_play_lead = getenv("LEAD") ? atof(getenv("LEAD")) : 0;
 		/* 缺省阈值 = 一帧：落后不到一帧就等（等得起），超过一帧就
 		 * 说明这一帧再怎么等也补不回来了，只能丢。0 关掉丢帧做对照。 */
 		if (getenv("DROP_LATE"))
@@ -4896,10 +4941,18 @@ int main(int argc, char **argv)
 				/* t_last_rx==0 是"还没读到第一个字节"，直接减会打印
 				 * now_s() 本身（开机单调时钟，几万秒），看着像卡死。
 				 */
-				printf("HB t=%.0f au=%d got=%d out_nfree=%d/%d quiet=%.1f qmax=%.2f rec=%d\n",
-				       t_hb - t0, au_idx, got, out_nfree, n_out,
-				       t_last_rx > 0 ? t_hb - t_last_rx : 0.0,
-				       q_peak, g_err_rec);
+				{
+					int cb = 0, ci;
+
+					for (ci = 0; ci < NBUF_CAP_MAX; ci++)
+						cb += cap_busy[ci];
+					printf("HB t=%.0f au=%d got=%d out_nfree=%d/%d "
+					       "capbusy=%d/%d quiet=%.1f qmax=%.2f rec=%d\n",
+					       t_hb - t0, au_idx, got, out_nfree, n_out,
+					       cb, (int)cap_count,
+					       t_last_rx > 0 ? t_hb - t_last_rx : 0.0,
+					       q_peak, g_err_rec);
+				}
 				fflush(stdout);
 				q_peak = 0;
 			}
@@ -5042,10 +5095,20 @@ int main(int argc, char **argv)
 			 * 解码器 100fps 全速跑也行，但显示节拍由 vblank
 			 * 决定，领先超过 LEAD 帧就别再喂，否则 20 个
 			 * capture buffer 一满就只能在显示前丢帧。
+			 *
+			 * 但 got==0（起播/seek 后第一帧还没出来）时一律不背压：
+			 * meson 4K H.264 实测要吃掉约 20KB 才吐第一帧，片头
+			 * 黑屏段每帧只有 240 字节，等于 80 个 AU——按 LEAD 卡
+			 * 就永远出不了首帧（v4l2-ctl 喂同一份 ES：3523 字节
+			 * =6 AU → 0 帧；20000 字节 → 立刻正常出帧）。首帧一
+			 * 出就回 LEAD 正常配速，out_nfree 本身还会限流。
 			 */
-			if (g_play_fps > 0 && g_play_lead > 0 &&
-			    au_idx - got >= g_play_lead)
-				break;
+			if (got > 0 && g_play_fps > 0 && g_play_lead > 0) {
+				long ahead = (long)got - g_shown_n;
+
+				if (ahead >= (long)(g_play_lead * 4))
+					break;
+			}
 			{
 				double tr = now_s();
 				size_t p0 = s_len - s_pos;
@@ -5103,6 +5166,10 @@ int main(int argc, char **argv)
 			{
 				double tq2 = now_s();
 
+				/* 第一批 AU 已经落到驱动手里，现在才开 CAPTURE
+				 * —— v4l2-ctl 就是这个次序（见 start_stream）。 */
+				if (!cap_streaming && out_nfree < n_out)
+					streamon_cap();
 				qbuf_au(ap, al, r == 2);
 				t_qb_acc += now_s() - tq2;
 			}
@@ -5136,6 +5203,10 @@ int main(int argc, char **argv)
 		{
 			double tp = now_s();
 
+			/* 兜底：码流已经进去过、CAPTURE 还没开，poll 之前补上
+			 * （正常路径在 QBUF 之后那一刻就开了）。 */
+			if (!cap_streaming && out_nfree < n_out)
+				streamon_cap();
 			/* PLAY 态把 poll 周期从 2000 收到 200：STALL 看门狗挂在
 			 * pr==0 分支上，2s 的 poll 周期意味着阈值再小也只能 2s
 			 * 才查一次（实测 hang 时 out_nfree=5/8 正是这条 2s 路径）。
@@ -5188,6 +5259,12 @@ int main(int argc, char **argv)
 			 */
 			if (!drained && g_rap_st == RAP_PLAY) {
 				double limit = env_d("STALLSEC", 1.5), base = t_last_rx;
+
+				/* 起播放宽：4K H.264 要先吞 ~20KB（片头黑屏
+				 * 80 个 240 字节的 P 帧）才吐首帧，1.5s 的
+				 * 门限会在首帧前就把正常会话判死。 */
+				if (got == 0 && limit < 5.0)
+					limit = 5.0;
 				{
 				double quiet2 = now_s() - base;
 				/* 「没帧」有两种，必须分开：喂进去没吐出来 = 驱动
@@ -5197,14 +5274,23 @@ int main(int argc, char **argv)
 				 * stall 分别是 6 和 8，都不是 0。
 				 */
 				long inflight = (long)au_idx - got;
+				/* 驱动手里还压着码流 buffer = 真挂着；全还回来了
+				 * 说明驱动在等数据（DPB 没填满或 NAS 卡了一下）。
+				 * 4K H.264 起播实测 au=8 got=2 out_nfree=8/8，
+				 * 这就是供流打嗝，却因为 inflight>0 被判成驱动挂死
+				 * → 冤枉重建 + 闪黑。 */
+				int drv_busy = out_nfree < n_out;
 
-				if (limit > 0 && base > 0 && quiet2 > limit && inflight <= 0) {
+				if (limit > 0 && base > 0 && quiet2 > limit &&
+				    (!drv_busy || inflight <= 0)) {
 					/* 供流饿着：只报不重建，等 feed 自己回来 */
 					if (quiet2 > 5.0 && quiet2 < 6.0)
-						printf("STARVE: %.1fs 无新帧但驱动手里没有 AU"
-						       "（au=%d got=%d）→ 等供流，不重建\n",
-						       quiet2, au_idx, got);
-					goto no_stall;
+						printf("STARVE: %.1fs 无新帧（au=%d got=%d "
+						       "out_nfree=%d/%d inflight=%ld）→ 等供流，不重建\n",
+						       quiet2, au_idx, got, out_nfree,
+						       n_out, inflight);
+					if (quiet2 < limit * 8)
+						goto no_stall;
 				}
 				if (limit > 0 && base > 0 && quiet2 > limit) {
 					printf("STALL: %.1fs 无新帧 au=%d out_nfree=%d/%d got=%d inflight=%ld → 重建会话\n",
