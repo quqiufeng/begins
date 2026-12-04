@@ -5,6 +5,10 @@ export DESKTOP_HOME=/root
 export DESKTOP_FONT_DIR=/opt/reader/assets/fonts
 # 直投统一由 /opt/drm/direct-env.sh 决定（驱动 + LD_PRELOAD 补丁 + seat/runtime 目录）
 . /opt/drm/direct-env.sh
+# 起桌面之前先排 reserved CMA 的碎片：播放器退出后 CMA 常被切成 order<=4 的
+# 小洞，2560x1440 scanout 要 order 11 的连续块，拿不到就 SEGV + systemd 重启
+# 死循环（"播放结束回桌面卡住/黑屏"）。guard 只做 compact_memory/drop_caches。
+[ -x /opt/desktop/cma-guard.sh ] && /opt/desktop/cma-guard.sh
 # 缩略图纹理上限（张）。256x256 RGBA ≈ 256KB/张，48 张 ≈ 12MB 硬上界
 export DESKTOP_THUMB_CACHE=${DESKTOP_THUMB_CACHE:-48}
 # glibc 默认每线程一个 arena，线程多就多几份 malloc 堆；小机器收到 2 能压掉

@@ -523,6 +523,10 @@ drm_restore() {
 	rm -f "$DRM_YIELD_STAMP"
 	command -v systemctl >/dev/null 2>&1 || return 0
 	systemctl is-active --quiet desktop 2>/dev/null && return 0
+	# CMA 碎片：播放器的 dma_heap 缓冲释放后 CMA 只剩小洞，桌面 2560x1440
+	# scanout（order 11 连续块）拿不到 → CREATE_DUMB ENOMEM → SEGV 重启死循环。
+	# 起之前先 compact 一次（幂等，几毫秒）。
+	[ -x /opt/desktop/cma-guard.sh ] && /opt/desktop/cma-guard.sh
 	systemctl start desktop 2>/dev/null && say "桌面已恢复"
 	return 0
 }
