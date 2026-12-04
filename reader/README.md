@@ -70,8 +70,12 @@ reader 的来历是**两段**，不是「盒上直接改」：
 
 - `shelf.up` / `shelf.down` / `shelf.pageup` / `shelf.pagedown` / `shelf.select` / `shelf.open`
   —— 书库（阅读历史）里用上下键选择，`pagedown` 走 `±10`，`select/open` 可按序号跳转并激活；
-- `app.ok` 与 `app.toc` 同义 —— 书库开着时 OK 键是「打开这本书」，否则才是切目录；
-- `reader.next` / `reader.prev` —— 书库开着时改派 `lib:move(±1)`，不再翻页；
+- `nav_move` / `nav_ok` —— 上/下（遥控端全部映射成 `reader.next`/`reader.prev`）在**任何面板开着时**
+  都改派 `面板:move(±1)`（目录/书签/设置/书库/文件浏览），面板全关才翻页；
+- `app.ok` —— 确认：面板开着就 `activate()`（目录→跳章、书签→跳页、书库→开书），否则才是切目录；
+- `app.menu` —— 目录键是开关：目录开着就 `close()`，其它面板开着就 `close_panels()`，全关才 `toc:show()`；
+  keybd 里 `OK/ENTER` → `app.ok`、`MENU/EPG/TEXT` → `app.menu`，两者不能共用一个 id，
+  否则「按 MENU 开目录 → 按 OK 想跳」会被当成「再按一次 MENU」直接关掉（2026-12 修的就是这个）；
 - `state()` 多吐 `selected` / `name` 字段，让遥控端知道当前选中哪本。
 
 **这个分叉是有意为之，不要合并回去**：
