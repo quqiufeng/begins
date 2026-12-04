@@ -94,6 +94,16 @@ case "${PREF:-}" in
   *) log "拿不到首选模式 → 不调整"; exit 0 ;;
 esac
 
+# 正在放片就别动显示：播放器自己握着 DRM master 按 vblank 出图，
+# 这里 modeset 会抢走 master（播放器每帧 atomic commit 被拒 → EACCES），
+# 后面还 systemctl stop desktop 把桌面拆掉。实测 4K H.264 因此掉到
+# ~17fps、音画 err 一路涨到 +4.6s。放片期间让路，播完下一轮再适配。
+if pgrep -x v4l2hevc-aarch6 >/dev/null 2>&1 || pgrep -x v4l2hevc >/dev/null 2>&1 \
+   || pgrep -x mpv >/dev/null 2>&1 || pgrep -x hevcplay >/dev/null 2>&1; then
+  log "播放器在跑，跳过本次显示适配（不抢 DRM master）"
+  exit 0
+fi
+
 CUR=$(cur_mode)
 if same_mode "$CUR" "$PREF"; then
   log "首选 $PREF，当前 $CUR 已一致（模式表 $(nmodes) 项）"
