@@ -130,7 +130,7 @@ fi
 
 say "VT$VT 上只读打开 $FILE（ESC = 退出）"
 export TERM=fbterm
-cd /opt/lite/ws 2>/dev/null || cd /
+cd /root/.local/share/lite/ws 2>/dev/null || cd /
 RUN='echo "[view.sh $(date +%H:%M:%S)] vim rc=$?"'
 if command -v fbterm >/dev/null 2>&1; then
 	# fbterm 自己 mmap /dev/fb0 画字，走 fontconfig 渲染 ttf：中文才有字形

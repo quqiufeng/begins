@@ -56,7 +56,7 @@ OpenResty 进程里的两层 Lua**：
 | ② 站点 | `site-setup.conf`(8080) / `site-remote.conf`(8081) + `nginx.conf` 里 `include` 与 `lua_package_path` + `user root;` | `remote/install.sh` | 端口在但 404；或 worker 连不上 root 的 socket → h5 全哑 |
 | ③ 现场文件 | `/opt/remote/{www,lua,conf}`：`index.html`（h5 遥控页）、`setup.html`（配置页）、`tsanger.woff2`（中文字体）、`remote.lua`/`feed.lua`/`setup.lua`/`qr.lua`/`bridge.lua`/`api.lua`、`bridge.policy` | `remote/install.sh` | 页面 200 但白屏/无字体；`/qr.png`、`/api/*` 404 |
 | ④ 被控 unit | `desktop` `keybd` `lite-serve`（+ `vmoused`） | `tools/deploy-opt.sh` | 二维码能显示、按键发出去没人接 → **h5 遥控"用不了"** |
-| ⑤ lite 树 | `/opt/lite`（`tools/lite`、`lua/`、`bin/`）+ `/opt/lite/ws` 工作区 + `/root/lite.sh` | 盒子 lite 安装 | 桌面点「lite」直接退：`cd /opt/lite/ws` 落空、`/opt/lite/tools/lite` 不在 |
+| ⑤ lite 树 | `/root/.local/share/lite`（`tools/lite`、`lua/`、`bin/`）+ `/root/.local/share/lite/ws` 工作区 + `/root/lite.sh` | 盒子 lite 安装 | 桌面点「lite」直接退：`cd /root/.local/share/lite/ws` 落空、`/root/.local/share/lite/tools/lite` 不在 |
 
 **两个二维码各有出处，别混**：
 
@@ -73,7 +73,7 @@ OpenResty 进程里的两层 Lua**：
 cd ~/kernel/remote
 ./check.sh                       # 检查 123（默认）
 HOST=192.168.1.121 ./check.sh    # 检查 121
-./check.sh --fix                 # 顺手补安全项：建 /opt/lite/ws、重出桌面 8080 二维码
+./check.sh --fix                 # 顺手补安全项：建 /root/.local/share/lite/ws、重出桌面 8080 二维码
 ```
 
 `check.sh` 只读（除 `--fix` 的两处），按 ①→⑤ 依赖顺序逐项判定，末尾给
@@ -88,11 +88,11 @@ HOST=192.168.1.121 ./check.sh    # 检查 121
 
 ```
 ❌ keybd.service = inactive  →  h5 按键 connection refused
-⚠️  /opt/lite/ws 不存在     →  lite.sh 的 cd 落到 /
+⚠️  /root/.local/share/lite/ws 不存在     →  lite.sh 的 cd 落到 /
 ❌ 桌面 h5 页 200 但按键失败   →  根因还是上面那条 keybd
 ```
 
-修法就两句：`systemctl start keybd`、`mkdir -p /opt/lite/ws`
+修法就两句：`systemctl start keybd`、`mkdir -p /root/.local/share/lite/ws`
 （`desktop/deploy/lite.sh` 现在自己会 `mkdir -p`，装机后不必手补）。
 
 ### 0.2 从零装一台（新盒子 / 121）

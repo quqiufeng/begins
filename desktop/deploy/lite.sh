@@ -19,15 +19,20 @@
 # 的 rc=8 顶掉，日志里完全看不出到底为什么退。
 set -u
 
-LITE=${LITE_BIN:-/opt/lite/tools/lite}
+LITE=${LITE_BIN:-/root/.local/share/lite/tools/lite}
 VTCON=${VTCON_BIND:-/sys/class/vtconsole/vtcon1/bind}
-MEMLOCK=${MEMLOCK_PATH:-/opt/lite/ws/mem.lock}
+# 锁在 memory_dir（默认 = cwd），不在 ws：serve 的 dir 是 lite-serve，TUI 必须跟它抢
+# 同一把锁，否则 serves 写 mem.bin 的同时 TUI 也写，两边都以为自己是唯一写实例。
+MEMLOCK=${MEMLOCK_PATH:-/root/.local/share/lite-serve/mem.lock}
 LOG=${LITE_LOG:-/tmp/lite-tty.log}
 VT=${TERM_VT:-1}
-# 部署统一在 /opt：运行时 /opt/lite、模型 /opt/models、记忆索引 /opt/lite/memdb
-export LITE_HOME=${LITE_HOME:-/opt/lite}
+# 运行时在 $HOME/.local/share/lite（pip/包管理器口径，非 /opt）：模型仍 /opt/models，
+# 记忆索引 $LITE_HOME/memdb。旧盘位 /opt/lite 只留 ws 的历史产物，别再往那装。
+export LITE_HOME=${LITE_HOME:-/root/.local/share/lite}
 export LITE_MODELS=${LITE_MODELS:-/opt/models}
-export LITE_MEMDB_DIR=${LITE_MEMDB_DIR:-/opt/lite/memdb}
+export LITE_MEMDB_DIR=${LITE_MEMDB_DIR:-/root/.local/share/lite/memdb}
+# 记忆目录跟 lite-serve.service 的 LITE_SERVE_DIR 保持一致 → mem.lock/mem.bin 只有一份。
+export LITE_MEMORY_DIR=${LITE_MEMORY_DIR:-/root/.local/share/lite-serve}
 
 say() { echo "[lite.sh $(date +%H:%M:%S)] $*"; }
 
@@ -134,8 +139,8 @@ say "VT$VT 上启动 lite（退出：遥控「返回」= ESC，或 lite 里 /exi
 export LITE_ESC_QUIT=1
 # fbterm 的 TERM 是它自己的 terminfo（f/b/fbterm），lite 的 TUI 只吐 ANSI 序列，
 # 走 fbterm 才能拿到 ttf 字形；没有 fbterm 就照旧直跑，至少还能用。
-mkdir -p /opt/lite/ws 2>/dev/null
-cd /opt/lite/ws || cd /
+mkdir -p /root/.local/share/lite/ws 2>/dev/null
+cd /root/.local/share/lite/ws || cd /
 # lite 自己的退出码单独记一行：openvt 抢不到 console 会返回 8，把它当 lite 的
 # 退出码写进日志只会误导（上一轮就是这么查歪的）。
 RUN='echo "[lite.sh $(date +%H:%M:%S)] lite 自身 rc=$?"'

@@ -8,13 +8,13 @@
 #   tools/deploy-opt.sh --host root@IP  # 换目标（默认 root@192.168.1.123）
 #   tools/deploy-opt.sh --bootstrap --host root@IP
 #                                       # 只推「lite 上岗三件套」：/root/shot.sh、
-#                                       # /opt/drm/grabplane-aarch64、/opt/lite/ws/AGENTS.md
+#                                       # /opt/drm/grabplane-aarch64、/root/.local/share/lite/ws/AGENTS.md
 #                                       # 给同款盒子补自举，不碰它的 desktop/player
 #
 # 设计：
 #   - 仓库是唯一源头；盒上当前的版本已回收进仓库，重复跑应当 0 变更。
 #   - 先 scp 到同目录的 .new 再 mv，避免推到一半断线留下半个文件。
-#   - 只覆盖清单里的文件，不碰 /opt/lite 运行时数据、models、memdb、xwechat_files。
+#   - 只覆盖清单里的文件，不碰 /root/.local/share/lite 运行时数据、models、memdb、xwechat_files。
 set -u
 
 HOST=root@192.168.1.123
@@ -41,7 +41,23 @@ MANIFEST="
 desktop/deploy/lite.sh                          /opt/desktop/deploy/lite.sh                       755
 desktop/tools/direct-env.sh                      /opt/drm/direct-env.sh                            755
 desktop/run.sh                                  /opt/desktop/run.sh                               755
+# 阅读器（/opt/reader）—— 以前清单里只有 box-display.sh 一个文件，等于「阅读器
+# 没部署」：桌面书架点进去、remote 派发、native-reader 全都没有。lua 树 + 启动
+# 壳 + 遥控映射 + 示例书一起推；二进制（build/native-reader 与它依赖的 .so）走
+# ensure_reader，字体与图标走 ensure_reader_assets（37M，盒上不该每次重推）。
 reader/box-display.sh                           /opt/reader/box-display.sh                        755
+reader/box-launch.sh                            /opt/reader/box-launch.sh                         755
+reader/box-autoturn.sh                          /opt/reader/box-autoturn.sh                       755
+reader/box-remote-learn.sh                      /opt/reader/box-remote-learn.sh                   755
+reader/box-remote.lua                           /opt/reader/box-remote.lua                        644
+reader/remote-map.lua                           /opt/reader/remote-map.lua                        644
+reader/README.md                                /opt/reader/README.md                             644
+reader/lua/                                     /opt/reader/lua/                                  644
+reader/automation/                              /opt/reader/automation/                           644
+reader/lib/                                     /opt/reader/lib/                                  644
+reader/testdata/                                /opt/reader/testdata/                             644 *
+reader/tools/agent_reader.lua                   /opt/reader/tools/agent_reader.lua                644
+reader/tools/reader-agent                       /opt/reader/tools/reader-agent                    755
 desktop/deploy/view.sh                          /opt/desktop/deploy/view.sh                       755
 desktop/deploy/boxclick.lua                     /opt/desktop/deploy/boxclick.lua                  755
 desktop/deploy/lite-send.lua                    /opt/desktop/deploy/lite-send.lua                 644
@@ -54,6 +70,10 @@ desktop/deploy/70-usb-audio-unmute.rules         /etc/udev/rules.d/70-usb-audio-
 desktop/deploy/pl-osd.lua                       /opt/player/pl-osd.lua                            644
 desktop/tools/gen-music-playlist.lua            /opt/player/gen-music-playlist.lua                644
 desktop/tools/lite-send                         /usr/local/bin/lite-send                          755
+# 桌面「更新 Key」二维码：本地那份 PNG 由 gen-qr.sh 在盒上现场出（libqrencode+libz FFI），
+# 换网/IP 变了就重跑一次；不推这两个文件，L4 那步在盒上根本无脚本可跑。
+desktop/tools/gen-qr.sh                         /opt/desktop/tools/gen-qr.sh                      755
+desktop/tools/gen_qr.lua                        /opt/desktop/tools/gen_qr.lua                     644
 desktop/deploy/ffprobe                          /usr/local/bin/ffprobe                            755
 desktop/assets/browser-home.html                /opt/desktop/deploy/browser-home.html             644
 tools/chrome3/browser-nav.js                    /opt/desktop/deploy/browser-nav.js                644
@@ -80,6 +100,14 @@ desktop/deploy/keybd.service                    /etc/systemd/system/keybd.servic
 desktop/deploy/keybd-resident.conf              /etc/systemd/system/keybd.service.d/resident.conf  644
 desktop/deploy/keybd-pathfix.conf               /etc/systemd/system/keybd.service.d/pathfix.conf   644
 
+# 桌面类别图标 + 微信合成器配置 + CMA 排碎片。三个都是「缺了不会报错、只是
+# 悄悄降级」的东西：图标缺 → 书架全是文字徽章；wechat.conf 缺 → sway 起不来；
+# cma-guard 缺 → 2560x1440 全屏偶尔 ENOMEM 直接退出。二维码 qr.png 不在本地
+# （盒上由 gen-qr.sh 现场生成），所以目录项只带 *.png 里仓库真有的那些。
+desktop/assets/icons/                           /opt/desktop/assets/icons/                        644 *.png
+desktop/deploy/cma-guard.sh                     /opt/desktop/cma-guard.sh                         755
+desktop/wechat.conf                             /opt/desktop/wechat.conf                          644
+
 desktop/config.lua                              /opt/desktop/config.lua                           644
 desktop/main.lua                                /opt/desktop/main.lua                             644
 desktop/bin/vmoused.lua                         /opt/desktop/bin/vmoused.lua                      755
@@ -100,11 +128,11 @@ keybord/                                        /opt/keybord/                   
 # lite 上岗自举：盒子自己不会从网上捞这些，光有 /opt 下的桌面还不够。
 #   shot.sh  —— 截图入口（desktop 代拍 / grabplane 抓主平面两档），用户第一句
 #                「截个图看看」就走它，缺了 lite 只能干瞪眼。
-#   AGENTS.md —— lite 的工作区说明书（盒子型号/坑/命令/结论）。推到 /opt/lite/ws
+#   AGENTS.md —— lite 的工作区说明书（盒子型号/坑/命令/结论）。推到 /root/.local/share/lite/ws
 #                后 `lite` 一起来就带着上下文，不用人手喂 —— 这就是新盒子「刷完
 #                系统、装好 lite、直接上岗」的那一块。
 tools/shot.sh                                   /root/shot.sh                                    755
-docs/x98h-AGENTS.md                             /opt/lite/ws/AGENTS.md                           644
+docs/x98h-AGENTS.md                             /root/.local/share/lite/ws/AGENTS.md                           644
 "
 
 # 把 MANIFEST 展开成 "本地:远端:权限" 三列，一行一个文件。
@@ -132,7 +160,7 @@ deploy() {
 	# 整份清单拍上去等于覆盖别人的现场，所以给一条只补自举的路。
 	if [ "$BOOT" = 1 ]; then
 		BL=$(mktemp)
-		awk -v p=" /root/shot.sh /opt/lite/ws/AGENTS.md " 'index(p, " " $2 " ")' "$LIST" > "$BL"
+		awk -v p=" /root/shot.sh /root/.local/share/lite/ws/AGENTS.md " 'index(p, " " $2 " ")' "$LIST" > "$BL"
 		mv "$BL" "$LIST"
 	fi
 	# 远端 md5 一次取回：一百多个文件逐个 ssh 要几分钟（每次 ~0.4s 建连），
@@ -174,6 +202,15 @@ deploy() {
 	echo "  变更 $CHANGED 个文件"
 	ensure_grabplane
 	ensure_player
+	# 下面四个是「清单推不到」的东西：仓库外的交叉产物 / sysroot 里的依赖链 /
+	# 37M 字体。以前它们谁都不管，于是盒子上阅读器、播放器控制面、KMS 补丁
+	# 全靠手 scp —— 换一台盒子就全丢，而桌面看上去正常。
+	if [ "$BOOT" = 0 ]; then
+		ensure_reader
+		ensure_reader_assets
+		ensure_libpctl
+		ensure_kmsflip
+	fi
 	[ "$MODE" = deploy ] && [ "$BOOT" = 0 ] && ensure_units
 }
 
@@ -265,6 +302,170 @@ ensure_player() {
 	if [ "$MODE" != check ]; then
 		ssh -n "$HOST" "if [ -e /root/v4l2hevc-aarch64 ] && [ ! -L /root/v4l2hevc-aarch64 ] && [ \"\$(md5sum /root/v4l2hevc-aarch64 | cut -d' ' -f1)\" != '$lmd5' ]; then echo '  保留 /root/v4l2hevc-aarch64（与真身不同，未收编）'; else ln -sfn $PLAY_DST /root/v4l2hevc-aarch64; fi"
 	fi
+}
+
+# 通用单文件推送：md5 相同就跳过，--check 只报。给「仓库外来源」的二进制/字体用
+# （清单那条路只认仓库里的文件）。
+#   push_one <本地绝对路径> <远端路径> <权限> <显示名>
+push_one() {
+	_lo=$1; _dst=$2; _perm=$3; _name=${4:-$2}
+	if [ ! -f "$_lo" ]; then
+		echo "  缺失  $_name（本地没有 $_lo）"
+		return 1
+	fi
+	_lmd5=$(md5sum "$_lo" | cut -d' ' -f1)
+	_rmd5=$(ssh -n "$HOST" "md5sum $_dst 2>/dev/null" | cut -d' ' -f1)
+	if [ "$_lmd5" = "$_rmd5" ]; then
+		echo "  一致  $_name"
+		return 0
+	fi
+	if [ "$MODE" = check ]; then
+		echo "  待推  $_name  (${_rmd5:-无} -> $_lmd5)"
+		return 0
+	fi
+	if ssh -n "$HOST" "mkdir -p \$(dirname $_dst)" &&
+		scp -q "$_lo" "$HOST:$_dst.tmp" &&
+		ssh -n "$HOST" "chmod $_perm $_dst.tmp && mv -f $_dst.tmp $_dst"; then
+		echo "  更新  $_name  (${_rmd5:-无} -> $_lmd5)"
+		CHANGED=$((CHANGED + 1))
+	else
+		echo "  失败  $_name"
+		FAILED=$((FAILED + 1))
+		return 1
+	fi
+}
+
+# 阅读器本体：native-reader + libreader_native/ctl + 它们依赖的整套 .so。
+# 依赖链条 apt 装不上（bookworm 只有 libzip.so.4/libmujs.so.2/libgumbo.so.1，
+# 而 mupdf 要 .so.5/.so.3/.so.3），只能把 aarch64 那份一起推。放同目录就够了：
+# native-reader 的 RUNPATH 是 $ORIGIN/lib:$ORIGIN，dlopen 进来的 libreader_native.so
+# 是 $ORIGIN —— 两者都指向 /opt/reader/build，依赖摆这儿零系统配置。
+READER_BIN=$ROOT/reader-test/build
+READER_SYSROOT=$HOME/arm64-sysroot/lib/aarch64-linux-gnu
+
+# GLIBC 降级：交叉 sysroot 是 glibc 2.39 编的，盒上 bookworm 只有 2.36，
+# 直接推会报 "version `GLIBC_2.38' not found"。但这些二进制只用到三五个
+# 2.38 才带版本号的符号（fmod/fmodf/__isoc23_sscanf/__isoc23_strtoul），
+# 2.36 里都有等价物 —— 就地改 .gnu.version + .gnu.version_r 即可。
+# 实现在 tools/glibc-compat.py，这里只负责「需要就出副本、不需要用原件」。
+COMPAT_PY=$ROOT/tools/glibc-compat.py
+COMPAT_OUT=${TMPDIR:-/tmp}/glibc-compat-out
+
+compat_src() {
+	_cs=$1
+	[ -f "$COMPAT_PY" ] || { echo "$_cs"; return 0; }
+	# --check 退出 0 = 不需要补丁（多数库都这样），退出 1 = 有 2.38 依赖要改
+	if python3 "$COMPAT_PY" --check "$_cs" >/dev/null 2>&1; then
+		echo "$_cs"
+		return 0
+	fi
+	mkdir -p "$COMPAT_OUT"
+	_co=$COMPAT_OUT/$(basename "$_cs")
+	if python3 "$COMPAT_PY" "$_cs" "$_co" >/dev/null 2>&1 && [ -s "$_co" ]; then
+		echo "$_co"
+	else
+		echo "  !! GLIBC 降级失败：$_cs（盒上可能报 version not found）" >&2
+		echo "$_cs"
+	fi
+}
+ensure_reader() {
+	if [ ! -f "$READER_BIN/native-reader" ]; then
+		echo "  跳过 reader（$READER_BIN/native-reader 不存在：先做一次交叉构建"
+		echo "        cd reader-test && cmake --build build -j）"
+		return 0
+	fi
+	push_one "$(compat_src "$READER_BIN/native-reader")"       /opt/reader/build/native-reader       755
+	push_one "$(compat_src "$READER_BIN/libreader_native.so")" /opt/reader/build/libreader_native.so 755
+	push_one "$(compat_src "$READER_BIN/libreader_ctl.so")"    /opt/reader/build/libreader_ctl.so    755
+	# cjson：luajit 内建库没有它，tools/reader-agent 和 automation 都要。
+	# 盒上没有 lua5.1-cjson 包，直接随 reader 摆进 /opt/reader/lib/lua/5.1。
+	for _c in "$READER_SYSROOT/lua/5.1/cjson.so" \
+	          "$ROOT/reader-test/sysroot/usr/lib/aarch64-linux-gnu/lua/5.1/cjson.so"; do
+		[ -f "$_c" ] || continue
+		push_one "$(compat_src "$_c")" /opt/reader/lib/lua/5.1/cjson.so 755 \
+			/opt/reader/lib/lua/5.1/cjson.so
+		break
+	done
+	# 依赖库：本地优先 arm64-sysroot，缺的从 reader-test/sysroot 取。逐个 source
+	# 而不是写死一个目录 —— 两个 sysroot 版本不同、各自只带一部分。
+	# 注意 mupdf 自己没有 RUNPATH（DT_RUNPATH 不传递），它的 NEEDED 只能靠
+	# LD_LIBRARY_PATH 找到，box-launch.sh 里已固定为 /opt/reader/build。
+	for _l in libmupdf.so.25.1 libzip.so.5 libmujs.so.3 libgumbo.so.3; do
+		_src=""
+		for _d in "$READER_SYSROOT" "$ROOT/reader-test/sysroot/usr/lib/aarch64-linux-gnu"; do
+			[ -f "$_d/$_l" ] && { _src=$_d/$_l; break; }
+		done
+		if [ -n "$_src" ]; then
+			push_one "$(compat_src "$_src")" "/opt/reader/build/$_l" 755 "/opt/reader/build/$_l"
+		else
+			echo "  缺失  lib $_l（本地两个 sysroot 都没有，盒上 reader 起不来）"
+		fi
+	done
+}
+
+# 阅读器的字体与图标：37M 字体 + 7 个图标，仓库里不存（.gitignore 过 / 太大），
+# 源头是开发机的 ~/Desktop/reader/assets。没有就跳过并明说 —— 少了字体 reader
+# 不崩，只是全用内置位图字；桌面 run.sh 的 DESKTOP_FONT_DIR 也指着这儿。
+ensure_reader_assets() {
+	_src=${READER_ASSETS:-$HOME/Desktop/reader/assets}
+	if [ ! -d "$_src" ]; then
+		echo "  跳过 reader 字体/图标（本地没有 $_src）"
+		return 0
+	fi
+	for _f in "$_src"/fonts/*.ttf "$_src"/icons/*; do
+		[ -f "$_f" ] || continue
+		_rel=${_f#$_src/}
+		push_one "$_f" "/opt/reader/assets/$_rel" 644 "/opt/reader/assets/$_rel"
+	done
+}
+
+# 播放器控制面 libpctl.so（FFI 薄层）。以前 /opt/keybord/libpctl.so 与
+# /opt/desktop/bin/* 全靠手工 scp，换盒子就丢：pctl.lua 找不到库 → 音量/暂停/
+# 进度全部静默失灵，桌面看起来完全正常。和 v4l2hevc 一样「源码新才重编」。
+ensure_libpctl() {
+	_src=$ROOT/hevcdec/pctl_ffi.c
+	_bin=$ROOT/hevcdec/libpctl-aarch64.so
+	[ -f "$_src" ] || return 0
+	if [ ! -f "$_bin" ] || [ "$_src" -nt "$_bin" ]; then
+		if ! command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+			echo "  跳过 libpctl（本机没有 aarch64-linux-gnu-gcc）"
+			return 0
+		fi
+		if ! (cd "$ROOT/hevcdec" && make pctlffi CROSS=1 >/tmp/deploy-libpctl.log 2>&1); then
+			echo "  失败 libpctl 编译（见 /tmp/deploy-libpctl.log）"
+			FAILED=$((FAILED + 1))
+			return 1
+		fi
+		echo "  编译 hevcdec/libpctl-aarch64.so（$(wc -c < "$_bin") B）"
+	fi
+	# pctl.lua 的搜索顺序是 /opt/keybord/libpctl.so > /opt/desktop/bin/libpctl*.so，
+	# 两处都给一份，免得哪份先被找到、另一份成了旧版本。
+	push_one "$_bin" /opt/keybord/libpctl.so 755
+	push_one "$_bin" /opt/desktop/bin/libpctl.so 755
+}
+
+# kmsflip.so —— LD_PRELOAD 的 KMS 翻页补丁（direct-env.sh 在 KMSFLIP=1 时挂上）。
+# 以前只活在某次 dist 包里，换了盒子就等于没有补丁。源在 desktop/tools/kmsflip.c。
+ensure_kmsflip() {
+	_src=$ROOT/desktop/tools/kmsflip.c
+	_bin=$ROOT/build/kmsflip-aarch64.so
+	[ -f "$_src" ] || return 0
+	if [ ! -f "$_bin" ] || [ "$_src" -nt "$_bin" ]; then
+		if ! command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+			echo "  跳过 kmsflip（本机没有 aarch64-linux-gnu-gcc）"
+			return 0
+		fi
+		mkdir -p "$ROOT/build"
+		if ! aarch64-linux-gnu-gcc -O2 -fPIC -shared -Wall \
+			-I/usr/aarch64-linux-gnu/include -I/usr/aarch64-linux-gnu/include/drm \
+			-o "$_bin" "$_src" -ldl >/tmp/deploy-kmsflip.log 2>&1; then
+			echo "  失败 kmsflip 编译（见 /tmp/deploy-kmsflip.log）"
+			FAILED=$((FAILED + 1))
+			return 1
+		fi
+		echo "  编译 build/kmsflip-aarch64.so（$(wc -c < "$_bin") B）"
+	fi
+	push_one "$_bin" /opt/drm/kmsflip.so 755
 }
 
 # 单元落地后收尾：改了文件必须 daemon-reload 才生效，新盒子还得 enable 才不会
@@ -424,11 +625,11 @@ verify_bootstrap() {
 		echo "  失败 播放器  /opt/drm/v4l2hevc-aarch64 缺失（play.sh 找不到 BIN，起播即失败）"
 		bad=$((bad + 1))
 	fi
-	if ssh -n "$HOST" '[ -s /opt/lite/ws/AGENTS.md ]'; then
-		md5=$(ssh -n "$HOST" 'md5sum /opt/lite/ws/AGENTS.md' | cut -d' ' -f1)
-		echo "  AGENTS.md  /opt/lite/ws/AGENTS.md  $md5"
+	if ssh -n "$HOST" '[ -s /root/.local/share/lite/ws/AGENTS.md ]'; then
+		md5=$(ssh -n "$HOST" 'md5sum /root/.local/share/lite/ws/AGENTS.md' | cut -d' ' -f1)
+		echo "  AGENTS.md  /root/.local/share/lite/ws/AGENTS.md  $md5"
 	else
-		echo "  失败 AGENTS.md  /opt/lite/ws/AGENTS.md 缺失（lite 起来没有上下文，等于新手）"
+		echo "  失败 AGENTS.md  /root/.local/share/lite/ws/AGENTS.md 缺失（lite 起来没有上下文，等于新手）"
 		bad=$((bad + 1))
 	fi
 }
