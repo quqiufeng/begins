@@ -472,6 +472,7 @@ lib = require("ui.bookshelf").new({
     get_fonts = function() return f_body, f_title, f_page end,
     get_home = function() return home end,
     get_progress = function() return progress end,
+    get_book = function() return R.book end,
     save_state = function() store.save_state(state_file, progress) end,
     save_progress = function() v.save_progress() end,
     close_book = function() close_book() end,
