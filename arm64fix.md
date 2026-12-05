@@ -87,6 +87,17 @@ apt-get install -y \
 - **交叉编译器装在主机不装在盒**（`aarch64-linux-gnu-gcc`）：`deploy-opt.sh` 的 `ensure_grabplane`/`ensure_player`
   主机探不到就跳过、盒上那份不动。
 
+**A 拨已在 125 实测通过**（2026-12-05，`/var/log/provision-a.log` 128K 留档）：47 个包 350 个
+`Setting up`、零 `E:`/`Err:`，`dpkg-query` 全部 `install ok installed`。装机后 `/` 由 2.0G→3.2G（剩 9.9G）。
+版本口径：`gcc 12.2.0` / `cmake 3.25.1` / `ffmpeg 5.1.9` / `v4l2-ctl 1.22.1` / `sway 1.7` / `pactl 16.1` /
+`ctags 5.9.0` / `pip 23.0.1(python3.11)`。中文字体 5 族（文泉驿正黑/微米黑 + 各自 Mono、点阵）。
+`seatd` 装完**自动 active+enabled**（sway 免 root 起就靠它）。
+
+**注意 apt 会被 ssh 超时打断**：这条 install 在这台 A53 上跑了 4 分多钟，直接 `ssh 'apt-get install …'`
+本机侧等待超时后**盒上的 apt 仍在跑**（pid 存活、dpkg 持锁），别急着重跑 —— 先
+`pgrep -a apt-get` 确认，再 `for i in $(seq 1 100); do pgrep -x apt-get >/dev/null || break; sleep 3; done` 等它收尾，
+最后按上面两条（`grep -E "^(E:|Err:)"` + `dpkg-query` 遍历）验收。**全程写日志文件再 tail**，不要吃 stdout。
+
 ### 1.0b B 拨｜lite 发布时才装
 
 只有 `/opt` 下的东西存在或被调用才需要，提前装等于白占空间（openresty 全套 ~30M）。
