@@ -1,4 +1,4 @@
-#!/opt/reader/bin/luajit
+#!/usr/local/bin/luajit
 -- naveval.lua — 在盒上 chromium 的当前页面里 eval 一段 JS，打印结果（调试 browser-nav 用）
 --
 -- 用法: luajit naveval.lua <js文件> [端口，默认 9222]

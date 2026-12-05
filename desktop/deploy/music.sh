@@ -22,7 +22,7 @@ DIR=${MUSIC_DIR:-dav://192.168.1.53:5005/sata11-18072858035/mp3/无损}
 # 歌单生成器是 LuaJIT + libcurl FFI（复用桌面 core/dav.lua），不需要 python3
 LUAJIT=${MUSIC_LUA:-${LUAJIT:-}}
 if [ -z "$LUAJIT" ]; then
-	for c in /usr/local/bin/luajit /opt/desktop/bin/luajit /opt/reader/bin/luajit /usr/bin/luajit; do
+	for c in /usr/local/bin/luajit /opt/desktop/bin/luajit /usr/bin/luajit; do
 		[ -x "$c" ] && LUAJIT=$c && break
 	done
 fi

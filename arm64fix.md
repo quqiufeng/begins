@@ -141,7 +141,7 @@ apt-get install -y openresty openresty-openssl3 openresty-pcre2 openresty-zlib
 | 源码 | `~/Desktop/reader/third_party/luajit`（不是 `reader-test/luajit-aarch64/` 那份副本） |
 | 在哪编 | **盒子上**，`make -j4 BUILDMODE=mixed`（A53 4 核约 50s） |
 | 装哪 | `/usr/local/bin/luajit`（`luajit` 天然在 PATH 里，脚本/单元写绝对路径也只认这条） |
-| 不装哪 | `/opt/reader/bin/luajit` —— 历史副本，**新盒子不建、老盒子该删**，免得两份漂移 |
+| 不装哪 | `/opt/*/bin/`、`~/bin/` 之类第二份 —— 一份就够，多一份必漂移 |
 
 **为什么不能交叉编/拷二进制**：本机交叉 sysroot 是 Ubuntu **glibc 2.39**，
 `reader-test/build-luajit-aarch64.sh` 的产物 `.dynsym` 最高要 `GLIBC_2.38`，
@@ -157,7 +157,7 @@ ssh root@<盒> 'rm -rf /tmp/ljsrc && mkdir -p /tmp/ljsrc && tar xzf /tmp/ljsrc.t
   make -C /tmp/ljsrc clean >/dev/null 2>&1 && make -C /tmp/ljsrc -j4 BUILDMODE=mixed'
 # 3) 装到 /usr/local/bin，清掉历史副本，拉起 keybd
 ssh root@<盒> 'install -m755 /tmp/ljsrc/src/luajit /usr/local/bin/luajit &&
-  rm -f /opt/reader/bin/luajit && rmdir /opt/reader/bin 2>/dev/null
+  rm -rf /opt/reader/bin 2>/dev/null   # 只在老盒子上做：清掉早年那份副本
   /usr/local/bin/luajit -v && systemctl enable --now keybd && systemctl is-active keybd
   rm -rf /tmp/ljsrc /tmp/ljsrc.tgz'
 ```
@@ -178,7 +178,7 @@ bookworm 的 `libass9` 链 `.so.5`，自洽 —— 在新盒子上 `ldd` 一遍�
 **/opt 全量落地（125，同日）**：`tools/deploy-opt.sh --host root@192.168.1.125` 推 **87 个文件** +
 `grabplane-aarch64`(`6ba8d52c…`) + `v4l2hevc-aarch64`(`aa655aa6…`) + `/root/shot.sh` + `AGENTS.md`，
 `--verify-only` 报 **健康检查：通过**；`vmoused`/`openresty` active，`/root/v4l2hevc-aarch64` 已收编成软链。
-两项按条件跳过：`keybd`（盒上缺 `/opt/reader/bin/luajit`）、`display-adapt`（125 没有 `drm-setmode`）。
+两项按条件跳过：`keybd`（盒上缺 `/usr/local/bin/luajit`）、`display-adapt`（125 没有 `drm-setmode`）。
 `desktop` inactive 是 `ConditionResult=no` —— 条件是 lite 本体二进制，等 lite 自举装完自然满足。
 
 **onnxruntime 的坑**（§3.2）：这类 A53 上 `libonnxruntime1.21` **跑起来 SIGILL**，真跑 pip wheel 1.29；
