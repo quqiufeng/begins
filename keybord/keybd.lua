@@ -234,11 +234,12 @@ local function resolve_cached()
 end
 
 -- —— 动作执行 ——
--- luajit 必须是绝对路径：systemd 的 PATH 里没有 /opt/reader/bin，裸 `luajit`
+-- luajit 必须是绝对路径：systemd 的 PATH 不一定带 /usr/local/bin，裸 `luajit`
 -- 会 sh: luajit: not found → rc=127 → 每个动作都 FAILED（表现为遥控器完全没反应）。
+-- 正统位置只有 /usr/local/bin/luajit（盒上原生编）；/opt/reader/bin 那份是废副本，不列。
 local LUAJIT = os.getenv("LUAJIT_EXE")
 if not LUAJIT or LUAJIT == "" then
-	for _, c in ipairs({ "/opt/reader/bin/luajit", "/usr/local/bin/luajit", "/usr/bin/luajit" }) do
+	for _, c in ipairs({ "/usr/local/bin/luajit", "/usr/bin/luajit" }) do
 		local fh = io.open(c, "rb")
 		if fh then fh:close(); LUAJIT = c; break end
 	end

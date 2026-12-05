@@ -77,7 +77,7 @@ systemctl daemon-reload && systemctl enable --now keybd
 
 两个坑：
 
-1. **`ExecStart` 是两个绝对路径**（`/opt/reader/bin/luajit` + `/opt/keybord/keybd.lua`），
+1. **`ExecStart` 是两个绝对路径**（`/usr/local/bin/luajit` + `/opt/keybord/keybd.lua`），
    少一个就是 `203/EXEC` 的 `failed`，比 `inactive` 更难缠（`Restart=always`
    每 2s 撞一次）。所以 `ensure_units` 里加了一条守卫：这两个文件不齐就跳过
    `keybd`，只落文件不 enable。

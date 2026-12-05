@@ -276,13 +276,13 @@ ensure_units() {
 		ssh -n "$HOST" "[ -e /etc/systemd/system/$u.service ]" && units="$units $u"
 	done
 	[ -n "$units" ] || return 0
-	# keybd 的 ExecStart 是 /opt/reader/bin/luajit /opt/keybord/keybd.lua 两个绝对路径：
+	# keybd 的 ExecStart 是 /usr/local/bin/luajit /opt/keybord/keybd.lua 两个绝对路径：
 	# 少一个就是 203/EXEC 的 failed，而 failed 比 inactive 更糟（验证时会被当异常，
 	# 且 Restart=always 会每 2s 撞一次）。没装 reader 的盒子直接摘掉，别硬 enable。
 	# 注意它不握 card0（只抓 /dev/input/event*），play.sh 的 drm_sweep 不会碰它。
-	if ! ssh -n "$HOST" "[ -x /opt/reader/bin/luajit ] && [ -f /opt/keybord/keybd.lua ]"; then
+	if ! ssh -n "$HOST" "[ -x /usr/local/bin/luajit ] && [ -f /opt/keybord/keybd.lua ]"; then
 		units=$(echo " $units " | sed 's/ keybd / /' | sed 's/^ *//;s/ *$//')
-		echo "  跳过 keybd（盒上缺 /opt/reader/bin/luajit 或 /opt/keybord/keybd.lua）"
+		echo "  跳过 keybd（盒上缺 /usr/local/bin/luajit 或 /opt/keybord/keybd.lua）"
 		[ -n "$units" ] || { ssh -n "$HOST" "systemctl daemon-reload"; return 0; }
 	fi
 	# display-adapt 除了自己的脚本，还要 /usr/local/bin/drm-setmode（改分辨率用，仓库里
@@ -315,7 +315,7 @@ verify() {
 	# installed"，于是每个文件都被当成语法错（整段假警报）。loadfile 只过解析器。
 	# 文件名走环境变量传，不能当 luajit 的位置参数 —— 那样会把文件直接执行掉。
 	err=$(ssh "$HOST" 'LU=
-	for c in /opt/reader/bin/luajit luajit; do
+	for c in /usr/local/bin/luajit luajit; do
 		command -v "$c" >/dev/null 2>&1 && { LU=$c; break; }
 	done
 	if [ -z "$LU" ]; then echo "--找不到 luajit"; exit 0; fi
