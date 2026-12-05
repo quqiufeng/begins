@@ -108,7 +108,7 @@ lite 装不装、装哪版都不影响它。只有 `/opt` 下的东西存在或�
 | `openresty` + `-openssl3` `-pcre2` `-zlib` | §3 的 HTTP 面：h5 遥控、两个二维码 | **有（走 arm64 通道，见下）** |
 | `libonnxruntime1.21` + `-dev` | `ocrd`/`asrd`/`ttsd` 链 `libonnxruntime.so` | **无候选** |
 | `tesseract-ocr-chi-sim` (+`-eng`) | 只做 OCR 准确率对比，可整段跳过 | 有 |
-| `luajit` `lua-cjson` `lua-socket` | 兜底；`/opt/reader/bin/luajit` 由 lite **交叉编后部署**（bookworm 上需 2.36 sysroot 或盒上原生编，见下） | 有（系统包 2.1.0~beta3） |
+| `luajit` `lua-cjson` `lua-socket` | `lua-cjson`/`lua-socket` 装箱；**luajit 本体盒上原生编**装 `/usr/local/bin`（见下，不 apt、不交叉编） | 有（系统包 2.1.0~beta3，不用它） |
 | `libdrm-dev` `libgbm-dev` `libegl1` `libgles2` | 只有**在盒上重编**播放器才要，平时主机交叉编 | 有 |
 
 **openresty 怎么来（2026-12-05 在 125 实测通过）**：⚠️ **官方 `http://openresty.org/package/debian`
@@ -134,26 +134,41 @@ apt-get install -y openresty openresty-openssl3 openresty-pcre2 openresty-zlib
 `openresty/1.31.9.1`。磁盘 `/` 3.2G→3.3G。
 **另一条路（不联网）**：从 123 `dpkg-repack` 那 4 个包再 `dpkg -i`，但 123 没装 dpkg-repack、也没留 deb 缓存。
 
-**luajit 在盒上从来不是「拷过来的」**：它就是本仓库 `reader-test/build-luajit-aarch64.sh` 交叉编的
-（`CROSS=aarch64-linux-gnu-` + `BUILDMODE=mixed` → `reader-test/luajit-aarch64/src/luajit` → 推 `/opt/reader/bin/luajit`；
-盒上系统那份 `/usr/bin/luajit` 是 Debian 包，别混）。
+**luajit 一律「盒上原生编 + 装 `/usr/local/bin`」**（2026-12-05 定，别再把交叉产物或别人的二进制拷过去）：
 
-⚠️ **但这份交叉产物在 bookworm 上跑不起来**：本机交叉 sysroot 是 Ubuntu **glibc 2.39**，产出的 `.dynsym`
-最高要 `GLIBC_2.38`，而 125 是 **2.36** → `GLIBC_2.38 not found`。和「从 123 直接拷」同一个结局
-（123 那份 md5 `1286ec0e…` 同样要 2.38，只因 123 是 2.41 才没露馅）。**给 bookworm 盒子两条路**：
-换 2.36 的 aarch64 sysroot 交叉编，或盒上原生编 —— 125 实测后者 ~50s：
+| 项 | 定法 |
+|---|---|
+| 源码 | `~/Desktop/reader/third_party/luajit`（不是 `reader-test/luajit-aarch64/` 那份副本） |
+| 在哪编 | **盒子上**，`make -j4 BUILDMODE=mixed`（A53 4 核约 50s） |
+| 装哪 | `/usr/local/bin/luajit`（`luajit` 天然在 PATH 里，脚本/单元写绝对路径也只认这条） |
+| 不装哪 | `/opt/reader/bin/luajit` —— 历史副本，**新盒子不建、老盒子该删**，免得两份漂移 |
+
+**为什么不能交叉编/拷二进制**：本机交叉 sysroot 是 Ubuntu **glibc 2.39**，
+`reader-test/build-luajit-aarch64.sh` 的产物 `.dynsym` 最高要 `GLIBC_2.38`，
+bookworm(125) 是 **2.36** → `GLIBC_2.38 not found`；123 那份（md5 `1286ec0e…`）同理，只因 123 是 2.41 才没露馅。
+盒上原生编出来的只要 `GLIBC_2.34`，以后系统升级也不返工。
 
 ```sh
+# 1) 源码 → 盒子（不打包也行，tar 只是快）
 tar czf /tmp/ljsrc.tgz -C ~/Desktop/reader/third_party/luajit --exclude=.git .
-scp /tmp/ljsrc.tgz root@192.168.1.125:/tmp/
-ssh root@192.168.1.125 'mkdir -p /tmp/ljsrc && tar xzf /tmp/ljsrc.tgz -C /tmp/ljsrc &&
-  make -C /tmp/ljsrc clean >/dev/null 2>&1; make -C /tmp/ljsrc -j4 BUILDMODE=mixed'
-ssh root@192.168.1.125 'install -D -m755 /tmp/ljsrc/src/luajit /opt/reader/bin/luajit &&
-  /opt/reader/bin/luajit -v && systemctl enable --now keybd'
+scp /tmp/ljsrc.tgz root@<盒>:/tmp/
+# 2) 盒上原生编（约 50s）
+ssh root@<盒> 'rm -rf /tmp/ljsrc && mkdir -p /tmp/ljsrc && tar xzf /tmp/ljsrc.tgz -C /tmp/ljsrc &&
+  make -C /tmp/ljsrc clean >/dev/null 2>&1 && make -C /tmp/ljsrc -j4 BUILDMODE=mixed'
+# 3) 装到 /usr/local/bin，清掉历史副本，拉起 keybd
+ssh root@<盒> 'install -m755 /tmp/ljsrc/src/luajit /usr/local/bin/luajit &&
+  rm -f /opt/reader/bin/luajit && rmdir /opt/reader/bin 2>/dev/null
+  /usr/local/bin/luajit -v && systemctl enable --now keybd && systemctl is-active keybd
+  rm -rf /tmp/ljsrc /tmp/ljsrc.tgz'
 ```
 
-产物 `LuaJIT 2.1.1780076327`、592824B、只要 `GLIBC_2.34` ✓ → `keybd` 立刻 active+enabled
-（`deploy-opt.sh` 里「缺 `/opt/reader/bin/luajit` 就跳过 keybd」的前提消失，下次全量推会自动收编）。
+实测（125）：`LuaJIT 2.1.1780076327`、592,824B、只依赖 `GLIBC_2.34` → `keybd` active+enabled，
+日志 `ready learn=false grab=true dispatch=exec`。123 上 `/usr/local/bin/luajit` 是 2.1.1795966072，同样原生编、同样 PATH 内。
+
+**引用它的地方已全部改成 `/usr/local/bin/luajit`**：`desktop/deploy/keybd.service`(ExecStart)、
+`desktop/deploy/keybd-pathfix.conf`(PATH + `LUAJIT_EXE`)、`tools/deploy-opt.sh`(keybd 启用判据、
+语法检查的候选顺序)、`hevcdec/deploy.sh`、`keybord/tools/rk.sh`、`reader-test/fdprobe.sh`。
+`deploy-opt.sh` 里「缺 `/usr/local/bin/luajit` 就跳过 keybd」这条前提，新盒子装完它就自动收编。
 
 **B 拨在 125 实测（2026-12-05）**：`luajit liblua5.1-0-dev lua-cjson lua-socket libdrm-dev libgbm-dev`
 装完零错误（`libegl1/libgles2/libgbm1/libdrm2` 系统本来就带）。

@@ -11,7 +11,7 @@ set -u
 
 HOST=${HOST:-192.168.1.121}
 PORT=${PORT:-22}
-LUAJIT=${LUAJIT:-/opt/reader/bin/luajit}   # 系统 luajit deb 已卸载
+LUAJIT=${LUAJIT:-/usr/local/bin/luajit}    # 盒上原生编那份（源码见 arm64fix.md）
 DEST=${DEST:-/opt/keybord}
 OUT=${OUT:-/tmp/r/last.png}
 SHOT=1

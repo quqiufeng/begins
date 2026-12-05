@@ -3,8 +3,9 @@
 # 所以单元必须跟着部署一起落盘，别只是盒上有一份。
 #
 # ExecStart 用绝对路径的 luajit：PATH 里命中哪个 luajit 不确定（盒上有多份）。
-# 缺 /opt/reader/bin/luajit 或 /opt/keybord/keybd.lua 时 deploy 会跳过 enable，
-# 否则就是 203/EXEC 的 failed。
+# luajit 唯一正统位置是 /usr/local/bin/luajit（盒上原生编，源码取
+# ~/Desktop/reader/third_party/luajit，见 kernel/arm64fix.md）。缺它或
+# /opt/keybord/keybd.lua 时 deploy 会跳过 enable，否则就是 203/EXEC 的 failed。
 [Unit]
 Description=keybd remote/keyboard dispatcher (LuaJIT, per-app automation)
 After=multi-user.target
@@ -18,7 +19,7 @@ Environment=GRAB=1
 Environment=REPEAT_MS=220
 Environment=DEDUP_MS=40
 Environment=DISPATCH=exec
-ExecStart=/opt/reader/bin/luajit /opt/keybord/keybd.lua
+ExecStart=/usr/local/bin/luajit /opt/keybord/keybd.lua
 Restart=always
 RestartSec=2
 StandardOutput=append:/tmp/keybd.log
