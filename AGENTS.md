@@ -1,0 +1,58 @@
+# AGENTS.md — kernel 工作区入口（lite 每轮自动注入这份）
+
+`lua/core/prompt.lua:26` 只认 `cwd/AGENTS.md`、`cwd/CLAUDE.md`、`cwd/.lite/instructions.md`，**上限 16000 字节，
+超出静默截尾**。所以作战手册 `docs/x98h-AGENTS.md`（19264 字节）没有直接当本文件用——尾巴 §8「干活顺序」
+正好会被切掉。本文件只放「不读就踩坑」的规矩和索引，细节一律去 `docs/x98h-AGENTS.md`。
+
+## 0 知识来源与冲突优先级
+
+**代码 > gitlog > AGENTS.md > mem.bin**（来源 `~/.local/share/lite/AGENTS.md:190`）。冲突时**代码赢**，
+顺手修注解。commit subject 做目录、body 记「为什么」。`mem.bin` 不是真相，只是缓存。
+
+## 1 动手前必须查（本章是拿血换的）
+
+**不可回退的动作**——编内核、换内核、动 `/boot`、改分辨率、改 `boot.cmd`/`uEnv.txt`、刷机、重装系统包——
+动手前**先按顺序查完三样，再碰键盘**：
+
+1. `git log --oneline -15` + 相关目录的提交 body（基线版本、config 快照、坑都在这儿）。
+2. 本仓库对应章节：`x98h.md` §9（内核 7.2.12 从零编到装机）、`X96max.md`/`x96Kernel.md`（121）、
+   `arm64fix.md`（arm64 缺件与部署）、`trim.md`（裁剪记录）。
+3. `recall` 一次（关键词用机器名/内核版本/动作名）。
+
+**只要盒子换了 SoC，也先去照抄别人的流程再看差在哪。** 换板子改变的是 dtb/config/board 目录，
+**不改变「源码从 NAS 取、config 用树内 defconfig、单槽推 /boot、验 uname -r」这套流程**。
+
+**反面教材（2026-12-05，125）**：只读了盒子的 `/etc/ophub-release`（`KERNEL_VERSION='6.18.37'`）就以为
+必须跟着 ophub 6.18 基线，去 GitHub 拉 2.2G 的 `linux-6.18.y` 编了一夜，最后全删。仓库第 46 行一句话就是
+答案：「**换内核**：在 `~/kernel/src/linux-7.2.12` 上用树内 `defconfig-h618-x98h`」。121 的出厂 `6.18.59-ophub`
+也是**整套删掉换自编**——换基线是常规操作，不是禁区。`/etc/ophub-release` 是盒子在描述自己，**不是操作指南**。
+
+## 2 三台机器（别串台）
+
+| | 主机 | SoC / 内核 | 屏 |
+|---|---|---|---|
+| 123 | `root@192.168.1.123` X98H | H618 / `7.2.12-x98`（自编，`/boot` **单槽 Image**，`boot.cmd` 写死无菜单） | BenQ 2560x1440@60 |
+| 121 | `root@192.168.1.121` X96Max | S905X2 / `7.2.12-x96-trim` | SONY 3840x2160 |
+| 125 | `root@192.168.1.125` X88 Pro X3 | S905X3 sm1 / 出厂 `6.18.37-ophub` | BenQ（`uEnv.txt` 必须保留 `video=HDMI-A-1:1920x1080@60e`） |
+
+125 注意：删掉 `uEnv.txt` 里的 `video=` → connector 假报 `disconnected`、`kmsdrm not available`；
+强推 `2560x1440@60e` → meson 拒 `User-defined mode not supported`，退 1024x768。
+
+## 3 常用索引
+
+| 想知道 | 看 |
+|---|---|
+| 盒子作战手册（socket/截屏/坑） | `docs/x98h-AGENTS.md`（230 行，全部读完，不要只读前 16000 字节） |
+| lite 自身怎么改 | `~/.local/share/lite/AGENTS.md` |
+| 内核 7.2.12 从零编/装/回滚 | `x98h.md` §9（9.0 源码从 NAS、9.3 config、9.5 编译、9.6 安装、9.8 回滚） |
+| arm64 缺件/部署/装包 | `arm64fix.md` |
+| 交叉编译与打包 | `arm64_build.md` |
+
+**读手册 = `read docs/x98h-AGENTS.md` 读全 230 行。`grep` 几个关键词不算读过**
+（2026-12-05 教训：编 kernel 前只 grep 关键词，没读 §1/§9，也没 `git log`，白编一夜）。
+
+## 4 用户口径（现行）
+
+- **不做验证性测试，直接改**；**不提转码/降分辨率，4K 原样播**；**多 SoC 一份源码运行期判断**（禁 `#if MPLANE`）。
+- **文档一律写本目录**；**讨厌备份**（别加 `.bak`）；**别乱扩范围**（越界会被 esc 打断）。
+- 近期明确要求：**别再写部署文档，直接做功能验收**。
