@@ -5,7 +5,7 @@
 --   luajit /root/memdump.lua <dir> <关键字>         # key/value 里含关键字的才出
 --   luajit /root/memdump.lua <dir> '' -a           # -a 连 /msg/ /turn/ 原文一起出
 --
--- 盒上跑法：/opt/reader/bin/luajit（不在 PATH）；liblite_cache.so 由 ffi.libfind 找。
+-- 盒上跑法：/usr/local/bin/luajit；liblite_cache.so 由 ffi.libfind 找。
 -- 只做 search_prefix，不 set/del/sync，所以对正在跑的 lite serve 无影响。
 
 local LITE_LUA = os.getenv("LITE_LUA") or "/root/.local/share/lite/lua"

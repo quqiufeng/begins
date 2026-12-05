@@ -1,6 +1,6 @@
 #!/bin/bash
 # 用法: measure.sh <标签>   —— 对当前 chromium 页面测 fps + 每核 CPU + 内存
-L=/opt/reader/bin/luajit
+L=/usr/local/bin/luajit
 TAG=${1:-run}
 SID=$(ps -o sid= -p $(pgrep -x cage) | tr -d ' ')
 MPID=$(ps -eo pid=,sid=,args= | awk -v s=$SID '$2==s && /--type=renderer/ {print $1; exit}')

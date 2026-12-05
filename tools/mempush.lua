@@ -8,7 +8,7 @@
 -- append-only 的行式文件，lite 每次 recall 都会扫它（本地结果之后最多取 3 条），
 -- 所以外部写进去立刻生效、不用重启、不用抢锁。
 --
--- 盒上跑法：**必须用 /root/.local/share/lite/tools/lite-lua**，不能用 /opt/reader/bin/luajit
+-- 盒上跑法：**必须用 /root/.local/share/lite/tools/lite-lua**，不能用普通 luajit
 -- （后者没有 cjson，core.memdb 第 21 行就 require 不到）。
 -- origin 建议别用本机默认名（armbian-root 之类），标明是外部注入的，读的人一眼能分辨可信度。
 

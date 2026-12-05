@@ -1242,7 +1242,7 @@ ffmpeg -f rawvideo -pix_fmt bgr0 -s 2560x1440 -i plane.raw -frames:v 1 wx.png
 
 - sway 走 libinput + seatd（第 4 节那条链的合成器版），**鼠标可用**：微信里点联系人/滚动都行。
 - 2.4G 遥控器（`XING WEI 2.4G USB`）的 4 个键盘类接口 `event1/2/4/5/6` 被
-  **`keybd.service`（/opt/reader/bin/luajit /opt/keybord/keybd.lua，config `grab=true`）独占**，
+  **`keybd.service`（/usr/local/bin/luajit /opt/keybord/keybd.lua，config `grab=true`）独占**，
   而 keybd 没有建 uinput 虚拟键盘（`/proc/bus/input/devices` 里没有虚拟设备，`/dev/uinput` 空闲），
   所以遥控器按键到不了 sway/微信。
 - 要用遥控器，二选一（都**未做**）：
@@ -1322,7 +1322,7 @@ exec dbus-run-session -- cage -- chromium \
 
 ```bash
 scp tools/chrome3/inject.lua tools/cdp/cdp_do.lua /tmp/ytcookies.lua x98h:/root/
-ssh x98h '/opt/reader/bin/luajit /root/inject.lua /root/ytcookies.lua 9222 https://www.youtube.com/'
+ssh x98h '/usr/local/bin/luajit /root/inject.lua /root/ytcookies.lua 9222 https://www.youtube.com/'
 # [page] about:blank
 # [cookie] 注入成功 228 / 失败 0
 # [check] {"avatar":true,"signin_btn":false,"vids":..,"thumbs":..,"name":"..."}
@@ -1408,7 +1408,7 @@ luajit export_cookies.lua ~/.config/google-chrome/Default /tmp/ytcookies.lua you
 
 实测对齐：本机 3331 行，`youtube` 命中 97 条、`youtube,.google` 命中 227 条，**逐字段与旧 py 版输出完全一致**。
 
-**B. `inject_yt.lua`（盒上跑，`/opt/reader/bin/luajit`；WS/CDP 库用 `cdplib.lua`）**
+**B. `inject_yt.lua`（盒上跑，`/usr/local/bin/luajit`；WS/CDP 库用 `cdplib.lua`）**
 
 库文件 `cdplib.lua` = `tools/cdp/cdp_do.lua` 前 413 行的库部分 + 导出表，别重复造：
 `lib.http_get_json_list()`、`lib.ws_open(path)`、`lib.jenc/jdec`。
@@ -1521,7 +1521,7 @@ print(string.format("[cookie] 注入成功 %d / 失败 %d", ok, fail))
 ```bash
 ~/.local/share/lite/third_party/luajit/src/luajit tools/chrome3/export_cookies.lua \
   ~/.config/google-chrome/Default /tmp/wb.lua weibo.com,weibo.cn
-ssh x98h 'bash /root/startcage.sh wb && /opt/reader/bin/luajit /root/inject.lua wb'
+ssh x98h 'bash /root/startcage.sh wb && /usr/local/bin/luajit /root/inject.lua wb'
 ```
 
 **2026-11-27 合订后实测（123，2560x1440）**：
@@ -1538,6 +1538,6 @@ CDP ready after 2x0.5s
 （只影响那个字段，不影响判据）。
 
 两个必须记住的细节：
-1. **盒上没有 `luajit` 在 PATH**，要写全 `/opt/reader/bin/luajit`（§17 的老坑）。
+1. luajit 在 `/usr/local/bin/luajit`（PATH 里有），文档里写全是为了稳（§17 的老坑）。
 2. **CDP 端口由 `cdplib.lua` 加载时的全局 `arg[3]` 决定**，所以 `inject.lua` 在 `dofile("/root/cdplib.lua")`
    **之前**先 `arg = { [3] = port }`，否则第 4 个参数（端口）静默失效。

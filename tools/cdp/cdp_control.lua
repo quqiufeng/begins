@@ -1,4 +1,4 @@
-#!/opt/reader/bin/luajit
+#!/usr/local/bin/luajit
 -- cdp_control.lua —— 纯 LuaJIT 单文件 CDP 客户端（零外部依赖）
 --   * TCP  : LuaJIT FFI 直接调 libc socket/connect/send/recv
 --   * WS   : 手写 RFC6455 握手 + frame 编解码（含 SHA-1 / Base64）
