@@ -71,7 +71,7 @@ M.hold = { ["C-3"] = "nav.theme" }   -- 按住 ≥ CFG.hold_ms（默认 700ms）
 - **控制口/命令行（`act.lua`、测试脚本、`{"cmd":"key"}`）不受影响**：它们只发按下
   没有抬起，走长按逻辑会把动作挂住，所以 `devname` 是 `ctl`/`cli` 时直接派发 `M.map`。
 - 日志分得清：`short C-3 ... -> nav.menu ok` / `hold C-3 ... -> nav.theme ok`。
-- 实测用 `tools/vkey.lua`：`VKEY_NAME=vremote-test /opt/reader/bin/luajit tools/vkey.lua ctrl+3`
+- 实测用 `tools/vkey.lua`：`VKEY_NAME=vremote-test /usr/local/bin/luajit tools/vkey.lua ctrl+3`
   （短按）、`VKEY_NAME=vremote-test VKEY_HOLD=0.9 ... vkey.lua hold:ctrl+3`（0.9s 长按，
   该过 0.7s 阈值）。`VKEY_NAME` 必须换个名字 —— 默认 `vkeybd-test` 含 `keybd-`，
   keybd 会当成自己的 uinput 键盘排除掉。

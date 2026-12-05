@@ -50,7 +50,7 @@ done
 # 只查这两个 lua；music.sh 是 sh，用 sh -n。
 ssh "root@$HOST" '
 L=""
-for c in /opt/reader/bin/luajit /usr/local/bin/luajit /opt/desktop/bin/luajit /usr/bin/luajit; do
+for c in /usr/local/bin/luajit /opt/desktop/bin/luajit /usr/bin/luajit; do
 	[ -x "$c" ] && L=$c && break
 done
 for f in '"$DEST"'/pl-osd.lua '"$DEST"'/gen-music-playlist.lua; do

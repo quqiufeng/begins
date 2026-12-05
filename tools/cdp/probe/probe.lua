@@ -1,4 +1,4 @@
-#!/opt/reader/bin/luajit
+#!/usr/local/bin/luajit
 -- cdp_do.lua —— 通用 CDP 执行器（零依赖，库部分与 cdp_control.lua 同源）
 --   用法: luajit cdp_do.lua <url> <js表达式> [port]
 --   例:   luajit cdp_do.lua https://www.bing.com "document.title" 9222

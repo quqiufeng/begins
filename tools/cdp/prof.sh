@@ -1,7 +1,7 @@
 #!/bin/bash
 # 用法: prof.sh <标签> [秒]  —— 按进程归集 CPU + 渲染/GPU 进程热点线程
 TAG=${1:-run}; SEC=${2:-8}
-L=/opt/reader/bin/luajit
+L=/usr/local/bin/luajit
 SID=$(ps -o sid= -p $(pgrep -x cage) | tr -d ' ')
 PL=""
 for p in $(ps -eo pid=,sid= | awk -v s=$SID '$2==s{print $1}'); do

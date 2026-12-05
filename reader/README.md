@@ -26,7 +26,7 @@
 | --- | --- | --- |
 | `/opt/reader/assets/` | 37 M | `fonts/`、`icons/` 字体与图标资源 |
 | `/opt/reader/build/` | 74 M | 构建中间件 |
-| `/usr/local/bin/luajit` | 盒上原生编（源码 `~/Desktop/reader/third_party/luajit`） | 唯一正统位置，**`luajit` 已在 PATH 里**，脚本里直接写 `luajit` 即可；`/opt/reader/bin/luajit` 已废 |
+| `/usr/local/bin/luajit` | 盒上原生编（源码 `~/Desktop/reader/third_party/luajit`） | 唯一正统位置，**`luajit` 已在 PATH 里**，脚本里直接写 `luajit` 即可 |
 | `/opt/reader/lib/luajit` | 591,960 B | 同上 |
 | `/opt/reader/lib/libluajit.so` | 593,464 B | 共享库 |
 
