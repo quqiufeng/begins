@@ -26,8 +26,8 @@ VTCON=${VTCON_BIND:-/sys/class/vtconsole/vtcon1/bind}
 MEMLOCK=${MEMLOCK_PATH:-/root/.local/share/lite-serve/mem.lock}
 LOG=${LITE_LOG:-/tmp/lite-tty.log}
 VT=${TERM_VT:-1}
-# 运行时在 $HOME/.local/share/lite（pip/包管理器口径，非 /opt）：模型仍 /opt/models，
-# 记忆索引 $LITE_HOME/memdb。旧盘位 /opt/lite 只留 ws 的历史产物，别再往那装。
+# 运行时只认 $HOME/.local/share/lite（pip/包管理器口径），没有 /opt/lite 这回事：
+# 模型仍是 /opt/models，记忆索引 $LITE_HOME/memdb。
 export LITE_HOME=${LITE_HOME:-/root/.local/share/lite}
 export LITE_MODELS=${LITE_MODELS:-/opt/models}
 export LITE_MEMDB_DIR=${LITE_MEMDB_DIR:-/root/.local/share/lite/memdb}
