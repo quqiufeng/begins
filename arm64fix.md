@@ -98,23 +98,55 @@ apt-get install -y \
 `pgrep -a apt-get` 确认，再 `for i in $(seq 1 100); do pgrep -x apt-get >/dev/null || break; sleep 3; done` 等它收尾，
 最后按上面两条（`grep -E "^(E:|Err:)"` + `dpkg-query` 遍历）验收。**全程写日志文件再 tail**，不要吃 stdout。
 
-### 1.0b B 拨｜lite 发布时才装
+### 1.0b B 拨｜h5 遥控 / OCR / 语音要的服务与库（**跟 lite 本体无关**）
 
-只有 `/opt` 下的东西存在或被调用才需要，提前装等于白占空间（openresty 全套 ~30M）。
+B 拨不是「lite 的一部分」，是**盒子的系统服务**：h5 遥控和两个二维码跑在 openresty 上，
+lite 装不装、装哪版都不影响它。只有 `/opt` 下的东西存在或被调用才需要，提前装等于白占空间（openresty 全套 ~30M）。
 
 | 包 | 谁要它 | 125(bookworm) 有吗 |
 |---|---|---|
-| `openresty` + `-openssl3` `-pcre2` `-zlib` | §3 的 HTTP 面：h5 遥控、两个二维码 | **无候选** |
+| `openresty` + `-openssl3` `-pcre2` `-zlib` | §3 的 HTTP 面：h5 遥控、两个二维码 | **有（走 arm64 通道，见下）** |
 | `libonnxruntime1.21` + `-dev` | `ocrd`/`asrd`/`ttsd` 链 `libonnxruntime.so` | **无候选** |
 | `tesseract-ocr-chi-sim` (+`-eng`) | 只做 OCR 准确率对比，可整段跳过 | 有 |
 | `luajit` `lua-cjson` `lua-socket` | 兜底；正文跑自编 `/opt/reader/bin/luajit` | 有 |
 | `libdrm-dev` `libgbm-dev` `libegl1` `libgles2` | 只有**在盒上重编**播放器才要，平时主机交叉编 | 有 |
 
-**openresty 怎么来**：123 上装的是 `1.31.9.1-1~bookworm1`，来源是 OpenResty 官方 bookworm 仓库，
-但 `/etc/apt/sources.list.d/` 里**源文件已不在**（`apt-cache policy` 只剩 `100 /var/lib/dpkg/status`）。两条路：
-① 加官方源：`wget -O - https://openresty.org/package/pubkey.gpg | gpg --dearmor -o /usr/share/keyrings/openresty.gpg`，
-然后 `deb [signed-by=…] http://openresty.org/package/debian bookworm openresty`（125 正好 bookworm，后缀对得上）；
-② 从 123 直接取 4 个 deb：`dpkg-repack openresty openresty-openssl3 openresty-pcre2 openresty-zlib`（无源，`apt-get download` 拿不到）。
+**openresty 怎么来（2026-12-05 在 125 实测通过）**：⚠️ **官方 `http://openresty.org/package/debian`
+根本没有 arm64** —— 它的 `InRelease` 写着 `Architectures: i386 amd64 source`，加进去 `apt-get update`
+会「成功」但 `openresty` 候选恒为空（`-qq` 把提示吞了，我第一次就栽在这）。arm64 是**独立通道**：
+
+```sh
+# key：2023 前的 pubkey.gpg 与 2025 的 pubkey2.gpg 都合并进去
+curl -sS -o /tmp/k1.gpg https://openresty.org/package/pubkey.gpg
+curl -sS -o /tmp/k2.gpg https://openresty.org/package/pubkey2.gpg
+gpg --dearmor < /tmp/k1.gpg > /tmp/d1.bin; gpg --dearmor < /tmp/k2.gpg > /tmp/d2.bin
+cat /tmp/d1.bin /tmp/d2.bin > /usr/share/keyrings/openresty.gpg
+# 源：路径里多一层 /arm64
+echo "deb [signed-by=/usr/share/keyrings/openresty.gpg] http://openresty.org/package/arm64/debian bookworm openresty" \
+  > /etc/apt/sources.list.d/openresty.list
+apt-get update
+apt-get install -y openresty openresty-openssl3 openresty-pcre2 openresty-zlib
+```
+
+实测拉到的版本与 123 对齐：`openresty 1.31.9.1-1~bookworm1`、`-openssl3 3.5.10-1~bookworm1`、
+`-pcre2 10.49-1~bookworm1`、`-zlib 1.3.2-2~bookworm1`；装完 `systemctl is-active openresty` = **active**、
+`is-enabled` = **enabled**（unit 自动 enable，不用手工）。`/usr/local/openresty/nginx/sbin/nginx -v` 报
+`openresty/1.31.9.1`。磁盘 `/` 3.2G→3.3G。
+**另一条路（不联网）**：从 123 `dpkg-repack` 那 4 个包再 `dpkg -i`，但 123 没装 dpkg-repack、也没留 deb 缓存。
+
+**别从 123 直接拷 ELF**：`/opt/reader/bin/luajit` 是 glibc 2.38 编的（123 是 trixie），
+125 是 bookworm 的 **2.36**，拷过去 `GLIBC_2.38 not found` 直接跑不起来 —— 必须 125 本地重编或由 lite 自举装。
+
+**B 拨在 125 实测（2026-12-05）**：`luajit liblua5.1-0-dev lua-cjson lua-socket libdrm-dev libgbm-dev`
+装完零错误（`libegl1/libgles2/libgbm1/libdrm2` 系统本来就带）。
+⚠️ **不要照 123 的 `ldd` 抄缺库**：123 上看到的 `libunibreak.so.6` 是 trixie 的 `libass9` 要的，
+bookworm 的 `libass9` 链 `.so.5`，自洽 —— 在新盒子上 `ldd` 一遍自己的 ELF 才作数。
+
+**/opt 全量落地（125，同日）**：`tools/deploy-opt.sh --host root@192.168.1.125` 推 **87 个文件** +
+`grabplane-aarch64`(`6ba8d52c…`) + `v4l2hevc-aarch64`(`aa655aa6…`) + `/root/shot.sh` + `AGENTS.md`，
+`--verify-only` 报 **健康检查：通过**；`vmoused`/`openresty` active，`/root/v4l2hevc-aarch64` 已收编成软链。
+两项按条件跳过：`keybd`（盒上缺 `/opt/reader/bin/luajit`）、`display-adapt`（125 没有 `drm-setmode`）。
+`desktop` inactive 是 `ConditionResult=no` —— 条件是 lite 本体二进制，等 lite 自举装完自然满足。
 
 **onnxruntime 的坑**（§3.2）：这类 A53 上 `libonnxruntime1.21` **跑起来 SIGILL**，真跑 pip wheel 1.29；
 `-dev` 只留头文件做编译参考。所以 B 拨里它与 tesseract 都可推后，等 OCR/语音那条线真要用再装。
