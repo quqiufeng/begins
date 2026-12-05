@@ -154,7 +154,7 @@ DRM master；master 在 desktop/player 手里时只会 EACCES。所以按「屏�
 - **全树四件事都在它下面，没有第二个落点**：`tools/`（`lite`/`lua.sh`/`serve_up.sh`/`build.sh`）、
   `bin/`（`asrd`/`ttsd`/`ocrd`/`asrctl`/`lite-rms`）、`lib/`（`libocr_simple.so`/`liblite_*.so`/`libmd4c.so.0`/
   `libz.so.1`/`sherpa/`）、`third_party/`（sherpa-onnx 二进制）。模型是唯一例外 → `/opt/models`（`LITE_MODELS`）。
-- **别往 `/opt/lite` 装**：旧盘位在 125 上已整个删掉，别的盒上若有也只是 `ws/AGENTS.md` 残留。谁往那装谁改错地方——
+- **不存在 `/opt/lite`**：那是早期盘位，123/125 都已迁到 `$HOME/.local/share/lite` 并删掉旧目录，谁再往 `/opt` 装谁改错地方——
   改之前先 `readlink -f $(which lite)` 确认。旧版本目录 `<LITE_HOME>.old-*`，别删，回滚用。
 - **我们这边的脚本一律以它为准**（不是 lite 迁就我们）：`desktop/deploy/lite.sh` 的 `LITE_BIN`/`LITE_HOME`/
   `LITE_MEMDB_DIR`/`LITE_MEMORY_DIR`、`desktop/deploy/view.sh` 的 `cd …/lite/ws`、`desktop/tools/lite-send` 的
