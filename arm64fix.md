@@ -24,7 +24,103 @@
 
 ---
 
-## 1. apt 安装（48 个包，按时序分组）
+## 0.1 开机头两件事：免密 + 国内源
+
+裸 Armbian 能 `ssh root@<ip>` 进（出厂口令常见 `1234`）之后先做这两步，否则每条命令要密码、每个包几十 KB/s。
+
+**① 免密**：本机 `~/.ssh/id_ed25519` 一把钥匙通吃 121/123/125。
+
+```sh
+sshpass -p <口令> ssh root@$IP 'mkdir -p /root/.ssh&&chmod 700 /root/.ssh&&cat >>/root/.ssh/authorized_keys&&chmod 600 /root/.ssh/authorized_keys' < ~/.ssh/id_ed25519.pub
+```
+
+`~/.ssh/config` 照 121/123 那段抄（`IdentitiesOnly yes` + `ControlMaster auto`/`ControlPath ~/.ssh/cm/%r@%h:%p`/
+`ControlPersist 10m`/`ServerAliveInterval 30`），别名一带多写（`Host 125 x96x3 sm1`）。
+验收**必须** `ssh -o BatchMode=yes -o PreferredAuthentications=publickey 125`：BatchMode 不给密码提示，过了才是真免密；
+只敲 `ssh 125` 会把刚输过的密码误当成功。
+
+**② 国内源**：Armbian 是 Debian 12 `bookworm`，源走 **deb822**（`/etc/apt/sources.list.d/*.sources`），
+`/etc/apt/sources.list` 可能是空的，**别改它**。只换 `URIs:` 一行，`Suites/Components/Signed-By` 原样留：
+
+| 文件 | 原 | 换 |
+|---|---|---|
+| `debian.sources` | `deb.debian.org/debian`、`security.debian.org` | `mirrors.aliyun.com/debian`、`/debian-security` |
+| `armbian.sources` | `apt.armbian.com` | `mirrors.aliyun.com/armbian` |
+| `armbian-config.sources` | `github.armbian.com/configng` | **不动**（国内 ~1s，无镜像） |
+
+阿里云实测 119ms（清华 212 / 中科大 229 / 交大 212，都通）；`apt-get update` 67MB **13s（5.2MB/s）**，
+换前 Debian 177KB/s、security 36KB/s。改完必须无 `E:`/`NO_PUBKEY`/`404`。
+`update` 墙钟 20s+ 多半不是网络：`apt-file` 拉 18 个 `Contents`（lists 109MB），A53 解析纯 CPU。
+Armbian 源含内核包，升级前确认别顶掉当前内核。
+
+---
+
+## 1. apt 安装（分两拨）
+
+参考机 123 是 **Debian 13 trixie**，新盒子 125（X88 Pro X3 / S905X3）是 **Debian 12 bookworm**：
+`apt-mark showmanual` 543 vs 479，差集 100+ 个包名，**照抄列表必炸** —— `libglib2.0-0t64`→`libglib2.0-0`、
+`libssl3t64`→`libssl3`、`gcc-14`→`gcc-12`、`python3.13`→`python3.11`、
+`fonts-dejavu-mono` 在 bookworm **根本没有**（用 `fonts-dejavu-core`，2.37-6）。
+所以按**什么时候要**分两拨，不按机器抄列表。
+
+### 1.0 A 拨｜自装底座（跟 lite 无关，开完机就装）
+
+缺了「能开机但没法干活」：没编辑器、没编译器、没中文字体、没 ffmpeg、没 `v4l2-ctl`。
+已在 125 上逐个核过 `apt-cache policy`，**下面每个包都有候选**。
+
+```sh
+export DEBIAN_FRONTEND=noninteractive
+apt-get update
+apt-get install -y \
+  build-essential cmake pkg-config gdb git curl strace vim fzf universal-ctags file zstd \
+  fonts-wqy-zenhei fonts-wqy-microhei fonts-dejavu-core fonts-hack fonts-jetbrains-mono \
+  sway cage seatd grim wtype wl-clipboard wayland-utils xdg-desktop-portal xdg-desktop-portal-wlr \
+  zenity dbus-x11 dconf-cli ibus ibus-libpinyin ibus-gtk3 \
+  ffmpeg v4l-utils pulseaudio-utils alsa-utils adb bluez \
+  python3-pip python3-dbus-next python3-libgpiod python3-cffi-backend \
+  msmtp msmtp-mta opencc sqlcipher systemd-zram-generator \
+  libsdl2-2.0-0 libsdl2-image-2.0-0 libsdl2-ttf-2.0-0 fbterm
+```
+
+- `sway` 顺带装 `swaybg`+`libjson-c5`，**微信的合成器就是它**（缺了静默回退 `cage`，见 `arm64_app.md`）。
+- `v4l-utils` 给 `v4l2-ctl`（`usb.lua` 依赖）；`pulseaudio-utils` 给 `pactl`。`universal-ctags` 给 lens 建索引，`fzf` 给 lite 交互。
+- **交叉编译器装在主机不装在盒**（`aarch64-linux-gnu-gcc`）：`deploy-opt.sh` 的 `ensure_grabplane`/`ensure_player`
+  主机探不到就跳过、盒上那份不动。
+
+### 1.0b B 拨｜lite 发布时才装
+
+只有 `/opt` 下的东西存在或被调用才需要，提前装等于白占空间（openresty 全套 ~30M）。
+
+| 包 | 谁要它 | 125(bookworm) 有吗 |
+|---|---|---|
+| `openresty` + `-openssl3` `-pcre2` `-zlib` | §3 的 HTTP 面：h5 遥控、两个二维码 | **无候选** |
+| `libonnxruntime1.21` + `-dev` | `ocrd`/`asrd`/`ttsd` 链 `libonnxruntime.so` | **无候选** |
+| `tesseract-ocr-chi-sim` (+`-eng`) | 只做 OCR 准确率对比，可整段跳过 | 有 |
+| `luajit` `lua-cjson` `lua-socket` | 兜底；正文跑自编 `/opt/reader/bin/luajit` | 有 |
+| `libdrm-dev` `libgbm-dev` `libegl1` `libgles2` | 只有**在盒上重编**播放器才要，平时主机交叉编 | 有 |
+
+**openresty 怎么来**：123 上装的是 `1.31.9.1-1~bookworm1`，来源是 OpenResty 官方 bookworm 仓库，
+但 `/etc/apt/sources.list.d/` 里**源文件已不在**（`apt-cache policy` 只剩 `100 /var/lib/dpkg/status`）。两条路：
+① 加官方源：`wget -O - https://openresty.org/package/pubkey.gpg | gpg --dearmor -o /usr/share/keyrings/openresty.gpg`，
+然后 `deb [signed-by=…] http://openresty.org/package/debian bookworm openresty`（125 正好 bookworm，后缀对得上）；
+② 从 123 直接取 4 个 deb：`dpkg-repack openresty openresty-openssl3 openresty-pcre2 openresty-zlib`（无源，`apt-get download` 拿不到）。
+
+**onnxruntime 的坑**（§3.2）：这类 A53 上 `libonnxruntime1.21` **跑起来 SIGILL**，真跑 pip wheel 1.29；
+`-dev` 只留头文件做编译参考。所以 B 拨里它与 tesseract 都可推后，等 OCR/语音那条线真要用再装。
+
+**两拨的分界判据**：对 `/opt` 里 9 个 ELF（`lite/bin/{asrctl,asrd,lite-rms,ocrd,ttsd}`、`reader/bin/luajit`、
+`drm/{grabplane-aarch64,kmsflip.so,v4l2hevc-aarch64}`）做 `ldd`，去重 30 个 `.so` 反查 `dpkg -S`：
+
+```
+libonnxruntime.so  → libonnxruntime1.21     libpcre2-8.so.0 → openresty-pcre2
+libz.so.1          → openresty-zlib         libgbm.so.1     → libgbm1
+libEGL.so.1        → libegl1                libGLESv2.so.2  → libgles2
+libdrm.so.2        → libdrm2                libsherpa-onnx-c-api.so → 自带（在 /opt 下）
+```
+
+**`/opt` 二进制的运行库 = B 拨**，其余基础命令/字体/输入法 = A 拨。别把整个 `/usr/lib` 当依赖抄。
+
+> 以下 1.1~1.4 是**参考机 trixie** 的时序记录，包名以 1.0 的 A 拨为准重算。
 
 ```bash
 export DEBIAN_FRONTEND=noninteractive

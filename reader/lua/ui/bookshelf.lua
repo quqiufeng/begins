@@ -137,8 +137,10 @@ function M:refresh()
     self.clear_tex, self.clear_w, self.clear_h = v.make_text("清空历史", f_page, theme.muted)
     self.open_x = W - S(48) - self.count_w - S(24) - self.open_w
     self.clear_x = self.open_x - S(16) - self.clear_w
+    local has_book = ctx.get_book and ctx.get_book() ~= nil
     self.hint_tex, self.hint_w, self.hint_h = v.make_text(
-        "↑/↓ 选择 · Enter 打开 · Delete 清历史 · Shift+Delete 清空 · O 新书 · Esc 退出",
+        "↑/↓ 选择 · Enter 打开 · Delete 清历史 · Shift+Delete 清空 · O 新书 · "
+        .. (has_book and "Esc 返回正文 · 连按两次退出" or "Esc 退出"),
         f_page, theme.muted)
     if #self.items == 0 then
         self.empty_tex, self.empty_w, self.empty_h = v.make_text(
@@ -150,10 +152,11 @@ end
 
 function M:show()
     local ctx = self.ctx
+    -- 书库是一层叠加面板：不关当前书，Esc/返回能直接回到正文。
     ctx.close_others()
     ctx.save_progress()
-    ctx.close_book()
     self.open = true
+    self.shown_at = ctx.v.now and ctx.v.now() or 0
     self:scan()
     self.selected = 1
     self.first = 1
@@ -266,6 +269,25 @@ function M:draw()
     ctx.panel.hint(ctx.ren, H, ctx.v.ui_scale, self.hint_tex, self.hint_w, self.hint_h)
 end
 
+-- 关掉书库：有书就回正文（书库是叠加面板），没书才退出程序。
+-- 电视遥控只有一个 BACK 键，连按两次 BACK（<1.2s）才真的退出到桌面。
+function M:leave()
+    local ctx = self.ctx
+    if ctx.get_book and ctx.get_book() then
+        local now = ctx.v.now and ctx.v.now() or 0
+        local dbl = self.shown_at and (now - self.shown_at) <= 1.2
+        if dbl then
+            ctx.quit()
+            return true
+        end
+        self:close()
+        ctx.v.dirty = true
+        return false
+    end
+    ctx.quit()
+    return true
+end
+
 function M:key(k, mod)
     local ctx = self.ctx
     local sdl = ctx.sdl
@@ -274,7 +296,8 @@ function M:key(k, mod)
     elseif k == sdl.SDLK_PAGEUP then self:move(-10)
     elseif k == sdl.SDLK_PAGEDOWN then self:move(10)
     elseif k == sdl.SDLK_RETURN or k == sdl.SDLK_RIGHT then self:activate()
-    elseif k == sdl.SDLK_ESCAPE or k == sdl.SDLK_Q then ctx.quit()
+    elseif k == sdl.SDLK_ESCAPE or k == sdl.SDLK_Q then
+        self:leave()
     elseif k == sdl.SDLK_S then ctx.open_settings()
     elseif k == sdl.SDLK_O then ctx.choose_book()
     elseif k == sdl.SDLK_DELETE then

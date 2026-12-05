@@ -64,8 +64,8 @@ function M:back()
         or ctx.st.open then
         v.close_panels()
     elseif ctx.lib.open then
-        ctx.quit()
-        return true
+        -- 书库只是叠在正文上的一层，有书就先回正文，没书才真正退出。
+        if ctx.lib:leave() then return true end
     elseif v.fs then
         v.toggle_fs()
     elseif v.max then
