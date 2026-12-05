@@ -10,8 +10,9 @@ HOST=${HOST:-192.168.1.121}
 PORT=${PORT:-22}
 DEST=${DEST:-/opt/keybord}
 SRC=$(cd "$(dirname "$0")" && pwd)
-# 系统 luajit deb 已卸载（2026-11-18），统一走自编译版；可用 LUAJIT=... 覆盖
-LUAJIT=${LUAJIT:-/opt/reader/bin/luajit}
+# luajit 统一走 /usr/local/bin/luajit（盒上原生编，源码 ~/Desktop/reader/third_party/luajit）；
+# 可用 LUAJIT=... 覆盖
+LUAJIT=${LUAJIT:-/usr/local/bin/luajit}
 UNIT=/etc/systemd/system/keybd.service
 
 echo "==> 拷到 $HOST:$DEST"

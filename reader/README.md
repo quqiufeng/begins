@@ -26,7 +26,7 @@
 | --- | --- | --- |
 | `/opt/reader/assets/` | 37 M | `fonts/`、`icons/` 字体与图标资源 |
 | `/opt/reader/build/` | 74 M | 构建中间件 |
-| `/opt/reader/bin/luajit` | 591,960 B | 真实二进制；`/usr/local/bin/luajit` 是它的软链，**`luajit` 已在 PATH 里**，脚本里直接写 `luajit` 即可（老文档「不在 PATH」已过时） |
+| `/usr/local/bin/luajit` | 盒上原生编（源码 `~/Desktop/reader/third_party/luajit`） | 唯一正统位置，**`luajit` 已在 PATH 里**，脚本里直接写 `luajit` 即可；`/opt/reader/bin/luajit` 已废 |
 | `/opt/reader/lib/luajit` | 591,960 B | 同上 |
 | `/opt/reader/lib/libluajit.so` | 593,464 B | 共享库 |
 
@@ -45,7 +45,7 @@ ssh x98h "echo $B64 | base64 -d > /opt/reader/lua/ui/app.lua"
 tar -czf - lua automation tools lib/sdltest.lua *.lua *.sh | ssh x98h 'tar -xzf - -C /opt/reader'
 ```
 
-运行：`ssh x98h '/opt/reader/bin/luajit /opt/reader/lua/ui/app.lua'`；
+运行：`ssh x98h '/usr/local/bin/luajit /opt/reader/lua/ui/app.lua'`；
 盒上无 `/usr/bin/time`、`v4l2-ctl`、`grim`，抓屏用 `/root/grabplane-aarch64` 或 `ffmpeg -f kmsgrab`。
 
 ## 这份备份为什么重要：它是盒上分叉，不是上游
@@ -133,7 +133,7 @@ diff -rq ~/Desktop/reader/lua ~/kernel/reader/lua   # 期望：仍然只有 remo
 
 - `box-remote.lua`、`remote-map.lua`、`box-*.sh` 在**根目录不在 `lua/` 下**，
   上面的 `rsync lua/` 不会带走它们。盒子重装若清了 `/opt/reader`，这几个要单独再传一次。
-- 重启阅读器前先确认控制台能起：`ssh x98h '/opt/reader/bin/luajit /opt/reader/lua/ui/app.lua'`。
+- 重启阅读器前先确认控制台能起：`ssh x98h '/usr/local/bin/luajit /opt/reader/lua/ui/app.lua'`。
 
 ## 说明
 

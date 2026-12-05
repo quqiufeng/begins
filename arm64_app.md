@@ -157,7 +157,8 @@ luajit -e 'dofile("/opt/keybord/explore.lua")' <app> --freeze
 ```
 
 盒上 `luajit` 在 PATH 里（`/usr/local/bin/luajit` → `luajit-2.1.1795966072`），直接写 `luajit`；
-`/opt/reader/bin/luajit` 是历史副本，只剩 `keybd.service` 的 `ExecStart` 还指着它。
+`/usr/local/bin/luajit` 是唯一正统位置（盒上原生编，源码 `~/Desktop/reader/third_party/luajit`）；
+`/opt/reader/bin/luajit` 是已废的历史副本，`keybd.service` 的 `ExecStart` 也已改到 `/usr/local/bin`。
 
 ---
 

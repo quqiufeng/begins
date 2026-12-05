@@ -239,7 +239,7 @@ fi
 # 遥控器整条链路的真源在 keybord/：keybd.lua 独占 evdev、判前台、
 # 按 keys/<app>.lua 的写死键表分发 → apps/<app>.lua 走 app 自己的 socket。
 # 全是 Lua，唯一的 C 产物是 pctl.lua 用的 libpctl.so（上面已编好）。
-# 落点 /opt/keybord，跑在盒子上那份自编译 luajit（/opt/reader/bin/luajit）。
+# 落点 /opt/keybord，跑在盒子上原生编的 luajit（/usr/local/bin/luajit）。
 if [ "$KEYB" = 1 ]; then
 	# 和桌面同一套 tar + md5 标记的手法：源码没改就不推、不重启
 	# （keybd 重启要重新 grab，一秒钟内按键全丢，没必要白丢）。
@@ -291,7 +291,7 @@ Environment=GRAB=1
 Environment=REPEAT_MS=220
 Environment=DEDUP_MS=40
 Environment=DISPATCH=exec
-ExecStart=/opt/reader/bin/luajit /opt/keybord/keybd.lua
+ExecStart=/usr/local/bin/luajit /opt/keybord/keybd.lua
 Restart=always
 RestartSec=2
 StandardOutput=append:/tmp/keybd.log
@@ -323,7 +323,7 @@ EOF
 	# 而不是等用户按遥控器时才发现「没反应」。
 	ssh "$BOX" 'tail -60 /tmp/keybd.log 2>/dev/null | grep -E "apps:|grab=|ready" | tail -12' |
 		sed 's/^/  /'
-	FFI_OUT=$(ssh "$BOX" 'cd /opt/keybord && /opt/reader/bin/luajit -e "
+	FFI_OUT=$(ssh "$BOX" 'cd /opt/keybord && /usr/local/bin/luajit -e "
 package.path=\"/opt/keybord/?.lua;\"..package.path
 local p=require(\"pctl\")
 print((p.ffi and \"ok\" or \"FAIL\")..\" libpctl=\"..tostring(p.version))
