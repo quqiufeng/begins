@@ -95,7 +95,17 @@ int SDL_GetNumDisplayModes(int displayIndex);
 int SDL_GetDisplayMode(int displayIndex, int modeIndex, SDL_DisplayMode *mode);
 ]]
 
-local lib = ffi.load("SDL2")
+-- 运行期挑 soname：发行版常只装 libSDL2-2.0.so.0，没有 -dev 的 libSDL2.so
+local function dlopen_any(names)
+    local errs = {}
+    for _, n in ipairs(names) do
+        local ok, h = pcall(ffi.load, n)
+        if ok then return h end
+        errs[#errs + 1] = n .. ": " .. tostring(h)
+    end
+    error("加载 SDL2 失败\n  " .. table.concat(errs, "\n  "))
+end
+local lib = dlopen_any{ "libSDL2-2.0.so.0", "SDL2-2.0", "SDL2" }
 
 local M = {}
 M.INIT_VIDEO = 0x20

@@ -24,8 +24,12 @@ function M:open()
 	end
 	-- kmsdrm 上不要独占键盘（keybd 才是遥控的主人），只当普通输入源
 	if sdl.video_driver() == "KMSDRM" then sdl.set_hint("SDL_HINT_KMSDRM_REQUIRE_DRM_MASTER", "1") end
-	local win = sdl.create_window(cfg.title, cfg.width, cfg.height, {
-		fullscreen = cfg.fullscreen, resizable = not cfg.fullscreen,
+	-- 先要真全屏（SDL 会自己 modeset 到 cfg.width×cfg.height）。
+	-- 模式表里没有这个尺寸（EDID 没读到 / 屏不支持）时 SDL 会静默留在当前模式，
+	-- 所以下面回读输出尺寸，不对就退一档用 FULLSCREEN_DESKTOP 重开，
+	-- 保证「至少按当前模式铺满」而不是黑屏。
+	local win, real = sdl.create_window(cfg.title, cfg.width, cfg.height, {
+		fullscreen = cfg.fullscreen, resizable = not cfg.fullscreen, real_mode = cfg.fullscreen,
 	})
 
 	if not win then sdl.quit(); return nil, "SDL_CreateWindow: " .. sdl.err() end
@@ -36,6 +40,18 @@ function M:open()
 		return nil, "SDL_CreateRenderer: " .. sdl.err()
 	end
 	local w, h = sdl.output_size(ren)
+
+	if cfg.fullscreen and (w ~= cfg.width or h ~= cfg.height) then
+		self.me_fallback = true
+		sdl.destroy(ren, win)
+		win = sdl.create_window(cfg.title, cfg.width, cfg.height, {
+			fullscreen = true, resizable = false, real_mode = false,
+		})
+		ren = win and sdl.create_renderer(win, false) or nil
+		if not ren then sdl.quit(); return nil, "SDL_CreateWindow(desktop fullscreen): " .. sdl.err() end
+		w, h = sdl.output_size(ren)
+		if self.on_mode_fallback then self.on_mode_fallback(cfg.width, cfg.height, w, h) end
+	end
 
 	self.win, self.ren = win, ren
 	self.W = w or cfg.width

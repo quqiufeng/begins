@@ -12,6 +12,10 @@ rm -f "$SOCK"
 
 cd /opt/reader || exit 1
 export READER_ROOT=/opt/reader
+# libmupdf 没有 DT_RUNPATH（RUNPATH 不传递），它的 NEEDED（libgumbo/libmujs/
+# libzip）只能靠这条路径找到；cjson 是 agent/automation 要的 C 模块。
+export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}/opt/reader/build"
+export LUA_CPATH="/opt/reader/lib/lua/5.1/?.so;${LUA_CPATH:-;;}"
 # 直投统一出口；阅读器由桌面让出屏幕后进入，不要求拿 master
 DRM_REQUIRE_MASTER=0 . /opt/drm/direct-env.sh
 export SDL_RENDER_DRIVER=software
