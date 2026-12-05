@@ -15,7 +15,7 @@
 set -u
 LJ=${LJ:-$(command -v luajit 2>/dev/null)}
 SCRIPT=${LITE_SEND_LUA:-/opt/desktop/deploy/lite-send.lua}
-MEMLOCK=${MEMLOCK_PATH:-/opt/lite/ws/mem.lock}
+MEMLOCK=${MEMLOCK_PATH:-/root/.local/share/lite-serve/mem.lock}
 
 [ -n "$LJ" ] && [ -x "$LJ" ] && [ -r "$SCRIPT" ] || { echo "lite-send: 找不到 $LJ 或 $SCRIPT" >&2; exit 1; }
 

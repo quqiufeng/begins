@@ -16,7 +16,13 @@ unsigned long compressBound(unsigned long sourceLen);
 unsigned long crc32(unsigned long crc, const unsigned char *buf, unsigned int len);
 ]]
 
-local z = ffi.load("z")
+-- 没有 -dev 包时没有 libz.so 这条软链（armbian 默认只装 zlib1g），按名试。
+local z
+for _, n in ipairs({ "z", "libz.so.1" }) do
+	local ok, h = pcall(ffi.load, n)
+	if ok then z = h; break end
+end
+assert(z, "无法加载 zlib（libz.so.1 不存在）")
 local band, rshift = bit.band, bit.rshift
 local M = {}
 

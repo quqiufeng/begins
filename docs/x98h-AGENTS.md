@@ -6,7 +6,7 @@
 
 | 想知道 | 看 |
 |---|---|
-| lite 自身怎么改自己 | `/opt/lite/AGENTS.md`（lite 的开发者约定：铁律/代码地图/命令/记忆/扩展） |
+| lite 自身怎么改自己 | `/root/.local/share/lite/AGENTS.md`（lite 的开发者约定：铁律/代码地图/命令/记忆/扩展） |
 | 桌面、播放器、阅读器、遥控架构 | `/opt/desktop/main.lua`、`/opt/player/play.sh`、`/opt/reader/box-launch.sh`、`/opt/keybord/keybd.lua` 头注释 |
 | HTTP 面 | `/opt/remote/lua/api.lua`、`bridge.lua`、`/usr/local/openresty/nginx/conf/site-{setup,remote}.conf` |
 
@@ -148,16 +148,26 @@ DRM master；master 在 desktop/player 手里时只会 EACCES。所以按「屏�
 
 ## 5 lite（本机 agent）
 
-- 安装版在 **`/opt/lite`**，入口 `/opt/lite/tools/lite`（`LITE_BIN` 已钉死在 systemd 里；机器上若有
-  `~/.local/share/lite` 另一份，PATH 命中的不一定是它）。工作目录 = `/opt/lite/ws`（**这份 AGENTS.md 的所在**）。
-- **机器上有两份，容易改错地方**：`/opt/lite`（安装版，systemd/`lite-serve` 用的是这份，工作目录
-  `/opt/lite/ws`）和 `/root/.local/share/lite`（另一份，带自己的 `AGENTS.md` 15K）。`which lite` 命中的不一定
-  是被服务用的那份——改之前先 `readlink -f $(which lite)`。旧版本目录 `/opt/lite.old-*`，别删，回滚用。
+- 安装版在 **`/root/.local/share/lite`**（就这一套，`root` 的 `$HOME` 决定，不是 `/opt`），入口
+  `/root/.local/share/lite/tools/lite`（`LITE_BIN` 已钉死在 systemd 里，别去 PATH 猜）。工作目录 =
+  `/root/.local/share/lite/ws`（**这份 AGENTS.md 的所在**）。
+- **全树四件事都在它下面，没有第二个落点**：`tools/`（`lite`/`lua.sh`/`serve_up.sh`/`build.sh`）、
+  `bin/`（`asrd`/`ttsd`/`ocrd`/`asrctl`/`lite-rms`）、`lib/`（`libocr_simple.so`/`liblite_*.so`/`libmd4c.so.0`/
+  `libz.so.1`/`sherpa/`）、`third_party/`（sherpa-onnx 二进制）。模型是唯一例外 → `/opt/models`（`LITE_MODELS`）。
+- **别往 `/opt/lite` 装**：旧盘位在 125 上已整个删掉，别的盒上若有也只是 `ws/AGENTS.md` 残留。谁往那装谁改错地方——
+  改之前先 `readlink -f $(which lite)` 确认。旧版本目录 `<LITE_HOME>.old-*`，别删，回滚用。
+- **我们这边的脚本一律以它为准**（不是 lite 迁就我们）：`desktop/deploy/lite.sh` 的 `LITE_BIN`/`LITE_HOME`/
+  `LITE_MEMDB_DIR`/`LITE_MEMORY_DIR`、`desktop/deploy/view.sh` 的 `cd …/lite/ws`、`desktop/tools/lite-send` 的
+  `MEMLOCK`、`remote/check.sh` 的存在性检查、`tools/deploy-opt.sh` 推 AGENTS.md 的目标，全指这个树。
 - 命令：`lite`（TUI）、`lite --once --json "prompt"`（单轮）、`tools/test.sh`（全量回归）、`tools/build.sh`、
   `tools/release.sh`（改 C 后必须走它）、`tools/serve_up.sh`（8765 常驻循环）。
 - **改代码的地盘**：`helper/`（模型自造插件，按名即调）、`lua/`、`src/`（要过 `tools/test.sh`）、`ws/`（草稿/脚本）。
   改仓库文件用 `edit`/`write`，**不要 `sed -i`/`python` 改**。
-- **同目录只允许一个写实例**：`ws/mem.lock` 被占时报「pid N 占着」并退出码 3；只读查询用 `--readonly`。
+- **同目录只允许一个写实例，锁在 memory_dir 而不是 `ws/`**：`lua/core/memory.lua` 把
+  `mem.lock`+`mem.bin` 建在**当前工作目录**（`LITE_MEMORY_DIR` 优先）。所以真正那把锁是
+  **`/root/.local/share/lite-serve/mem.lock`**（systemd 的 `LITE_SERVE_DIR`）——`lite.sh` 也把
+  `LITE_MEMORY_DIR` 指向它，TUI 和 serve 抢同一把锁，谁能写只有一个。被占时报「pid N 占着」并退出码 3；
+  只读查询用 `--readonly`。翻旧文档看到 `ws/mem.lock` 是过时的。
 - 记忆：`ws/mem.bin`+`mem.idx`（私有）、`~/.local/share/lite/memdb/`（所有 agent 共享告示板，
   `lite --remember "..."` 可写、`lite --recall "..."` 可读，**不抢锁**）。存坑不存行号。
 - 密钥：环境变量或 `/root/.env`，缺了报变量名，别写进仓库/日志。
@@ -170,7 +180,7 @@ DRM master；master 在 desktop/player 手里时只会 EACCES。所以按「屏�
 |---|---|---|
 | `/root/shot.sh` | `tools/shot.sh` | 唯一截图入口（app 在出图让 app 拍，没人出图走 grabplane） |
 | `/opt/drm/grabplane-aarch64` | `tools/chrome3/grabplane.c`（**现场交叉编译，仓库不放 ELF**） | 抓主平面原始帧，`shot.sh` 第 2 档 |
-| `/opt/lite/ws/AGENTS.md` | `docs/x98h-AGENTS.md`（就是这份） | lite 起来自带的上下文：机器型号、服务、坑、命令 |
+| `/root/.local/share/lite/ws/AGENTS.md` | `docs/x98h-AGENTS.md`（就是这份） | lite 起来自带的上下文：机器型号、服务、坑、命令 |
 
 发布命令（仓库根目录，`tools/deploy-opt.sh` 自带）：
 
@@ -214,7 +224,7 @@ tools/deploy-opt.sh --check                                 # 只比对不动盒
 
 1. `curl -s localhost:8080/api/box` — 一眼看清谁在线、屏幕被谁占、在播什么。
 2. 要动哪个 app，先 `curl -s localhost:8080/api/<app>` GET 拿 `state`，再决定发什么 POST。
-3. 改代码：`read` → `edit` → 跑该项目的自测（`/opt/lite/tools/test.sh` 或 app 自带的 `--selftest`/`-n`）。
-   改 C（`src/`）**必须** `tools/build.sh`，改完 `tools/release.sh` 才进 `/opt/lite`；直接改 `/opt/lite` 会被下次 release 覆盖。
+3. 改代码：`read` → `edit` → 跑该项目的自测（`/root/.local/share/lite/tools/test.sh` 或 app 自带的 `--selftest`/`-n`）。
+   改 C（`src/`）**必须** `tools/build.sh`，改完 `tools/release.sh` 才进 `/root/.local/share/lite`；直接改 `/root/.local/share/lite` 会被下次 release 覆盖。
 4. 结论标来源：读代码得 `[static]`，实跑验证过 `[verified]`。**没验证的别说成验证过**。
 5. 收尾：坑写进这份文档或 `remember`（跨会话仍成立、重踩成本 > 记录成本才记），别写「我做了啥」的流水账。

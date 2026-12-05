@@ -13,7 +13,16 @@ SDL_Surface *TTF_RenderUTF8_Blended(TTF_Font *font, const char *text, SDL_Color 
 int TTF_SizeUTF8(TTF_Font *font, const char *text, int *w, int *h);
 ]]
 
-local lib = ffi.load("SDL2_ttf")
+local function dlopen_any(names)
+    local errs = {}
+    for _, n in ipairs(names) do
+        local ok, h = pcall(ffi.load, n)
+        if ok then return h end
+        errs[#errs + 1] = n .. ": " .. tostring(h)
+    end
+    error("加载 SDL2_ttf 失败\n  " .. table.concat(errs, "\n  "))
+end
+local lib = dlopen_any{ "libSDL2_ttf-2.0.so.0", "SDL2_ttf-2.0", "SDL2_ttf" }
 
 local M = {}
 

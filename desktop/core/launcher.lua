@@ -349,8 +349,10 @@ function M:open_ebook(item)
 		-- 所以必须先 cd 到它的根目录，否则从桌面目录启动必然找不到脚本。
 		local root = cfg.reader_root or "/opt/reader"
 
-		cmd = ("cd %s && READER_ROOT=%s %s %s"):format(shq(root), shq(root),
-			shq(cfg.reader_cmd), shq(item.path))
+		-- 环境（LD_LIBRARY_PATH / LUA_CPATH）统一由 cfg.reader_env 给：
+		-- libmupdf 无 RUNPATH、cjson 盒上无包，缺一样 reader 起不来。
+		cmd = ("cd %s && READER_ROOT=%s %s %s %s"):format(shq(root), shq(root),
+			cfg.reader_env or "", shq(cfg.reader_cmd), shq(item.path))
 	end
 	return self:run("阅读器", cmd)
 end
@@ -390,6 +392,11 @@ function M:open_audio(item)
 			end
 			cmd = ("%s --play-and-exit --no-video --no-one-instance%s %s")
 				:format(shq(cfg.music_cmd), auth, shq(arg))
+		elseif base == "ffplay" then
+			-- ffplay 不开窗口：-nodisp 纯音频，-autoexit 播完自己退。
+			-- NAS 的认证只能塞 URL userinfo（ffmpeg 认），没有命令行开关。
+			cmd = ("%s -nodisp -autoexit -loglevel error %s")
+				:format(shq(cfg.music_cmd), shq(arg))
 		elseif base == "mpv" then
 			cmd = ("%s --no-video --really-quiet --no-resume-playback %s")
 				:format(shq(cfg.music_cmd), shq(arg))

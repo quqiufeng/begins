@@ -117,8 +117,32 @@ M.state_file = env("DESKTOP_STATE", (env("HOME", "/root")) .. "/.config/desktop/
 
 -- 窗口
 M.title = "Desktop"
-M.width = tonumber(env("DESKTOP_W", "1280")) or 1280
-M.height = tonumber(env("DESKTOP_H", "720")) or 720
+-- 桌面分辨率：从内核 DRM 模式表里挑一个。
+-- 为什么不能写死：121 是 Sony 4K、125 是 BenQ 1440p、123 也是 1440p，一份源码三头跑。
+-- 为什么不能按「模式表第一行」取首选：内核 cmdline 的 video= 用户模式会插到表头
+-- （125 就是 video=HDMI-A-1:1920x1080@60e，首选位被 1080p 占掉），按面积挑最稳。
+-- 上限 DESKTOP_MAX_W/H（默认 2560x1440）：4K 屏也只让桌面跑 1440p，
+-- 桌面是纯 CPU/GLES 绘制，4K 只会更糊卡，播放器才是直出 4K 的那条路。
+local function pick_mode()
+	local cap_w = tonumber(env("DESKTOP_MAX_W", "2560")) or 2560
+	local cap_h = tonumber(env("DESKTOP_MAX_H", "1440")) or 1440
+	local p = io.popen("cat /sys/class/drm/card*-*/modes 2>/dev/null")
+	if not p then return nil end
+	local bw, bh
+	for line in p:lines() do
+		local w, h = line:match("^(%d+)x(%d+)$")	-- 带 i（隔行）的不认
+		w, h = tonumber(w), tonumber(h)
+		if w and w <= cap_w and h and h <= cap_h and w * h > (bw and bw * bh or 0) then
+			bw, bh = w, h
+		end
+	end
+	p:close()
+	return bw, bh
+end
+
+local _mw, _mh = pick_mode()
+M.width = tonumber(env("DESKTOP_W", "")) or _mw or 1280
+M.height = tonumber(env("DESKTOP_H", "")) or _mh or 720
 M.windowed = env("DESKTOP_WINDOWED", "") ~= "" or env("SDL_VIDEODRIVER", "") == "dummy"
 M.fullscreen = not M.windowed
 M.fps = tonumber(env("DESKTOP_FPS", "30")) or 30
@@ -173,8 +197,10 @@ M.view_script = env("DESKTOP_VIEW_SCRIPT", "")   -- 整条命令模板，%s = �
 M.music_cmd = env("DESKTOP_MUSIC_CMD", "")
 M.music_script = env("DESKTOP_MUSIC_SCRIPT", "")   -- 整条命令模板，%s = 文件
 if M.music_cmd == "" and M.music_script == "" then
+	-- ffplay 排最后：盒上常只有 ffmpeg（125 就是），没有 vlc/mpv。
+	-- 纯音频走 -nodisp，不出窗口，见 launcher:open_audio。
 	M.music_cmd = first_existing({
-		"/usr/bin/cvlc", "/usr/bin/vlc", "/usr/bin/mpv",
+		"/usr/bin/cvlc", "/usr/bin/vlc", "/usr/bin/mpv", "/usr/bin/ffplay",
 	}) or ""
 end
 -- 开发机上没有 /opt/reader：默认路径不存在时按顺序找本机构建，
@@ -194,6 +220,18 @@ if M.reader_root == "" then
 	local bin = M.reader_cmd:match("^(.*)/build/[^/]+$")
 
 	M.reader_root = bin or "/opt/reader"
+end
+
+-- 拉起 reader 必须带的环境前缀。两条硬原因，缺一样都起不来：
+--   LD_LIBRARY_PATH  libmupdf 自己没有 DT_RUNPATH（RUNPATH 不传递），它的
+--                    NEEDED（libgumbo/libmujs/libzip）只能靠这条路径找到
+--   LUA_CPATH        cjson.so 是 automation/agent 层要的 C 模块，盒上没装
+--                    lua5.1-cjson，随 reader 摆在 <root>/lib/lua/5.1
+-- 两处调用（书架图标、点开具体书文件）共用这一份，别再各写一遍。
+M.reader_env = env("DESKTOP_READER_ENV", "")
+if M.reader_env == "" then
+	M.reader_env = ("LD_LIBRARY_PATH='%s/build' LUA_CPATH='%s/lib/lua/5.1/?.so;;'")
+		:format(M.reader_root, M.reader_root)
 end
 
 -- 直出 app：不是文件，是"空转启动"的外部程序。桌面把它们当虚拟条目插在
@@ -289,8 +327,8 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 			-- 图标用阅读器自己的（assets/icons/reader.png，取自
 			-- /opt/reader/assets/icons/native-reader.bmp），不用类别 ebook.png
 			name = "阅读器", kind = "ebook", meta = "看书", app = true, icon = "reader",
-			cmd = ("cd '%s' && READER_ROOT='%s' exec '%s'"):format(
-				M.reader_root, M.reader_root, M.reader_cmd),
+			cmd = ("cd '%s' && READER_ROOT='%s' %s exec '%s'"):format(
+				M.reader_root, M.reader_root, M.reader_env, M.reader_cmd),
 		})
 	end
 	-- 手机遥控（H5）：扫一下就是 8081 那个遥控页。

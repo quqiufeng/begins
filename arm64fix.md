@@ -221,6 +221,41 @@ apt-get install -y pulseaudio-utils      # 提供 pactl（无守护进程时仅�
 apt-get install -y openresty
 ```
 
+### 1.0c C 拨｜lite 本体自己缺的两样（DEEPSEEK key + 裸名 .so）
+
+lite 的 `lua/core/http.lua` 写的是 `ffi.load("curl")`，要的是**不带版本号的 `libcurl.so`**；
+bookworm 只装 `libcurl4`（有 `libcurl.so.4`、没 dev 软链），于是 serve 起不来、退出码 1：
+
+```
+/usr/local/bin/luajit: .../lua/core/http.lua:3: libcurl.so: cannot open shared object file
+```
+
+不装 `-dev`（带一堆头文件白占空间），在 `/usr/local/lib` 补软链 + `ldconfig` 就够：
+
+```sh
+L=/usr/lib/aarch64-linux-gnu
+for p in libcurl.so.4:libcurl.so libX11.so.6:libX11.so libXtst.so.6:libXtst.so; do
+    src=${p%%:*}; dst=${p##*:}
+    [ -e /usr/local/lib/$dst ] || ln -s "$L/$src" /usr/local/lib/$dst
+done
+ldconfig
+```
+
+- `libX11.so` / `libXtst.so` 同理（桌面 `vmoused`/`keybd`、reader 的 automation 走裸名；
+  我们仓库里的 `desktop/ffi/sdl2.lua`、`reader/automation/xdo.lua` 已改成候选名 dlopen，系统级软链只是兜底）。
+- **`libSDL2.so` 补了也没用**：ldconfig 按 SONAME 登记，`libSDL2-2.0.so.0` 的 SONAME 与
+  `libSDL2.so` 不一致，`ffi.load("SDL2")` 照样报 not found。SDL2 只能靠候选名（`libSDL2-2.0.so.0`）。
+
+**DEEPSEEK key**：serve 不带 key 直接 `rc=2`（`missing DEEPSEEK_API_KEY`），unit 配 `Restart=always`
+会每 5 秒刷一次日志，装完 key 前先 `systemctl disable lite-serve`。写 `/root/.env`
+（`/opt/desktop/.env` 是它的软链，桌面和 serve 共用一份）：
+
+```sh
+# 从已有 .env 里只摘 DEEPSEEK_ 两行，经 stdin 追加（key 不进 argv/history）
+grep '^DEEPSEEK_' ~/.env | ssh root@<ip> 'umask 077; cat >> /root/.env'
+systemctl enable --now lite-serve   # 起来后 http://<ip>:8765/health 应回 {"ok":true,"live":true}
+```
+
 ### 1.1 完整包清单（`/var/log/dpkg.log` 今日去重，**含已卸载的 tesseract 系列，仅存档**）
 
 ```
@@ -1563,3 +1598,158 @@ systemctl is-active asrd ttsd ocrd
 journalctl -u asrd -n 5 -o cat | grep -E 'online=|listening'
 md5sum /root/helper/asrsrc/c-api.h /root/helper/ttssrc/c-api.h   # 两个哈希必须一致
 ```
+
+---
+
+## 十八、部署到新盒子：完整顺序（照这个顺序做，别跳）
+
+> **为什么单开这一节**：前面 §1~§17 是「每个东西怎么装、为什么这么装」，按主题散开；
+> 实际部署是**分层**的，跳层不会立刻报错，只会变成「某块界面空着」。125 就栽在层 3 被跳过——
+> 桌面两个二维码格全空，h5 遥控打不开，而桌面本身、播放器、lite 都好好的，很难看出缺了哪层。
+> **一次只看一层的验收**，就不至于摸黑。
+
+### 18.1 六层，各管一段
+
+| 层 | 内容 | 执行者 | 漏了这一层，症状是 |
+|---|---|---|---|
+| L0 | 系统基线：arm64 源、apt 底座、时区/免密 | §0 §1.0（手抄） | apt 装不上，后面全趴 |
+| L1 | luajit（**盒上原生编**，装 `/usr/local/bin/luajit`） | §1.0b 手抄 | 桌面起不来、`reader`/`keybd` 全哑，`qa`/`keybd:` 无入口 |
+| L2 | 播放器 + 桌面 + 截图三件套（`/opt/drm` `/opt/desktop` `/opt/player` `/root/shot.sh`） | `tools/deploy-opt.sh --host root@IP` | 能进桌面但点片无反应，或截图 `/root/shot.sh` 不存在 |
+| L3 | **h5 遥控控制面**：openresty + `/opt/remote` + 8080/8081 两个站点 | `remote/install.sh` | **两个二维码空白 / 手机遥控 404**（125 就这么瘫过，见 §18.7） |
+| L4 | 二维码两处：8081 现场 `/qr.png`、桌面本地 `assets/icons/qr.png` | L3 自带 + `desktop/tools/gen-qr.sh` | 一个格子有图、另一个空；或换网后二维码还指老 IP |
+| L5 | lite 上岗三件套（`/root/shot.sh`、`grabplane`、`/root/.local/share/lite/ws/AGENTS.md`） | `tools/deploy-opt.sh --bootstrap --host root@IP` | lite 打开不知道自家硬件/截图法，乱试 |
+
+**L2 与 L5 不重叠**：L2 是整套桌面/播放器，L5 只补「lite 能自己干活」的最小三件套，
+用来给同款盒子补自举、不动它的桌面。**L3、L4 不在 `deploy-opt.sh` 的任何清单里**——
+它只管 `/opt` 下的文件，不装 openresty、不碰 `/usr/local/openresty`。这是最容易漏的一层。
+
+### 18.2 L0/L1：基线 + luajit（新盒子必做）
+
+照 §0（免密、国内源）、§1.0（A 拨底座包）、§1.0b（luajit 盒上原生编 50s）抄。
+验收：
+
+```sh
+luajit -v                       # LuaJIT 2.1.x（只有 /usr/local/bin/luajit 一份）
+ls /opt/reader/bin 2>/dev/null  # 必须不存在（老盒子遗留副本，删掉）
+```
+
+### 18.3 L2：桌面 + 播放器
+
+```sh
+cd /home/quqiufeng/kernel
+tools/deploy-opt.sh --check --host root@192.168.1.x     # 先看差异，不动盒子
+tools/deploy-opt.sh --host root@192.168.1.x             # 推 + 自动建/校验
+```
+
+做三件事，缺一不可（都在脚本里，`ensure_*`）：
+
+1. 源码新于产物就 `make CROSS=1` 重编播放器 → `/opt/drm/v4l2hevc-aarch64`，`/root` 下是**软链**（一个真身）；
+2. 现场交叉编 `tools/chrome3/grabplane.c` → `/opt/drm/grabplane-aarch64`（`-static -O2`）；
+3. 收编 keybd 单元 + 两个 drop-in（缺 luajit 就跳过 enable）。
+
+验收：
+
+```sh
+md5sum /opt/drm/v4l2hevc-aarch64; ls -l /root/v4l2hevc-aarch64   # 后者是软链
+/root/shot.sh /tmp/s.png && ls -l /tmp/s.png                      # 有 PNG 才算能截图
+systemctl is-active keybd && systemctl show keybd -p NRestarts    # active / 0
+```
+
+### 18.4 L3：h5 遥控控制面（**125 缺的就是这层**）
+
+前置：openresty 已装（arm64 独立通道，见 §1.0b；官方 debian 源**没有 arm64**）。然后：
+
+```sh
+HOST=192.168.1.x sh remote/install.sh
+```
+
+它做的事（顺序有意义，别手工重排）：
+
+| # | 动作 | 为什么 |
+|---|---|---|
+| 1 | `nginx.conf` 里 `user root;` | worker 要连 root 0600 的 unix socket（reader/bridge） |
+| 2 | `http{}` 加 `lua_package_path "/opt/remote/lua/?.lua;;"` | 不然 `require("remote")` 全 500 |
+| 3 | `http{}` include `site-remote.conf`(8081) + `site-setup.conf`(8080) | 端口在但 404 就是这个 |
+| 4 | `nginx.conf` 默认**不动**；`SYNC_NGINXCONF=1` 才用仓库快照覆盖 | 盒上可能有现场改动 |
+| 5 | 停掉并移除老的 `lite-setup.service`（备份到 `/root/`） | 它以前占 8080，不先停 nginx 起不来 |
+| 6 | `nginx -t` → `reload-or-restart` → 打印 active/enabled + 8081 监听 | 最后一行 `→ http://IP:8081/` |
+
+验收（三条都要）：
+
+```sh
+systemctl is-active openresty; systemctl is-enabled openresty     # active / enabled
+ss -ltnp | grep -E ':808[01]'                                     # 两个端口都在听
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8081/    # 200
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8081/qr.png  # 200（L4 的现场码）
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/    # 200
+```
+
+`/qr.png` 200 但内容是空的、或 500：看 `journalctl -u openresty -n 30`，
+多半是 `libqrencode.so.4` 缺（`qr.lua` 用 FFI 调它）或 `lua_package_path` 没进。
+
+### 18.5 L4：两个二维码，来源不同，别混
+
+桌面两个格子不是同一张图：
+
+| 格子 | 图片 | 谁生成 | 内容 |
+|---|---|---|---|
+| 「手机遥控」 | `http://IP:8081/qr.png`（**HTTP 现取**） | `remote/lua/qr.lua`（openresty 里，请求时出图） | 手机遥控页 `http://<Host>/` |
+| 「更新 Key」 | `assets/icons/qr.png`（**本地文件**） | `desktop/tools/gen-qr.sh`（LuaJIT FFI 调 libqrencode，不落 shell） | 8080 初始化页 |
+
+所以在盒子上要跑一次本地那份：
+
+```sh
+cd /opt/desktop && tools/gen-qr.sh          # 或指定 URL：tools/gen-qr.sh http://192.168.1.x:8080/
+ls -l /opt/desktop/assets/icons/qr.png      # 换网/IP 变了就再跑一次，桌面重开即生效
+```
+
+坑：二维码**必须白底黑块**，反色（暗底亮块）一半手机扫不出来，别为了配暗色主题反色。
+
+### 18.6 L5 + 总验收
+
+```sh
+tools/deploy-opt.sh --bootstrap --host root@192.168.1.x   # 只推三件套
+ssh root@IP 'wc -c /root/.local/share/lite/ws/AGENTS.md'                # ≤16000（prompt.lua:read_capped 上限）
+```
+
+一层一层过：**L2 的 `md5sum`/`shot.sh`、L3 的 `ss` 两个端口 + 三条 curl、L4 的 `qr.png` 两个来源**，
+每层都过了再开桌面。**先开桌面再补层，就会像 125 一样看不出是哪层缺的。**
+
+### 18.7 125 实例：L3「装了一半」是怎么骗过眼睛的（2026-12-05 已修）
+
+现象：桌面两个二维码格全空、h5 遥控打不开；而桌面本身、播放器、lite 都正常。
+
+现场（修前，`ssh root@192.168.1.125`）：
+
+| 检查项 | 结果 | 判读 |
+|---|---|---|
+| `/opt/remote/{www,lua,conf}` | **在**，`index.html`/`setup.html`/`tsanger.woff2`、6 个 lua 全在 | 「装过了」——最容易在这里停下 |
+| `/opt/remote/conf` | 只有 `bridge.policy`，**没有** `site-*.conf` | 站点配置从来没落位 |
+| `nginx.conf` | `#user nobody;` 原样、无 `lua_package_path`、`http{}` 无 include | **install.sh 的第 1/2/3 步从没跑过** |
+| `ss -ltn` | 只有 `:80`（openresty 默认页） | 8080/8081 压根没起来 |
+| `libqrencode.so.4` | 在 | 不是缺库，别往那儿查 |
+| `lite-setup.service` | 不存在 | 不是端口被老 unit 占 |
+
+**结论：文件层做了、配置层没做。** 只 `ls /opt/remote` 看到文件就以为 L3 完成了，
+是这次误判的全部原因——所以 §18.4 的验收必须是 **`ss` 两个端口 + 三条 curl**，不是「目录在不在」。
+
+修复（就是 L3 → L4，两条命令，install.sh 幂等）：
+
+```sh
+HOST=192.168.1.125 sh remote/install.sh
+ssh root@192.168.1.125 'cd /opt/desktop && tools/gen-qr.sh'
+```
+
+修后实测：
+
+- `nginx.conf` 被补上 `user root;` / `lua_package_path "/opt/remote/lua/?.lua;;"` / 两行 `include`；
+- `:8080`、`:8081` 都在听；`/`、`/healthz`、`/qr.png` 全 **200**；`/api/ping` 404（该路径不存在，非故障）；
+- 本地码落位 `/opt/desktop/assets/icons/qr.png`，1557B、528×528、内容 `http://192.168.1.125:8080/`，
+  md5 `20f37620…`（**IP 是 DHCP，换网必须重跑 gen-qr.sh**）。
+
+> ⚠️ `remote/install.sh` **只管 openresty 侧**。它不推 `desktop/tools/gen-qr.sh`，
+> 那两行已补进 `tools/deploy-opt.sh` 的 MANIFEST（`/opt/desktop/tools/`），
+> 但**只有当次跑过 deploy-opt.sh 的盒子才有**——老盒子手动 `scp` 一次即可。
+
+> 123（192.168.1.123）在 2026-12-05 13:37 **SSH 连不上**（22 端口 timeout），
+> 本次未做任何 123 侧核对；它此前是 8080/8081 的参照机。

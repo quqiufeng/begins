@@ -1,2 +1,3 @@
-新盒子 X98H 阅读器测试：中文渲染走仓耳今楷02，ABCDefgh 1234 latin 混排断行。
-第二段：这台盒子跑的是 Linux 7.2.12-x98，显示走 sun4i-drm + DW-HDMI。
+125 X88 Pro X3 阅读器测试：中文渲染走仓耳今楷02，ABCDefgh 1234 latin 混排断行。
+第二段：这台盒子跑的是 Linux 6.18.37-ophub，SoC 是 Amlogic S905X3（sm1），显示走 meson-drm + panfrost。
+第三段：1920x1080 是这块 HDMI 口能拿到的最大模式，阅读器按真屏模式出图，不做缩放。

@@ -59,8 +59,18 @@ int xdo_enter_text_window(const xdo_t *xdo, Window window,
     const char *string, unsigned int delay);
 ]]
 
-local X11 = ffi.load("X11")
-local Xtst = ffi.load("Xtst")
+-- 同 nginx 那套：没 -dev 包就没有 libX11.so / libXtst.so 软链，按 soname 试。
+local function dlopen(names)
+    for _, n in ipairs(names) do
+        local ok, h = pcall(ffi.load, n)
+        if ok then return h end
+    end
+end
+
+local X11 = dlopen({ "X11", "libX11.so.6", "libX11.so" })
+local Xtst = dlopen({ "Xtst", "libXtst.so.6", "libXtst.so" })
+assert(X11, "无法加载 libX11（安装 libx11-6）")
+assert(Xtst, "无法加载 libXtst（安装 libxtst6）")
 local lib
 for _, name in ipairs({ "xdo", "libxdo.so.3", "libxdo.so" }) do
     local ok, handle = pcall(ffi.load, name)

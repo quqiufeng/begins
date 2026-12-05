@@ -3,7 +3,7 @@
 #
 #   ./check.sh                          # 检查 123
 #   HOST=192.168.1.121 ./check.sh       # 检查 121
-#   ./check.sh --fix                    # 顺手补能安全补的（建 /opt/lite/ws、重出桌面二维码）
+#   ./check.sh --fix                    # 顺手补能安全补的（建 /root/.local/share/lite/ws、重出桌面二维码）
 #
 # 为什么要有这个脚本：这套东西是「一个 openresty 装两个站点 + 三份 h5/lua 文件 +
 # 盒子上另外五个 unit」拼起来的，缺任何一块都只表现为「二维码不显示 / h5 遥控点了
@@ -95,14 +95,14 @@ for u in desktop keybd lite-serve; do
 	s=$(systemctl is-active "$u".service 2>/dev/null)
 	[ "$s" = active ] && p "$u.service active" || x "$u.service = $s（lite 应用起不来常见原因是 desktop/lite-serve 没起）"
 done
-[ -x /opt/lite/tools/lite ] && p "/opt/lite/tools/lite 可执行" || x "/opt/lite/tools/lite 不存在 → 盒子 lite 树没装"
+[ -x /root/.local/share/lite/tools/lite ] && p "/root/.local/share/lite/tools/lite 可执行" || x "/root/.local/share/lite/tools/lite 不存在 → 盒子 lite 树没装"
 [ -x /root/lite.sh ] && p "/root/lite.sh（桌面按图标走这个）" || w "/root/lite.sh 不在（桌面会退到 /opt/desktop/deploy/lite.sh）"
-if [ -d /opt/lite/ws ]; then
-	p "/opt/lite/ws 工作区（lite.sh 的 cd 目标、mem.lock 所在）"
+if [ -d /root/.local/share/lite/ws ]; then
+	p "/root/.local/share/lite/ws 工作区（lite.sh 的 cd 目标；mem.lock 在 /root/.local/share/lite-serve/）"
 elif [ "$FIX" = 1 ]; then
-	mkdir -p /opt/lite/ws && p "/opt/lite/ws 已创建"
+	mkdir -p /root/.local/share/lite/ws && p "/root/.local/share/lite/ws 已创建"
 else
-	w "/opt/lite/ws 不存在 → lite.sh 里 'cd /opt/lite/ws || cd /' 会落到 /（工作区/锁路径不对）→ ./check.sh --fix"
+	w "/root/.local/share/lite/ws 不存在 → lite.sh 里 'cd /root/.local/share/lite/ws || cd /' 会落到 /（工作区/锁路径不对）→ ./check.sh --fix"
 fi
 [ "$(sysctl -n dev.tty.legacy_tiocsti 2>/dev/null)" = 1 ] && p "dev.tty.legacy_tiocsti=1（/api/send 敲字进 lite 的前提）" || x "dev.tty.legacy_tiocsti≠1 → /api/send 会 EPERM"
 

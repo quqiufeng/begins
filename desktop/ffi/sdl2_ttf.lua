@@ -20,7 +20,7 @@ int TTF_SizeUTF8(TTF_Font *font, const char *text, int *w, int *h);
 const char *TTF_GetError(void);
 ]]
 
-local lib = ffi.load("SDL2_ttf")
+local lib = sdl.dlopen{ "SDL2_ttf", "libSDL2_ttf-2.0.so.0", "SDL2_ttf-2.0.so.0" }
 local M = { lib = lib, cache = {}, fonts = {}, count = 0, max = 800 }
 
 local Surface = ffi.typeof("struct SDL_Surface")

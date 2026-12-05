@@ -6,7 +6,7 @@
 --   * SDL_RenderCopyEx —— 缩略图/图片预览要能缩放；
 --   * SDL_RenderSetClipRect + RenderDrawLines —— 网格裁剪和装饰线。
 --
--- 一律 ffi.load("SDL2")：盒子/开发机都是 libSDL2-2.0.so，经 ld 的 soname 链过去。
+-- 载库走 M.dlopen 的候选名（见下），不假设 libSDL2.so 这条 dev 软链存在。
 
 local ffi = require("ffi")
 local bit = require("bit")
@@ -107,8 +107,21 @@ void SDL_Delay(uint32_t ms);
 uint32_t SDL_GetTicks(void);
 ]]
 
-local lib = ffi.load("SDL2")
-local M = { lib = lib }
+local M = {}
+
+-- 有的发行版只装了带版本号的 soname：没装 -dev 包就没有 libSDL2.so 这条软链
+-- （Debian/armbian 的 libsdl2-2.0-0 正是如此），ffi.load("SDL2") 会直接报
+-- "libSDL2.so: cannot open shared object file"。所以按候选名依次试，装哪个都能用。
+function M.dlopen(names)
+	for _, n in ipairs(names) do
+		local ok, h = pcall(ffi.load, n)
+		if ok then return h end
+	end
+	error("找不到动态库（试过 " .. table.concat(names, " / ") .. "）")
+end
+
+local lib = M.dlopen{ "SDL2", "libSDL2-2.0.so.0", "SDL2-2.0.so.0" }
+M.lib = lib
 
 -- ---- 常量 ----
 M.INIT_VIDEO = 0x20
@@ -214,7 +227,15 @@ function M.create_window(title, w, h, opts)
 	local flags = M.WINDOW_SHOWN
 
 	if opts.resizable then flags = bit.bor(flags, M.WINDOW_RESIZABLE) end
-	if opts.fullscreen then flags = bit.bor(flags, M.WINDOW_FULLSCREEN_DESKTOP) end
+	if opts.fullscreen then
+		-- 两种全屏语义差一层，踩过坑：
+		--   WINDOW_FULLSCREEN_DESKTOP = 沿用内核当前模式，SDL 不碰 CRTC。
+		--     内核 cmdline 里有 video=HDMI-A-1:1920x1080@60e 时就永远 1080p，
+		--     屏幕是 1440p 也没用（125 就是这样，桌面一直糊在 1080p）。
+		--   WINDOW_FULLSCREEN = 按 w×h 去 DRM 模式表里找同名模式并做 modeset，
+		--     找不到才退回当前模式。真上分辨率必须走这条。
+		flags = bit.bor(flags, opts.real_mode and M.WINDOW_FULLSCREEN or M.WINDOW_FULLSCREEN_DESKTOP)
+	end
 	if opts.borderless then flags = bit.bor(flags, M.WINDOW_BORDERLESS) end
 
 	local win = lib.SDL_CreateWindow(title, M.WINDOWPOS_CENTERED,
