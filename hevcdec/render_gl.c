@@ -111,6 +111,7 @@ static int gl_submit(struct renderer *r, const int fd[2], unsigned w, unsigned h
 	struct gl_priv *p = r->priv;
 
 	(void)pts;
+	extern int glout_pipe_on(void);
 	/* VUI 常在第一帧之后才解析出来，所以每帧同步一次（只写一个 double） */
 	glout_set_par(g_cm.sar_num > 0 ? (unsigned)g_cm.sar_num : 1u,
 		      g_cm.sar_den > 0 ? (unsigned)g_cm.sar_den : 1u);
@@ -129,8 +130,13 @@ static int gl_submit(struct renderer *r, const int fd[2], unsigned w, unsigned h
 	p->latch++;
 	/* glout_frame 这次交出去的是**上一帧**（它的 GPU 活在这一刻已确认
 	 * 完成），所以还回去的也是上一帧的 owner。顺序因此自然对齐：
-	 * 上屏和 owner 回收永远是同一张画面，慢环量到的音频位置不错位。 */
-	if (r->done) {
+	 * 上屏和 owner 回收永远是同一张画面，慢环量到的音频位置不错位。
+	 *
+	 * 只有流水真开着才这么延后。流水关着的盒子（EGL native fence 可用
+	 * 的 121/123）里 glout_frame 是阻塞到 flip 的，本帧上去就已经完成，
+	 * 再延后一帧等于白白多发一张 busy 的 capbuf —— 那是对它们的行为
+	 * 改变，不是优化。 */
+	if (r->done && glout_pipe_on()) {
 		if (p->have_pend)
 			r->done(r->done_ctx, p->pend_owner, p->pend_pts,
 				p->pend_latch, RENDER_SHOWN);
@@ -138,6 +144,8 @@ static int gl_submit(struct renderer *r, const int fd[2], unsigned w, unsigned h
 		p->pend_pts = pts;
 		p->pend_latch = p->latch;
 		p->have_pend = 1;
+	} else if (r->done) {
+		r->done(r->done_ctx, owner, pts, p->latch, RENDER_SHOWN);
 	}
 	return 1;			/* 返回即已交出一帧（差一帧是流水的代价） */
 }

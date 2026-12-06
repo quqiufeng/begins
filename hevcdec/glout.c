@@ -1360,6 +1360,14 @@ double glout_vblank_ms(void)
 
 /* 上屏会不会阻塞到下一个 vblank。不等 flip 时 swap 立刻返回，配速就不该
  * 前移（前移是给"swap 自带一个 vblank 等待"留的余量）。 */
+/* 上屏流水是不是真开着。调用方（render_gl）靠它决定「本帧 owner 现在
+ * 还，还是等下一帧上屏时再还」：流水关着（有 EGL native fence 的盒子，
+ * 即 121/123）就必须当场还，别凭空多发一张 busy 的 capbuf 出去。 */
+int glout_pipe_on(void)
+{
+	return g.inited ? g.pipe : 0;
+}
+
 int glout_nowait(void)
 {
 	return g.nowait;
