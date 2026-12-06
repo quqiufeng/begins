@@ -2161,23 +2161,40 @@ static void dump_frame(void)
 	const char *p = getenv("GLDUM");
 	static int done;
 	static long want = -1;
+	/* GLDUM_N=n：从 GLDUM_AT 起连续抓 n 帧（同名 .1 .2 …），
+	 * 用来一次跑完拿到一串渲染结果，不用一帧跑一遍播放器。 */
+	static long nleft = -1;
 	unsigned char *buf;
 	FILE *f;
 	unsigned x, y;
 
-	if (!p || done || !g.dw || !g.dh) return;
+	if (!p || !g.dw || !g.dh) return;
 	if (want < 0) {
 		const char *e = getenv("GLDUM_AT");
 
 		want = (e && *e) ? atol(e) : 0;
 	}
+	if (nleft < 0)
+		nleft = getenv("GLDUM_N") ? atol(getenv("GLDUM_N")) : 1;
 	if (g.sub < (unsigned)want) return;
-	done = 1;
+	if (done && nleft <= 0) return;
 	buf = malloc((size_t)g.vw * g.vh * 4);
 	if (!buf) return;
 	glReadPixels(0, 0, g.vw, g.vh, GL_RGBA, GL_UNSIGNED_BYTE, buf);
-	f = fopen(p, "wb");
+	{
+		char nm[512];
+		long seq = (long)g.sub - want;
+
+		if (seq <= 0)
+			snprintf(nm, sizeof(nm), "%s", p);
+		else
+			snprintf(nm, sizeof(nm), "%s.%ld", p, seq);
+		f = fopen(nm, "wb");
+		if (f) printf("GLOUT: 抓帧 n=%ld → %s\n", (long)g.sub, nm);
+	}
 	if (!f) { free(buf); return; }
+	done = 1;
+	nleft--;
 	fprintf(f, "P6\n%u %u\n255\n", g.vw, g.vh);
 	/* glReadPixels 永远从 FBO 左下角起读，而 PPM/PNG 是自上而下。
 	 * gbm 的缓冲是 bottom-up，读出来反着 → 必须倒序写。

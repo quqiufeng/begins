@@ -1442,23 +1442,29 @@ static void qbuf_au(const unsigned char *data, size_t len, int key)
 }
 
 
-/* ---- 会话预热：第一帧喂两遍 ----
- * 会话刚起时喂进驱动的第一个 AU 会被固件丢掉/解成垃圾（一片乱值，Y 均值
- * ~100，真值 16），后面所有 P 帧都参考这张垃圾图 —— 表现就是"片头几秒
- * 灰蒙蒙，等下一个 IDR 才清晰"。同一个 AU 喂两遍就正常：第二遍解出来的
- * 是对的（实测 q=256 y0=16，CAPDBG 量的）。每个会话只做一次，seek/重建
- * 之后同样置位；多花的是一次 memcpy。
+/* ---- 会话预热：第一帧喂两遍（默认关）----
+ * 2026-12-07 结论：片头灰/糊的真因不是固件丢首帧，而是 h264fix 的转义
+ * 缓冲区容量判据写错（见 au_deblock_fix），片头那个大 IDR 被整段退回、
+ * 不做去块就喂固件 —— 与换镜头花屏是同一个 bug，修容量后片头第 6 秒即
+ * 干净，不需要预热。这段保留只作对照开关：SEEDDUP=1 打开，默认关。
+ * 当年测到的 q=256 y0=16 是在"大 IDR 也被退回"的前提下量的，不可比。
  */
 static int g_seed_dup;
+/* 延迟回收队列（见 cap_recycle_late）：计数值提前声明，重建/seek 时要清 */
+static int rec_n;
+static void rec_drain(void)
+{
+	rec_n = 0;
+}
 static int g_seed_drop;		/* 预热多出来的那一帧（垃圾）不上屏 */
 
-/* SEEDDUP=0 关掉预热对照；默认开 */
+/* SEEDDUP=1 打开预热对照；默认关（根因已修，见上） */
 static int SEEDDUP(void)
 {
 	static int v = -1;
 
 	if (v < 0)
-		v = getenv("SEEDDUP") && atoi(getenv("SEEDDUP")) == 0 ? 0 : 1;
+		v = getenv("SEEDDUP") && atoi(getenv("SEEDDUP")) != 0 ? 1 : 0;
 	return v;
 }
 
@@ -3457,6 +3463,7 @@ static int spawn_reseek(double ss)
 	h264fix_reset();		/* 新位置可能是另一段码流/另一套 PPS */
 	g_seed_dup = SEEDDUP();		/* 新会话第一帧喂两遍（见 g_seed_dup） */
 	g_seed_drop = 0;			/* 上一次会话没等到出帧就重建，别串到这回 */
+	rec_drain();			/* 旧会话压着的 idx 一并作废 */
 	s_au_open = s_cur_vcl = s_eof = s_release = 0;
 	s_au_rap = s_au_rasl = 0;
 	g_stream_bytes = 0;
@@ -3680,11 +3687,52 @@ static void cap_recycle(int idx)
 	}
 }
 
+/* ---- 延迟回收 ----
+ * capbuf 从「上屏回调」立刻 QBUF 回 vdec 是整条链上最危险的一步：GL 已经把
+ * 这张 dmabuf 当纹理采样，GPU 的采样指令可能还在飞（125 没有 native fence，
+ * 只有 glFinish/fence fd 兜底），vdec 一拿到缓冲就往里写下一帧 —— 屏上就会
+ * 闪出「一半新一半旧」的帧，解出来正是按 16 行宏块带拼出来的横纹，而且只在
+ * 片头几秒（解码器带跑、缓冲轮转最快）出现，之后被配速压住就看不见了。
+ * 从解码侧 dbg 落盘（OUTYUV）永远是干净的，差别就在这里。
+ * HOLDREC=n：把回收延后 n 帧再交回，默认 0（老行为）。8 是环上限。
+ */
+static int g_hold_rec;
+static int rec_q[8];
+
+static int HOLDREC(void)
+{
+	static int v = -1;
+
+	if (v < 0)
+		v = getenv("HOLDREC") ? atoi(getenv("HOLDREC")) : 0;
+	if (v < 0) v = 0;
+	if (v > (int)(sizeof(rec_q) / sizeof(rec_q[0]))) v = (int)sizeof(rec_q) / sizeof(rec_q[0]);
+	return v;
+}
+
+static void cap_recycle_late(int idx)
+{
+	int n = HOLDREC();
+
+	if (n <= 0) {
+		cap_recycle(idx);
+		return;
+	}
+	if (rec_n >= n) {		/* 已压了 n 帧：最老的那个现在才真回收 */
+		int out = rec_q[0];
+
+		memmove(rec_q, rec_q + 1, sizeof(rec_q[0]) * (size_t)(rec_n - 1));
+		rec_n--;
+		cap_recycle(out);
+	}
+	rec_q[rec_n++] = idx;
+}
+
 static void on_frame_done(void *ctx, void *owner, double pts, uint32_t latch,
 			  int status)
 {
 	(void)ctx; (void)latch;
-	cap_recycle((int)((struct capbuf *)owner - capbuf));
+	cap_recycle_late((int)((struct capbuf *)owner - capbuf));
 	if (status == RENDER_DROPPED && g_verbose)
 		printf("RENDER: drop pts=%.3f\n", pts);
 	/* 声画真值探针（SYNC=1）：只认"已上屏"的回调，配速/帧号/音频位置三笔
@@ -5720,15 +5768,31 @@ no_stall:;
 				fprintf(stderr, "plane len=%zu/%zu off=%u/%u\n",
 					capbuf[b.index].len[0], capbuf[b.index].len[1],
 					pl[0].data_offset, 0);
-			if (getenv("CAPDBG") && got < 70 && capbuf[b.index].mem[0]) {
+			/* CAPDBGN 调打印窗口（默认 70 帧）；CAPDBGQ 定异常门限
+			 * （默认 400，正常帧 q=256）。异常帧不管窗口一律打：
+			 * 换镜头后的脏帧常常出现在第几百帧，窗口卡死就看不见。
+			 */
+			if (getenv("CAPDBG") && capbuf[b.index].mem[0]) {
 				unsigned char *yp = capbuf[b.index].mem[0];
 				unsigned q = 0;
+				static int win, thr, ini;
 
+				if (!ini) {
+					const char *e1 = getenv("CAPDBGN");
+					const char *e2 = getenv("CAPDBGQ");
+
+					win = e1 ? atoi(e1) : 70;
+					thr = e2 ? atoi(e2) : 400;
+					ini = 1;
+				}
 				for (unsigned k = 0; k < 65536; k += 4096)
 					q += yp[k];
-				printf("CAPDBG got=%d idx=%u flags=%08x used=%u q=%u y0=%u\n",
-				       got, b.index, b.flags, pl[0].bytesused, q,
-				       yp[0]);
+				if (got < win || q > (unsigned)thr)
+					printf("CAPDBG got=%d au=%d idx=%u flags=%08x "
+					       "used=%u q=%u y0=%u%s\n",
+					       got, g_stream_au, b.index, b.flags,
+					       pl[0].bytesused, q, yp[0],
+					       q > (unsigned)thr ? " <<脏" : "");
 			}
 			if ((g_verbose || got == 0) && capbuf[b.index].mem[0])
 				dump_frame(b.index, pl);
