@@ -1442,6 +1442,26 @@ static void qbuf_au(const unsigned char *data, size_t len, int key)
 }
 
 
+/* ---- 会话预热：第一帧喂两遍 ----
+ * 会话刚起时喂进驱动的第一个 AU 会被固件丢掉/解成垃圾（一片乱值，Y 均值
+ * ~100，真值 16），后面所有 P 帧都参考这张垃圾图 —— 表现就是"片头几秒
+ * 灰蒙蒙，等下一个 IDR 才清晰"。同一个 AU 喂两遍就正常：第二遍解出来的
+ * 是对的（实测 q=256 y0=16，CAPDBG 量的）。每个会话只做一次，seek/重建
+ * 之后同样置位；多花的是一次 memcpy。
+ */
+static int g_seed_dup;
+static int g_seed_drop;		/* 预热多出来的那一帧（垃圾）不上屏 */
+
+/* SEEDDUP=0 关掉预热对照；默认开 */
+static int SEEDDUP(void)
+{
+	static int v = -1;
+
+	if (v < 0)
+		v = getenv("SEEDDUP") && atoi(getenv("SEEDDUP")) == 0 ? 0 : 1;
+	return v;
+}
+
 /* ---- H.264 去块强制开启（h264fix.c）----
  * 码流里 disable_deblocking_filter_idc==1 时（编码端关了去块），S905X3 的
  * meson-vdec 固件回写每个 16 行宏块带只写前 12 行，最后 4 行是下一带同位置
@@ -3424,6 +3444,7 @@ static int spawn_reseek(double ss)
 	s_fd = fd;
 	s_len = s_pos = s_au_start = 0;
 	h264fix_reset();		/* 新位置可能是另一段码流/另一套 PPS */
+	g_seed_dup = SEEDDUP();		/* 新会话第一帧喂两遍（见 g_seed_dup） */
 	s_au_open = s_cur_vcl = s_eof = s_release = 0;
 	s_au_rap = s_au_rasl = 0;
 	g_stream_bytes = 0;
@@ -3847,6 +3868,9 @@ static int vdec_open(unsigned w, unsigned h)
 		printf("min_buffers_for_capture(DPB)=%d\n", ctl.value);
 	printf("VDEC: 会话打开成功 %ux%u（cap=%u out=%u）\n",
 	       capw, caph, cap_count, n_out);
+	/* 新会话的第一个 AU 固件解成垃圾（见 g_seed_dup），这里置位，
+	 * 由送码流那段把它喂两遍。首次开、seek、重建会话都走这里。 */
+	g_seed_dup = SEEDDUP();
 	return 0;
 }
 
@@ -5443,6 +5467,16 @@ int main(int argc, char **argv)
 						au_deblock_fix(ap, al, &fl);
 
 					qbuf_au(fp, fl, r == 2);
+					/* 预热：会话第一帧再喂一遍。第一遍
+					 * 固件解成垃圾，第二遍才对。 */
+					if (g_seed_dup) {
+						g_seed_dup = 0;
+						g_seed_drop = 1;
+						qbuf_au(fp, fl, r == 2);
+						if (getenv("SEEDDBG"))
+							printf("SEED: 首帧喂两遍 len=%zu key=%d\n",
+							       fl, r == 2);
+					}
 				}
 				t_qb_acc += now_s() - tq2;
 			}
@@ -5704,7 +5738,16 @@ no_stall:;
 			if (rend && g_play_fps > 0) {
 				have_due = 1;
 				due = play_due(got);
-				if (g_drop_late > 0 && g_shown_n >= 4) {
+				/* 预热喂两遍时多出来的那一帧是固件解的垃圾，
+				 * 只该当参考帧用，绝不能上屏（不上屏=黑，和黑场一致）。 */
+				if (g_seed_drop) {
+					g_seed_drop = 0;
+					dropped = 1;
+					if (getenv("SEEDDBG"))
+						printf("SEED: 丢掉预热帧 got=%ld\n",
+						       (long)got);
+				}
+				if (!dropped && g_drop_late > 0 && g_shown_n >= 4) {
 					double late = (now_s() - due) * 1000.0;
 
 					if (late > g_drop_late) {
