@@ -73,6 +73,7 @@ struct dma_heap_allocation_data {
 #define CSIG_OWNER
 #include "spscolor.h"
 #include "csig.h"
+#include "h264fix.h"
 /* 定义在 SPS 解析之后（那里已经用到这条链路），AU 循环里要提前用 */
 static void csig_sei(const unsigned char *nal, size_t n);
 static size_t rbsp_un(unsigned char *dst, size_t cap,
@@ -1386,6 +1387,60 @@ static void qbuf_au(const unsigned char *data, size_t len, int key)
 		printf("QBUF out len=%zu key=%d nfree=%d got=%d\n",
 		       len, key, out_nfree, got);
 	got_queued++;
+}
+
+
+/* ---- H.264 去块强制开启（h264fix.c）----
+ * 码流里 disable_deblocking_filter_idc==1 时（编码端关了去块），S905X3 的
+ * meson-vdec 固件回写每个 16 行宏块带只写前 12 行，最后 4 行是下一带同位置
+ * 的内容 —— 屏上就是每 16 行一条横纹（"生活大爆炸"那种）。把 slice 头 3 bit
+ * 改成 idc=0 + 两个偏移 0，条带就没了，位长不变、宏块数据不动。
+ * H264FIX=0 可关掉做对照。非 H.264（HEVC/VP9）一律直通。
+ */
+static unsigned char *g_fixbuf;
+static size_t g_fixcap;
+static int g_fix_on = -1;
+static unsigned long g_fix_au, g_fix_deg;
+
+static const unsigned char *au_deblock_fix(const unsigned char *p, size_t n,
+					   size_t *outn)
+{
+	int ch = 0, dg = 0;
+	size_t fl;
+
+	*outn = n;
+	if (g_fix_on < 0) {
+		const char *e = getenv("H264FIX");
+
+		g_fix_on = e ? (atoi(e) != 0) : 1;
+		if (g_fix_on)
+			printf("H264FIX: 开（去块被关掉的 H.264 强制启用去块，"
+			       "绕 meson-vdec 每 16 行 4 行的花屏；H264FIX=0 关）\n");
+	}
+	if (!g_fix_on || !g_h264 || n == 0)
+		return p;
+	if (n + 64 > g_fixcap) {
+		/* 防竞争插入最多 +n/2（fx_escape 的保险），留够才不会被
+		 * 判 over 退回原样（退回=没修，条带照旧） */
+		size_t nc = n + (n >> 1) + 4096;
+		unsigned char *nb = realloc(g_fixbuf, nc);
+
+		if (!nb)
+			return p;
+		g_fixbuf = nb;
+		g_fixcap = nc;
+	}
+	fl = h264fix_au(p, n, g_fixbuf, g_fixcap, &ch, &dg);
+	if (!fl || dg) {
+		g_fix_deg++;
+		return p;
+	}
+	g_fix_au++;
+	if (ch && getenv("H264FIXDBG"))
+		printf("H264FIXDBG au=%lu len=%zu->%zu 改了 slice 头\n",
+		       g_fix_au, n, fl);
+	*outn = fl;
+	return g_fixbuf;
 }
 
 static int eos_seen;
@@ -3316,6 +3371,7 @@ static int spawn_reseek(double ss)
 		return -1;
 	s_fd = fd;
 	s_len = s_pos = s_au_start = 0;
+	h264fix_reset();		/* 新位置可能是另一段码流/另一套 PPS */
 	s_au_open = s_cur_vcl = s_eof = s_release = 0;
 	s_au_rap = s_au_rasl = 0;
 	g_stream_bytes = 0;
@@ -5300,7 +5356,13 @@ int main(int argc, char **argv)
 				 * —— v4l2-ctl 就是这个次序（见 start_stream）。 */
 				if (!cap_streaming && out_nfree < n_out)
 					streamon_cap();
-				qbuf_au(ap, al, r == 2);
+				{
+					size_t fl;
+					const unsigned char *fp =
+						au_deblock_fix(ap, al, &fl);
+
+					qbuf_au(fp, fl, r == 2);
+				}
 				t_qb_acc += now_s() - tq2;
 			}
 			au_idx++;
@@ -5628,8 +5690,16 @@ no_stall:;
 						       "min=%u max=%u mean=%.1f\n",
 						       yn, capw, caph, capw, lo, hi,
 						       (double)sum / (double)((n + 96) / 97));
-						if (yn == 0) {
-							FILE *df = fopen("/tmp/y.raw", "wb");
+						{
+							/* 每帧一份，方便比对花屏条带的相位是
+							 * 固定的（写输出踩错 stride）还是随帧
+							 * 游走（参考帧/时序）。 */
+							char pn[64];
+							FILE *df;
+
+							snprintf(pn, sizeof(pn),
+								 "/tmp/y.%d.raw", yn);
+							df = fopen(pn, "wb");
 							if (df) {
 								fwrite(yp8, 1, n, df);
 								fclose(df);
