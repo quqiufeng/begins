@@ -58,12 +58,13 @@ AFIFO=${AFIFO:-/tmp/play.afifo}  # ffmpeg 写 PCM 的管道，内建 aout 从这
 # ffmpeg 硬解能力在这里探测，决定要不要走 RAW。
 FFMPEG=${FFMPEG:-}
 if [ -z "$FFMPEG" ]; then
-	# 优先能硬解的 ffmpeg（v4l2request），否则退回系统 ffmpeg（只解封装/音频）
+	# /opt/ffmpeg-hw/ffmpeg 是自编 8.0：解封装/供流快过 Debian 的 5.1，
+	# 4K H.264 实测 5.1 会间歇把 read 拖到 16.9ms/帧（17fps），8.0 是 1.3ms/帧
+	# （23.6fps）。视频走 -c:v copy，不需 ffmpeg 硬解；有没有 v4l2request 都能用。
+	# 硬解仍在下面按 v4l2request + cedrus 设备单独判定，别按文件挑。
 	for _f in /opt/ffmpeg-hw/ffmpeg /usr/local/bin/ffmpeg /usr/bin/ffmpeg; do
 		[ -x "$_f" ] || continue
-		if "$_f" -hide_banner -hwaccels 2>/dev/null | grep -qw v4l2request; then
-			FFMPEG=$_f; break
-		fi
+		FFMPEG=$_f; break
 	done
 	[ -z "$FFMPEG" ] && FFMPEG=$(command -v ffmpeg 2>/dev/null || echo ffmpeg)
 fi
