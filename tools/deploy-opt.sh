@@ -138,6 +138,17 @@ keybord/                                        /opt/keybord/                   
 #                系统、装好 lite、直接上岗」的那一块。
 tools/shot.sh                                   /root/shot.sh                                    755
 docs/x98h-AGENTS.md                             /root/.local/share/lite/ws/AGENTS.md                           644
+# 盒上终端用的 vim：仓库里叫 vimrc / vim（不带点），落到盒上必须是 .vimrc / .vim。
+# vim/ 走目录项全量（pat=*）：170 个文件 2.4M，插件是 pack/*/start 原生包机制，
+# 没有 .git；盒上多出来的只会是 __pycache__/*.pyc 这类运行时产物，不删也不影响。
+vimrc                                           /root/.vimrc                                      644
+vim/                                            /root/.vim/                                       644 *
+# fbterm 的配置：桌面上「选中脚本/源码按 OK」走 deploy/view.sh，它把 vim 摆在
+# VT1 上（fbterm 自己 mmap /dev/fb0 画字，直投显示器）。没有 ~/.fbtermrc 时
+# fbterm 吃内置默认：字体名/字号/前后景色全变，123 上看到的白字黑底 12px 就没了。
+# 123 的这份是攒过的（font-names=mono / font-size=12 / 7 on 0），收货原件在
+# desktop/deploy/fbtermrc，md5 7f41a805e54237a24cbb88eaede9b7cb。
+desktop/deploy/fbtermrc                         /root/.fbtermrc                                   600
 "
 
 # 把 MANIFEST 展开成 "本地:远端:权限" 三列，一行一个文件。
@@ -157,9 +168,57 @@ build_list() {
 	done
 }
 
+# push_batch <列表文件>：一行「src\tdst\tperm\trmd5\tlmd5」。
+#
+# 以前每个文件 3 次建连（mkdir -p / scp / chmod+mv），vim 那 170 个小文件就够
+# 磨掉一刻钟：ssh 建连 ~0.4s × 3 × 336 ≈ 7 分钟纯握手，跟文件多大毫无关系。
+# 改成「本地按远端绝对路径铺一棵 staging 树 → 一条 tar 流 → 远端先解到临时目录，
+# 再用一条 ssh 的 sh 循环 mkdir -p + mv 落到各自目录」。全程 2 次建连，仍然保留
+# 「先落临时、再 mv」——断流只会弄脏临时目录，不会在现场留半个文件。
+push_batch() {
+	[ -s "$1" ] || return 0
+	local stage rc=0 n=0 src dst perm rmd5 lmd5
+	stage=$(mktemp -d)
+	while IFS=$'\t' read -r src dst perm rmd5 lmd5; do
+		mkdir -p "$stage/$(dirname "${dst#/}")" &&
+			cp "$ROOT/$src" "$stage/${dst#/}" &&
+			chmod "$perm" "$stage/${dst#/}"
+	done < "$1"
+	# 远端这两段都是 `set -e`：tar 解包失败就别再往里 mv 半棵树。
+	if tar -C "$stage" -cf - . | ssh "$HOST" '
+		set -e
+		stage=$(mktemp -d)
+		tar -xf - -C "$stage" --no-same-owner
+		cd "$stage"
+		find . -type f > /tmp/.deploy-files
+		while IFS= read -r f; do
+			d="/${f#./}"
+			mkdir -p "$(dirname "$d")"
+			mv -f "$f" "$d"
+		done < /tmp/.deploy-files
+		rm -f /tmp/.deploy-files
+		cd /
+		rm -rf "$stage"
+	'; then
+		while IFS=$'\t' read -r src dst perm rmd5 lmd5; do
+			printf '  更新  %s  (%s -> %s)\n' "$dst" "$rmd5" "$lmd5"
+			n=$((n + 1))
+		done < "$1"
+		CHANGED=$((CHANGED + n))
+	else
+		while IFS=$'\t' read -r src dst perm rmd5 lmd5; do
+			printf '  失败  %s\n' "$dst"
+		done < "$1"
+		rc=1
+	fi
+	rm -rf "$stage"
+	return $rc
+}
+
 deploy() {
 	echo "== 推送 -> $HOST =="
 	LIST=$(mktemp)
+	PUSH=$(mktemp)
 	build_list > "$LIST"
 	# --bootstrap：只留自举三件套。同款盒子（121 这种）桌面/播放器有自己一套，
 	# 整份清单拍上去等于覆盖别人的现场，所以给一条只补自举的路。
@@ -190,20 +249,10 @@ deploy() {
 			printf '  待推  %s  (%s -> %s)\n' "$dst" "${rmd5:-无}" "$lmd5"
 			continue
 		fi
-		# 远端目录可能整个不存在（新盒子第一次部署：/opt/player、/opt/desktop/deploy
-		# 都是空的）。scp 不会帮你建目录，会报 "dest open ...: No such file or
-		# directory"，所以每个文件落盘前先 mkdir -p 一次；-q 之外再加一次是
-		# 免得每条都建连 —— 用一次远端 sh 把目录和 chmod/mv 一起做完。
-		if ssh -n "$HOST" "mkdir -p \$(dirname $dst)" && \
-			scp -q "$ROOT/$src" "$HOST:$dst.tmp" &&
-			ssh -n "$HOST" "chmod $perm $dst.tmp && mv -f $dst.tmp $dst"; then
-			printf '  更新  %s  (%s -> %s)\n' "$dst" "${rmd5:-无}" "$lmd5"
-			CHANGED=$((CHANGED + 1))
-		else
-			printf '  失败  %s\n' "$dst"
-		fi
+		printf '%s\t%s\t%s\t%s\t%s\n' "$src" "$dst" "$perm" "${rmd5:-无}" "$lmd5" >> "$PUSH"
 	done < "$LIST"
-	rm -f "$LIST" "$RMAP"
+	push_batch "$PUSH"
+	rm -f "$LIST" "$RMAP" "$PUSH"
 	echo "  变更 $CHANGED 个文件"
 	# 改名/挪位的文件清单推不到：老盒子留着旧名那一份，两条规则同时命中同一张卡。
 	# 已知的遗留：70-usb-audio-unmute.rules 已改 95-（要排在 alsa-restore 之后）。
@@ -215,14 +264,15 @@ deploy() {
 	fi
 	ensure_grabplane
 	ensure_player
-	# 下面四个是「清单推不到」的东西：仓库外的交叉产物 / sysroot 里的依赖链 /
-	# 37M 字体。以前它们谁都不管，于是盒子上阅读器、播放器控制面、KMS 补丁
-	# 全靠手 scp —— 换一台盒子就全丢，而桌面看上去正常。
+	# 下面这些是「清单推不到」的东西：仓库外的交叉产物 / sysroot 里的依赖链 /
+	# 37M 字体 / vim 的空目录。以前它们谁都不管，于是盒子上阅读器、播放器控制面、
+	# KMS 补丁全靠手 scp —— 换一台盒子就全丢，而桌面看上去正常。
 	if [ "$BOOT" = 0 ]; then
 		ensure_reader
 		ensure_reader_assets
 		ensure_libpctl
 		ensure_kmsflip
+		ensure_vim
 	fi
 	[ "$MODE" = deploy ] && [ "$BOOT" = 0 ] && ensure_units
 }
@@ -479,6 +529,39 @@ ensure_kmsflip() {
 		echo "  编译 build/kmsflip-aarch64.so（$(wc -c < "$_bin") B）"
 	fi
 	push_one "$_bin" /opt/drm/kmsflip.so 755
+}
+
+# vim 的空目录 + 前置件检查。清单只能推文件，`find -type f` 落不出空目录，
+# 而 vimrc 里 `set undodir=~/.vim/undo//` 要求 undo/ 先存在（不存在时 vim 每次
+# 写 undo 都报 E828，undo 直接废掉；backup/ swap/ 是同一处境，虽然 nobackup/
+# noswapfile 关着不用，留着跟 123 的目录形状一致）。
+# 另外 UltiSnips 要 +python3，Debian/Armbian 默认那版是 -python3，缺了会在
+# 打开文件时满屏红字 —— 这里只报，不装（装包不在部署脚本的职责里）。
+ensure_vim() {
+	ssh -n "$HOST" 'mkdir -p /root/.vim/backup /root/.vim/swap /root/.vim/undo' ||
+		{ echo "  失败 建 /root/.vim/{backup,swap,undo}"; FAILED=$((FAILED + 1)); return 1; }
+	if ! ssh -n "$HOST" 'vim --version 2>/dev/null | tr " " "\n" | grep -qx "+python3"'; then
+		echo "  注意 盒上 vim 没有 +python3，UltiSnips 会禁用（apt-get install -y vim-nox && update-alternatives --set vim /usr/bin/vim.nox）"
+	fi
+	if ! ssh -n "$HOST" '[ -x /usr/local/bin/fzf ]'; then
+		echo "  注意 盒上没有 /usr/local/bin/fzf，:Files/:Buffers 用不了（要 ≥0.63 的 arm64 release 版）"
+	fi
+	# 桌面「选中 .sh/.py/.lua/.c 按 OK」= launcher:open_text → deploy/view.sh，
+	# 它靠 fbterm（mmap /dev/fb0 画字）+ openvt（给 vim 一个真 tty）+ chvt（切到 VT1）
+	# 三件套；缺任何一个都不是「报错退出」而是屏幕黑/字不成形，很难从日志看出来。
+	for b in vim fbterm openvt chvt; do
+		if ! ssh -n "$HOST" "[ -x /usr/bin/$b ]"; then
+			echo "  注意 盒上没有 /usr/bin/$b，桌面按 OK 打开脚本会失败（apt-get install -y $b）"
+		fi
+	done
+	# view.sh 里 fbcon 绑回/解绑走 /sys/class/vtconsole/vtcon1/bind，只读挂载或
+	# 没有 vtcon1 的话 tty 上画的东西压根送不到显示器（日志里只有一行「提示」）。
+	if ! ssh -n "$HOST" '[ -w /sys/class/vtconsole/vtcon1/bind ]'; then
+		echo "  注意 /sys/class/vtconsole/vtcon1/bind 不可写，view.sh 的 fbcon 绑定会失效"
+	fi
+	# 权限：清单推的是 600（fbterm 自己不改，但 .fbtermrc 撞了 644 在别的盒上会被
+	# 当成共享配置）；顺手纠一遍，免得 --check 每次都报变更。
+	ssh -n "$HOST" 'chmod 600 /root/.fbtermrc 2>/dev/null' || true
 }
 
 # 单元落地后收尾：改了文件必须 daemon-reload 才生效，新盒子还得 enable 才不会
