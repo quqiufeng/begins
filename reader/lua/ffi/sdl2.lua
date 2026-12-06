@@ -314,13 +314,30 @@ end
 
 -- kmsdrm 下建窗前 get_current_display_mode 还是初始化默认值（常见 1080p），
 -- 用它建窗会让 SDL 拿 1080p 的 fb 去配首选模式，内核回 -ENOSPC。
--- 这里直接取 connector 的首选模式（索引 0 = 最大分辨率）。
+--
+-- 但**不能取索引 0**：内核 cmdline 的 `video=HDMI-A-1:1920x1080@60e` 会把用户
+-- 模式插到表头，索引 0 就是 1080p —— 1440p 屏上阅读器只能跑 1080p，而桌面按面积
+-- 挑是 1440p，两边不一致（125 实测就是这个）。跟 desktop/config.lua 同一套规则：
+-- 全表按面积挑最大，上限 READER_MAX_W/H（默认 2560x1440，4K 屏也不让阅读器跑 4K，
+-- 纯 CPU 排版 4K 只会更卡）。
 function M.get_preferred_display_mode()
     local n = tonumber(lib.SDL_GetNumDisplayModes(0)) or 0
     if n <= 0 then return nil, nil end
-    local m = ffi.new("SDL_DisplayMode")
-    if lib.SDL_GetDisplayMode(0, 0, m) ~= 0 then return nil, nil end
-    return tonumber(m.w), tonumber(m.h)
+    local cap_w = tonumber(os.getenv("READER_MAX_W") or "") or 2560
+    local cap_h = tonumber(os.getenv("READER_MAX_H") or "") or 1440
+    local bw, bh, m = nil, nil, ffi.new("SDL_DisplayMode")
+    for i = 0, n - 1 do
+        if lib.SDL_GetDisplayMode(0, i, m) == 0 then
+            local w, h = tonumber(m.w), tonumber(m.h)
+            -- 隔行（refresh_rate 带 i 的标志位）与超出上限的不要
+            if w > 0 and h > 0 and w <= cap_w and h <= cap_h
+                and (not bw or w * h > bw * bh) then
+                bw, bh = w, h
+            end
+        end
+    end
+    if not bw then return nil, nil end
+    return bw, bh
 end
 
 function M.get_window_flags(win)
