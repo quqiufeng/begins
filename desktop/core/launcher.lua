@@ -483,7 +483,11 @@ function M:open(fs, preview, item)
 		if not item.cmd or item.cmd == "" then
 			return nil, "没配置启动命令：" .. tostring(item.name)
 		end
-		return self:run(item.name, item.cmd, { bg = item.bg }) and "opened", nil
+		-- keep_kbd 必须跟着传：lite 终端的 config 里是 keep_kbd = true，
+		-- 早先这里只传 bg，于是 lite.sh 看不到 LITE_KEEP_KEYBD，照样把 keybd
+		-- 停掉 —— 遥控器事件到不了 tty1，进了命令行就再也按不出「返回」。
+		return self:run(item.name, item.cmd, { bg = item.bg, keep_kbd = item.keep_kbd })
+			and "opened", nil
 	end
 
 	if kind == "ebook" then
