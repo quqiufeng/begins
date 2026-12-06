@@ -83,6 +83,9 @@ desktop/deploy/audio-dev.sh                      /opt/player/audio-dev.sh       
 desktop/deploy/audio-unmute.sh                   /opt/player/audio-unmute.sh                       755
 desktop/deploy/95-usb-audio-unmute.rules         /etc/udev/rules.d/95-usb-audio-unmute.rules       644
 desktop/deploy/usb-audio-reset.sh                /opt/player/usb-audio-reset.sh                    755
+# 125：axg 声卡(X88PROX3)的 DAPM 路由——不开这四处 aplay 报 no valid Playback path；
+# TOHDMITX I2S SRC 默认 I2S A，而 TDMOUT_B 走 I2S_IN_B，不改就是哑的。
+desktop/deploy/hdmi-audio-on.sh                 /opt/player/hdmi-audio-on.sh                      755
 desktop/deploy/pl-osd.lua                       /opt/player/pl-osd.lua                            644
 desktop/tools/gen-music-playlist.lua            /opt/player/gen-music-playlist.lua                644
 desktop/tools/lite-send                         /usr/local/bin/lite-send                          755
@@ -119,6 +122,7 @@ desktop/deploy/keybd-pathfix.conf               /etc/systemd/system/keybd.servic
 # 不动 hub）+ 再跑一遍 audio-unmute.sh。脚本不上 udev，只开机 oneshot——
 # 播放中插拔不该被它打断。
 desktop/deploy/usb-audio-reset.service          /etc/systemd/system/usb-audio-reset.service        644
+desktop/deploy/hdmi-audio-mixer.service         /etc/systemd/system/hdmi-audio-mixer.service       644
 # lite-serve：开机常驻 agent（0.0.0.0:8765），起始目录 = 记忆目录 = /opt/lite，
 # 它也持 /opt/lite/mem.lock —— desktop/deploy/lite.sh 的 MEMLOCK 必须指同一个路径。
 # ——桌面点 lite 时 TUI 抢不到锁只能 --readonly，靠的就是它。单元以前只在盒上，
@@ -301,6 +305,7 @@ deploy() {
 		ensure_reader_assets
 		ensure_libpctl
 		ensure_kmsflip
+		ensure_fbwall
 		ensure_vim
 	fi
 	[ "$MODE" = deploy ] && [ "$BOOT" = 0 ] && ensure_units
@@ -569,6 +574,31 @@ ensure_kmsflip() {
 # alternatives 指过去 —— 换台盒子不该再靠人记这一步。
 # 盒上的阿里云镜像整站 403（限流），直接 apt-get 会一排 "Failed to fetch"，所以备
 # 一条 tuna 临时源：只作用于这一次 install，不动 /etc/apt。
+# fbwall —— 把壁纸原始 BGRA 直接写进 /dev/fb0。桌面解绑 fbcon 之后，任何
+# 「没人持 DRM master」的空档里主 plane 扫的都是 fb0：不铺壁纸就露 tty1 文本 /
+# 冻住的 lite 屏（用户报的「点开什么都先秒出 lite」）。源在 desktop/tools/fbwall.c，
+# 和 grabplane 一样现场交叉编译，盒上不留手工 scp 的二进制。
+# 壁纸数据本身（14MB）不入库：util/fbcon.lua 缺文件时按 theme.bg 自己合成纯色。
+ensure_fbwall() {
+	_src=$ROOT/desktop/tools/fbwall.c
+	_bin=$ROOT/build/fbwall-aarch64
+	[ -f "$_src" ] || return 0
+	if [ ! -f "$_bin" ] || [ "$_src" -nt "$_bin" ]; then
+		if ! command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+			echo "  跳过 fbwall（本机没有 aarch64-linux-gnu-gcc）"
+			return 0
+		fi
+		mkdir -p "$ROOT/build"
+		if ! aarch64-linux-gnu-gcc -O2 -Wall -o "$_bin" "$_src" >/tmp/deploy-fbwall.log 2>&1; then
+			echo "  失败 fbwall 编译（见 /tmp/deploy-fbwall.log）"
+			FAILED=$((FAILED + 1))
+			return 1
+		fi
+		echo "  编译 build/fbwall-aarch64（$(wc -c < "$_bin") B）"
+	fi
+	push_one "$_bin" /opt/desktop/bin/fbwall 755
+}
+
 ensure_vim() {
 	ssh -n "$HOST" 'mkdir -p /root/.vim/backup /root/.vim/swap /root/.vim/undo' ||
 		{ echo "  失败 建 /root/.vim/{backup,swap,undo}"; FAILED=$((FAILED + 1)); return 1; }
@@ -624,7 +654,7 @@ ensure_vim() {
 # 用户桌面掀掉；其余三个守护进程（鼠标/微信检测/分辨率适配）没跑就直接拉起来。
 ensure_units() {
 	units=""
-	for u in desktop vmoused keybd wx-detect display-adapt usb-audio-reset lite-serve; do
+	for u in desktop vmoused keybd wx-detect display-adapt usb-audio-reset hdmi-audio-mixer lite-serve; do
 		ssh -n "$HOST" "[ -e /etc/systemd/system/$u.service ]" && units="$units $u"
 	done
 	[ -n "$units" ] || return 0
@@ -642,6 +672,13 @@ ensure_units() {
 	if ! ssh -n "$HOST" "[ -x /opt/player/usb-audio-reset.sh ]"; then
 		units=$(echo " $units " | sed 's/ usb-audio-reset / /' | sed 's/^ *//;s/ *$//')
 		echo "  跳过 usb-audio-reset（盒上缺 /opt/player/usb-audio-reset.sh）"
+		[ -n "$units" ] || { ssh -n "$HOST" "systemctl daemon-reload"; return 0; }
+	fi
+	# hdmi-audio-mixer 也是 oneshot，只对 125（dtb 里带 axg-sound-card 的那台）有意义：
+	# 没 AXG 卡的盒子 enable 了也只是开机空跑一次，但缺脚本就是 203/EXEC —— 双条件才留。
+	if ! ssh -n "$HOST" "[ -x /opt/player/hdmi-audio-on.sh ]"; then
+		units=$(echo " $units " | sed 's/ hdmi-audio-mixer / /' | sed 's/^ *//;s/ *$//')
+		echo "  跳过 hdmi-audio-mixer（盒上缺 /opt/player/hdmi-audio-on.sh）"
 		[ -n "$units" ] || { ssh -n "$HOST" "systemctl daemon-reload"; return 0; }
 	fi
 	# lite-serve 跑的是另一棵树（lite 单独部署的 /root/.local/share/lite），
