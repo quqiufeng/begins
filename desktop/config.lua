@@ -126,17 +126,41 @@ M.title = "Desktop"
 local function pick_mode()
 	local cap_w = tonumber(env("DESKTOP_MAX_W", "2560")) or 2560
 	local cap_h = tonumber(env("DESKTOP_MAX_H", "1440")) or 1440
-	local p = io.popen("cat /sys/class/drm/card*-*/modes 2>/dev/null")
-	if not p then return nil end
-	local bw, bh
-	for line in p:lines() do
-		local w, h = line:match("^(%d+)x(%d+)$")	-- 带 i（隔行）的不认
-		w, h = tonumber(w), tonumber(h)
-		if w and w <= cap_w and h and h <= cap_h and w * h > (bw and bw * bh or 0) then
-			bw, bh = w, h
+	-- 只看 status=connected 的 connector：断开的口上 modes 是内核兜底表
+	-- （1024x768/800x600/848x480 那一串），按面积挑会挑到脏数据。
+	-- 一个都没连（屏关着/线松）时才退回全表，至少还能起个窗。
+	local conn, all = {}, {}
+	local p = io.popen("ls -d /sys/class/drm/card*-* 2>/dev/null")
+	for dir in p:lines() do
+		local c = io.open(dir .. "/status")
+		if c then
+			local st = (c:read("*l") or ""):gsub("%s+", "")
+			c:close()
+			local l = { dir = dir, connected = (st == "connected") }
+			all[#all + 1] = l
+			if l.connected then conn[#conn + 1] = l end
 		end
 	end
 	p:close()
+	local function best(list)
+		local bw, bh
+		for _, l in ipairs(list) do
+			local f = io.open(l.dir .. "/modes")
+			if f then
+				for line in f:lines() do
+					local w, h = line:match("^(%d+)x(%d+)$")	-- 带 i（隔行）的不认
+					w, h = tonumber(w), tonumber(h)
+					if w and w <= cap_w and h and h <= cap_h and w * h > (bw and bw * bh or 0) then
+						bw, bh = w, h
+					end
+				end
+				f:close()
+			end
+		end
+		return bw, bh
+	end
+	local bw, bh = best(conn)
+	if not bw then bw, bh = best(all) end
 	return bw, bh
 end
 
