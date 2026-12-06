@@ -9,22 +9,25 @@
 #
 # 按控件「类型」开，不按名字猜：BOOLEAN→on，INTEGER→100%。
 # capture/mic/boost/反相/枚举路由不碰（webcam 的同款卡不能把 mic 拉满）。
+#
+# 2026-12-06 125「一声电流音然后没声」：udev 里 90-alsa-restore.rules 比本
+# 规则跑得晚的时机下，alsactl 会把 /var/lib/alsa/asound.state 里的旧值
+# （LC2100 存的是 43/63 = -20dB）写回来，正好盖掉这里刚拉满的 100%。
+# 对策两条：规则改到 95- 排在 alsa-restore 之后；这里连设两轮、中间隔
+# 1.2s，把晚到的 restore 再覆盖掉。
 set -u
 
 # 可选参数：只处理某个卡号；不给则扫所有 USB 音频卡
 ONLY="${1:-}"
 
-# 等内核把 mixer 控件建出来，最多重试 ~10s（udev RUN 时控件可能还没就绪）
-_wait=0
-while [ "$_wait" -lt 20 ]; do
-	_found=0
+_open_mixer() {
 	for _c in /proc/asound/card[0-9]*; do
 		[ -e "$_c/usbid" ] || continue
 		_n=${_c##*/card}
 		if [ -n "$ONLY" ] && [ "$_n" != "$ONLY" ]; then
 			continue
 		fi
-		_more=$(amixer -c "$_n" contents 2>/dev/null | awk -F"'" '
+		amixer -c "$_n" contents 2>/dev/null | awk -F"'" '
 			/^numid=/ {
 				if (match($0, /numid=[0-9]+/)) id = substr($0, RSTART + 6, RLENGTH - 6)
 				n = (NF >= 2) ? $2 : ""
@@ -41,14 +44,29 @@ while [ "$_wait" -lt 20 ]; do
 			BOOLEAN) amixer -c "$_n" cset numid="$_id" on >/dev/null 2>&1 ;;
 			INTEGER) amixer -c "$_n" cset numid="$_id" 100% >/dev/null 2>&1 ;;
 			esac
-		done)
-		# 判断控件是否已就绪：一个 INTEGER 都没设上说明还没建出来
+		done
+		# 判断控件是否已就绪：一个 INTEGER 都没建出来说明还没 probe 完
 		if amixer -c "$_n" contents 2>/dev/null | grep -q "; type=INTEGER"; then
-			_found=1
+			_ready=1
 			logger -t audio-unmute "card$_n usbid=$(cat "$_c/usbid" 2>/dev/null) mixer→100%" 2>/dev/null
 		fi
 	done
-	[ "$_found" = 1 ] && break
-	sleep 0.5
+}
+
+# 等内核把 mixer 控件建出来，最多 ~10s；建好后连设两轮，吃掉可能晚到的
+# alsactl restore（它按 asound.state 写回旧音量，会把 100% 盖成 -20dB）。
+_ready=0
+_rounds=0
+_wait=0
+while [ "$_wait" -lt 20 ]; do
+	_ready=0
+	_open_mixer
+	if [ "$_ready" = 1 ]; then
+		_rounds=$((_rounds + 1))
+		[ "$_rounds" -lt 2 ] || break
+		sleep 1.2
+	else
+		sleep 0.5
+	fi
 	_wait=$((_wait + 1))
 done
