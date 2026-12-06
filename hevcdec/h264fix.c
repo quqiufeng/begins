@@ -477,6 +477,9 @@ size_t h264fix_au(const unsigned char *src, size_t n,
 	if (degraded)
 		*degraded = 0;
 	if (!n || cap < n + 16 || dst == src) {	/* 用法不对：原样拷贝 */
+		if (getenv("FXDBG"))
+			printf("FXARG n=%zu cap=%zu same=%d\n", n, cap,
+			       dst == src);
 		if (dst != src && cap >= n)
 			memcpy(dst, src, n);
 		if (degraded)
@@ -592,6 +595,8 @@ size_t h264fix_au(const unsigned char *src, size_t n,
 	if (cur < n)
 		fx_emit(&w, src + cur, n - cur);
 	if (w.over) {			/* 兜底：整段退回原样 */
+		if (getenv("FXDBG"))
+			printf("FXOVER n=%zu cap=%zu o=%zu\n", n, cap, w.o);
 		if (degraded)
 			*degraded = 1;
 		memcpy(dst, src, n);
