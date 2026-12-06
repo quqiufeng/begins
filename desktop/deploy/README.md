@@ -143,6 +143,25 @@ keybd：
 | `desktop/bin/wx-layout.lua` | `/opt/desktop/bin/wx-layout.lua`（`chmod +x`；**LuaJIT + FFI 直连 sway 的 i3-ipc socket**，零子进程——老 `.py` 每条命令 fork 一次 `swaymsg`。按窗口尺寸分流：小窗=登录页 → `fullscreen disable` + 按自身尺寸居中，大窗=主界面 → `fullscreen enable`。不 resize。`--dry` 只判定不下发） |
 | `desktop/assets/wallpaper.png` | `/opt/desktop/assets/wallpaper.png`（swaybg 的背景图，6.0MB。**主机**上用 `desktop/tools/bgra2png.py` 从同目录 `wallpaper.bgra` 转，盒上没 PIL） |
 | `keybord/*.lua`、`keybord/apps/`、`keybord/keys/`、`keybord/maps/` | `/opt/keybord/` 同名 |
+| `desktop/deploy/view.sh` | `/opt/desktop/deploy/view.sh`（桌面上选中**脚本/源码/配置**按 OK 的那条路） |
+| `desktop/deploy/fbtermrc` | `/root/.fbtermrc`（600，`font-names=mono`/`font-size=12`/7 on 0） |
+
+### 「选中代码脚本按 OK」= 只投显示器，不走窗口
+
+`config.lua` 的 `KIND.text`（sh/py/lua/c/js/cfg…，**故意不含 txt/md**，那是 ebook）命中后
+走 `launcher:open_text` → `view.sh <file>`：桌面自己 `fbcon.hold()` + `suspend()` 让出 DRM
+master，`view.sh` 把 `vtcon1/bind` 写回 1、停 `keybd`（它 EVIOCGRAB 独占 evdev，不停就没有
+一个键进 tty）、`chvt 1`，再用 `openvt -w -f` 起 **fbterm**（自己 mmap `/dev/fb0` 画字，走
+fontconfig 渲染 TTF，所以中文有字形）里跑 `vim -R -n`；退出（遥控「返回」= ESC → `:qa!`）时
+解绑 fbcon、`keybd` 拉回来，桌面 `resume`。三处坑：`/tmp/view.pid` 单实例（否则两个 fbterm
+叠在一帧上=重影）、**不生成临时 vimrc**（要盒上自己的 `~/.vimrc` + `~/.vim`，`-u NONE` 会退回
+白底 8 色，fbterm 黑屏上几乎看不见）、内层 `sh` 里 `export TERM=fbterm`（fbterm 把子进程 TERM
+改回 linux，只有 8 色，oceandeep 会被降级）。
+
+依赖：`vim`、`fbterm`、`openvt`、`chvt`、`~/.fbtermrc`、`~/.vimrc`、`~/.vim/{backup,swap,undo}`、
+`/sys/class/vtconsole/vtcon1/bind` 可写。前四个是 apt 包（`deploy-opt.sh` 的 `ensure_vim`
+只报不装），后三个由清单/`ensure_vim` 推。123/125 上这套都实测通；125 若 `~/.vimrc` 缺，
+打开脚本会白底浅色看不清。
 
 `keybord/apps/browser.lua`（order=25）是浏览器前台时的按键表：方向/ENTER 走 uinput 直通，
 `BACK/ESC` 不在首页时合成 `KEY_BACK(158)` 让 chromium 后退、已在首页时收浏览器并

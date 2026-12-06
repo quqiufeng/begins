@@ -60,6 +60,12 @@ cleanup() {
 	if [ -w "$VTCON" ] && [ "$(cat "$VTCON" 2>/dev/null)" != 0 ]; then
 		echo 0 > "$VTCON" 2>/dev/null && say "fbcon 已解绑（交还给桌面）"
 	fi
+	# 把本次起的 fbterm 一起收掉。openvt 内部对子进程 setsid，fbterm 不在本脚本
+	# 的进程组里 —— 桌面 group_kill 杀过来时它逃得掉，成了 PPID=1 的孤儿，继续
+	# mmap /dev/fb0 画字。桌面一放 DRM master，主 plane 扫到的就是它那一屏，
+	# 于是「点开什么都先秒出 lite」（实测孤儿 pid 2164 仍在涨 CPU tick）。
+	# 正常 /exit 退出时它已经没了，这条 pkill 匹配不到，无副作用。
+	pkill -TERM -f 'fbterm -n .*[l]ite/tools/lite' 2>/dev/null && say "已收掉 fbterm"
 	keybd_on
 	exit $rc
 }

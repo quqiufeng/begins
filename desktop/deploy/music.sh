@@ -122,6 +122,31 @@ GPU_FLAGS='--gpu-dumb-mode=yes'
 # 缩放滤镜：bilinear（频谱是电平条，放大到 1440p 看不出差别；lanczos 更耗 GPU）
 SCALE='bilinear'
 
+# 屏幕模式：按面积挑最大（上限 MUSIC_MAX_W/H，默认 2560x1440），显式交给
+# mpv --drm-mode。不指定的话 mpv 跟 connector 的「首选模式」走，而 125 的内核
+# cmdline `video=HDMI-A-1:1920x1080@60e` 把 1080p 插到表头 —— 1440p 屏上音乐
+# 只能跑 1080p，频谱被上采样；盒子上的 /usr/local/bin/drm-setmode 不存在，
+# direct-env.sh 的模式基线整段是死代码，所以这里用 mpv 自带的选项兜住。
+# 只看 status=connected 的口：断开的口 modes 是内核兜底表，挑到 1024x768 会黑。
+MUSIC_MAX_W=${MUSIC_MAX_W:-2560}
+MUSIC_MAX_H=${MUSIC_MAX_H:-1440}
+DRM_MODE=
+for _c in /sys/class/drm/card*-*/; do
+	[ "$(cat "$_c/status" 2>/dev/null)" = connected ] || continue
+	DRM_MODE=$(awk -F'x' -v cw="$MUSIC_MAX_W" -v ch="$MUSIC_MAX_H" '
+		$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $1 <= cw && $2 <= ch && $1 * $2 > a {
+			a = $1 * $2; w = $1; h = $2
+		}
+		END { if (w) print w "x" h }' "$_c/modes" 2>/dev/null)
+	[ -n "$DRM_MODE" ] && break
+done
+if [ -n "$DRM_MODE" ]; then
+	MODE_ARG="--drm-mode=$DRM_MODE"
+else
+	MODE_ARG=
+	[ -n "${MUSIC_QUIET:-}" ] || echo "music.sh: 没挑到屏幕模式，交给 mpv 自己决定" >&2
+fi
+
 AUTH=""
 if [ -n "${WEBDAV_USER:-}" ]; then
 	AUTH="Authorization: Basic $(printf '%s:%s' "$WEBDAV_USER" "${WEBDAV_PASS:-}" | base64 -w0)"
@@ -132,7 +157,7 @@ fi
 tries=0
 while :; do
 raise_usb_vol
-mpv --no-config --vo=gpu --gpu-context=drm $GPU_FLAGS --fs --osc=no \
+mpv --no-config --vo=gpu --gpu-context=drm $MODE_ARG $GPU_FLAGS --fs --osc=no \
 	--scale="$SCALE" \
 	$AO_ARGS --volume="$VOL" \
 	--http-header-fields="$AUTH" \
