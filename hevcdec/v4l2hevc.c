@@ -1223,6 +1223,58 @@ static int cap_setup(void)
 					       capbuf[0].dmabuf[0], cap_ysize);
 			}
 		}
+		/* 初次入队前把缓冲填黑（Y=16 / UV=128）。驱动对一部分 AU
+		 * （片头黑场、无参考帧可用的 P 帧）一个像素都不写就 DQBUF
+		 * 回来，mmap 出来的 dma-buf 里是 0x80 填充的残留，直接上屏
+		 * 就是开头两秒的灰噪。填黑之后最差也只是黑屏——和片源黑场
+		 * 一致（实测 S02E01 前 48 帧就是纯黑 + 淡入）。
+		 */
+		if (capbuf[i].mem[0]) {
+			{	/* CAPFILLY 只用于自测：把填充值换成显眼数 */
+				const char *fy = getenv("CAPFILLY");
+
+				if (fy) {
+					int yv = atoi(fy);
+
+					if (g_mp) {
+						int p;
+
+						for (p = 0; p < (int)g_cap_planes; p++)
+							if (capbuf[i].mem[p])
+								memset(capbuf[i].mem[p],
+								       p ? 128 : yv,
+								       capbuf[i].len[p]);
+					} else {
+						memset(capbuf[i].mem[0], yv,
+						       cap_ysize);
+					}
+					goto capfill_done;
+				}
+			}
+			if (getenv("CAPFILLDBG"))
+				printf("capfill[%d] mp=%d mem0=%p len0=%zu/%zu ysize=%u\n",
+				       i, g_mp, (void *)capbuf[i].mem[0],
+				       capbuf[i].len[0], capbuf[i].len[1],
+				       cap_ysize);
+			if (g_mp) {
+				int p;
+
+				for (p = 0; p < (int)g_cap_planes; p++)
+					if (capbuf[i].mem[p] && capbuf[i].len[p])
+						memset(capbuf[i].mem[p],
+						       p ? 128 : 16,
+						       capbuf[i].len[p]);
+			} else {
+				size_t cl = capbuf[i].len[0] > cap_ysize ?
+					    capbuf[i].len[0] - cap_ysize : 0;
+
+				memset(capbuf[i].mem[0], 16, cap_ysize);
+				if (cl)
+					memset((unsigned char *)capbuf[i].mem[0]
+					       + cap_ysize, 128, cl);
+			}
+		}
+capfill_done:
 		if (xioctl(fd, VIDIOC_QBUF, &vb.b) < 0) {
 			printf("QBUF cap[%u] 失败: %s\n", i, strerror(errno));
 			r = -errno;
@@ -3525,6 +3577,34 @@ static void render_dump_state(const struct render_stats *rs)
 	rename(tmp, np);
 }
 
+/* 交回 vdec 之前先把整块填成"黑"：SM1 固件对纯 skip（10~12 字节）的 P 帧
+ * 只回写一部分宏块，剩下的就是上一帧残留 —— 片头几秒黑场实际显示成灰噪。
+ * 填黑之后没写到的区域就是黑，和片源一致。3MB memset 实测 0.9ms，可以每帧做。
+ * CAPBLACK=0 关掉。
+ */
+static void cap_fill_black(int idx)
+{
+	static int on = -1;
+
+	if (on < 0)
+		on = !(getenv("CAPBLACK") && atoi(getenv("CAPBLACK")) == 0);
+	if (!on || idx < 0 || idx >= NBUF_CAP_MAX || !capbuf[idx].mem[0])
+		return;
+	if (g_mp) {
+		int p;
+
+		for (p = 0; p < (int)g_cap_planes; p++)
+			if (capbuf[idx].mem[p])
+				memset(capbuf[idx].mem[p], p ? 128 : 16,
+				       capbuf[idx].len[p]);
+	} else {
+		memset(capbuf[idx].mem[0], 16, cap_ysize);
+		if (capbuf[idx].len[0] > cap_ysize)
+			memset((unsigned char *)capbuf[idx].mem[0] + cap_ysize,
+			       128, capbuf[idx].len[0] - cap_ysize);
+	}
+}
+
 /* 帧从 Renderer 回到 vdec —— 唯一的缓冲回收点。
  * 回调跑在 render_pump 的调用线程里（就是我们自己），可以放心 ioctl。
  */
@@ -3543,6 +3623,7 @@ static void cap_recycle(int idx)
 	cap_busy[idx] = 0;
 	if (g_drop_owners || fd < 0)
 		return;
+	cap_fill_black(idx);
 	vb_prep(&vb, CAP_T, cap_memory, (unsigned)idx);
 	if (cap_memory == V4L2_MEMORY_DMABUF) {
 		/* DMABUF 的 QBUF 每次都要重报 fd 与长度：不带的话驱动回
@@ -5592,6 +5673,16 @@ no_stall:;
 				fprintf(stderr, "plane len=%zu/%zu off=%u/%u\n",
 					capbuf[b.index].len[0], capbuf[b.index].len[1],
 					pl[0].data_offset, 0);
+			if (getenv("CAPDBG") && got < 70 && capbuf[b.index].mem[0]) {
+				unsigned char *yp = capbuf[b.index].mem[0];
+				unsigned q = 0;
+
+				for (unsigned k = 0; k < 65536; k += 4096)
+					q += yp[k];
+				printf("CAPDBG got=%d idx=%u flags=%08x used=%u q=%u y0=%u\n",
+				       got, b.index, b.flags, pl[0].bytesused, q,
+				       yp[0]);
+			}
 			if ((g_verbose || got == 0) && capbuf[b.index].mem[0])
 				dump_frame(b.index, pl);
 			/* §4.3.8 每次内容信号变化打一条完整 COLOR: 行。
@@ -5790,9 +5881,12 @@ no_stall:;
 			}
 			if (rendered) {
 				/* 等 Renderer 的完成回调来回收（cap_busy 已置位） */
-			} else if (xioctl(fd, VIDIOC_QBUF, &b) < 0) {
-				perror("QBUF recycle");
-				break;
+			} else {
+				cap_fill_black((int)b.index);
+				if (xioctl(fd, VIDIOC_QBUF, &b) < 0) {
+					perror("QBUF recycle");
+					break;
+				}
 			}
 		}
 
