@@ -109,6 +109,15 @@ function M:stop()
 	-- 进程组整组收：play.sh 的 trap 会跑 do_stop（放回 fbcon、清 state），
 	-- 真卡死了 group_kill 自己会升级到 SIGKILL。
 	group_kill(pid)
+	-- 收掉之后立刻补一层遮罩：lite.sh 是经 openvt 起 fbterm 的，而 openvt 自己
+	-- 给子进程 setsid —— fbterm 落在新 session 里，group_kill 按进程组杀不到它，
+	-- 它会变成 PPID=1 的孤儿继续 mmap /dev/fb0 往上画字。于是「按返回收掉 lite」
+	-- 之后，桌面一放开 DRM master（开任何 app 都要放），主 plane 扫到的就是那块
+	-- 还被活进程刷新的 fb0 —— 表现是「点开什么都先秒出 lite」（2026-12-06 实测：
+	-- fbterm pid 2164 PPID=1 仍在涨 CPU tick）。lite.sh 的 cleanup 也补了同一刀，
+	-- 这里再冻一次是给「它没来得及跑 trap」留后手，两手都要。
+	fbcon.term_pause()
+	fbcon.wall(true)
 	return true
 end
 

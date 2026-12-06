@@ -114,13 +114,69 @@ end
 
 local wall_at
 
+-- 壁纸原始数据是生成物（2560x1440 BGRA = 14MB），不入库，新盒子/重装后必然没有。
+-- 缺文件就按当前配色的 paper 色自己铺一块纯色（桌面背景也是这个色，接缝看不见），
+-- 否则 wall() 只能返回 false —— fb0 里留着的还是 tty1/lite 的残影，
+-- 「点开什么都显示 lite」又回来了（125 上就是这么复现的）。
+local function synth_raw(bg)
+	if type(bg) ~= "number" then return false end
+	local r, g, b = math.floor(bg / 65536) % 256, math.floor(bg / 256) % 256, bg % 256
+	local px = string.char(b, g, r, 255):rep(WALL_W)
+	local row = px:rep(WALL_H)
+	local f = io.open(WALL_RAW, "wb")
+
+	if not f then return false end
+	f:write(row)
+	f:close()
+	return true
+end
+
+local wall_bg
+
+-- 壁纸是不是一块纯色？只读首行 + 抽查两行（约 30KB），不把 14MB 全读进来。
+-- 纯色的就跟着配色换（那本来就是个底色）；有内容的（真壁纸）不许被覆盖，
+-- 所以换配色只重画 fb0、不重写文件。
+local function uniform_wall()
+	local rb = WALL_W * 4
+	local f = io.open(WALL_RAW, "rb")
+
+	if not f then return false end
+	local head = f:read(rb)
+
+	f:close()
+	if not head or #head < rb then return false end
+
+	local px = head:sub(1, 4)
+
+	if head ~= px:rep(WALL_W) then return false end
+
+	for _, y in ipairs({ math.floor(WALL_H / 2), WALL_H - 1 }) do
+		local g = io.open(WALL_RAW, "rb")
+
+		if not g then return false end
+		g:seek("set", y * rb)
+		local row = g:read(rb)
+
+		g:close()
+		if row ~= head then return false end
+	end
+	return true
+end
+
 -- 幂等：同一秒内重复调用直接返回（切 app 一次只需要铺一张）
-function M.wall(force)
+-- bg = theme.bg（打包成 0xRRGGBB）：壁纸缺席时用它合成纯色；换配色时跟着重铺，
+-- 免得主 plane 空档里露出上一套配色的底色。
+function M.wall(force, bg)
 	local now = os.time()
 
 	if not force and wall_at == now then return true end
 	if not exists(WALL_BIN) then return false end
-	if not exists(WALL_RAW) then return false end
+	if type(bg) == "number" and bg ~= wall_bg then
+		wall_bg = bg
+		if uniform_wall() then synth_raw(bg) end
+		force = true
+	end
+	if not exists(WALL_RAW) and not synth_raw(bg) then return false end
 	os.execute(("%s %s %d %d >/dev/null 2>&1"):format(WALL_BIN, WALL_RAW, WALL_W, WALL_H))
 	wall_at = now
 	return true

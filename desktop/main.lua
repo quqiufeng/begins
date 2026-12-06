@@ -97,7 +97,7 @@ fbcon.hold()
 fbcon.term_pause()
 -- 顺手把开机时残留在 /dev/fb0 里的 tty1 文本换成壁纸：
 -- 之后释放 DRM master 的空档里露出来的是壁纸，不是命令行。
-fbcon.wall()
+fbcon.wall(nil, theme.bg)
 -- 语义状态：把 fs/preview/播放器/reader 的现场汇总成 state 里的文字
 local sem = semantic.new(cfg, fs, pv, launcher_)
 local auto
@@ -388,6 +388,7 @@ local function on_key(name)
 	elseif name == "T" or name == "THEME" then
 		-- 换色系：和 lite 的 12 套同一份调色板，T 循环（不改版式）
 		theme.cycle(1)
+		fbcon.wall(true, theme.bg) -- 底色换了，主 plane 空档里那块也跟着换
 		toast(("配色：%s"):format(theme.label or theme.name), 2)
 		logf("配色切换 → " .. tostring(theme.name))
 	else
