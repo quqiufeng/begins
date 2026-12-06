@@ -314,6 +314,11 @@ struct capbuf {
 	size_t len[VIDEO_MAX_PLANES];
 	int dmabuf[VIDEO_MAX_PLANES];	/* EXPBUF=1 时有效 */
 	void *mem2[VIDEO_MAX_PLANES];	/* dmabuf fd 另开的映射（测访问属性用） */
+	/* 这一帧的内容位置（秒，段内，seek 后从 0 数）。慢环量"眼睛看到第几秒"
+	 * 必须用它，不能用"第几个上屏帧 / fps"——丢帧时上屏帧数比内容位置少，
+	 * 慢环会把损失当成"画面跑偏"，把音画越推越开（实测 anc 一路到 -1.1，
+	 * 最后丢掉 77% 的帧）。提交时填，回调里读。 */
+	double cpos;
 };
 static struct capbuf capbuf[NBUF_CAP_MAX];
 /* 这一块交给 Renderer 了、还没收到完成反馈：期间绝不能再 QBUF */
@@ -2775,6 +2780,7 @@ static double g_aclk;		/* 平滑后的音频位置（秒） */
 static double g_aclk_t;		/* 上次采样墙钟（0 = 还没采过） */
 static double g_pace_anc;	/* 配速的目标偏移（秒）：见 aclk_pos 上面那段 */
 static int    g_pace_anc_set;	/* 本段锚点是否已经量过 */
+static double g_due_last;	/* 上一次真算出的 due（兜底递推的基准） */
 
 /* 平滑的音频钟：配速只能用它，不能用 aout_played_ms() 的裸值。
  *
@@ -2837,7 +2843,22 @@ static double aclk_pos(long ms, double now)
  *
  * 大跳（seek 重建、xrun 后 ring 一次预灌、断流 1 s）不是漂移，是跳变：
  * 大于 2 s 就不追也不等，当帧直接放掉。 */
-static double play_due(long got)
+/* 声音停走时的兜底：以上一次真算出的 due 为基准递推一帧。
+ *
+ * 老写法拿绝对零点算：g_t_clock0 + pause + got/fps。可 g_t_clock0 建的时候
+ * 已经减过起播位置（t_play0 - g_ss0，等于"内容 0 秒"的墙钟），而 got 是从
+ * seek 之后 0 数的 → 60 s 处起播的片子这两笔一凑就凭空多出 60 s 的迟到
+ * （实测 4K 片末尾连丢 36 帧，日志 late=61261.3 ms）。而"声音停走"恰恰
+ * 只在两种时候触发：片子收尾关音频、以及 xrun/FIFO 断流 —— 两处都该只是
+ * 画面自己按帧率往前走，不该判成"晚了 60 s，全丢"。
+ * 递推还有个好处：兜底和正常路径的 due 是同一条时间轴，音频回来不用重锚。 */
+static double due_freewheel(void)
+{
+	if (g_due_last > 0) return g_due_last + 1.0 / g_play_fps;
+	return now_s();
+}
+
+static double play_due_calc(long got)
 {
 	long ms = aout_played_ms();
 	double now = now_s();
@@ -2846,7 +2867,7 @@ static double play_due(long got)
 	/* 没声卡 / 声音停走 1 s 以上（xrun、FIFO 断流）：退回墙钟按帧率走，
 	 * 画面不能陪着冻死。 */
 	if (ms < 0)
-		return g_t_clock0 + pctl_pause_seconds() + got / g_play_fps;
+		return due_freewheel();
 	/* 第一次调用必须自己锚住时间戳。老写法只在"ms 变了"时才记时间，
 	 * 起播头一帧 ms 恰好是 0、g_pace_seen 也是 0 → 一帧没记 → 之后
 	 * 1 s 判成"声音停走"，整段退回墙钟自由跑，音频位置再也没被用过
@@ -2856,7 +2877,7 @@ static double play_due(long got)
 		g_pace_seen = ms;
 		g_pace_seen_t = now;
 	} else if (now - g_pace_seen_t > 1.0) {
-		return g_t_clock0 + pctl_pause_seconds() + got / g_play_fps;
+		return due_freewheel();
 	}
 	vp = (double)(got - g_seek_got) / g_play_fps + g_pace_anc;
 	au = aclk_pos(ms, now);
@@ -2883,6 +2904,14 @@ static double play_due(long got)
 	if (vp - au > 2.0 || au - vp > 2.0)
 		return now;
 	return now + (vp - au);
+}
+
+static double play_due(long got)
+{
+	double d = play_due_calc(got);
+
+	if (d > 0) g_due_last = d;
+	return d;
 }
 
 static long pl_pos_ms(void)
@@ -3267,6 +3296,7 @@ static int spawn_reseek(double ss)
 	g_shown_n = 0;
 	g_seg_ss = ss;
 	g_seek_got = g_au_pub;	/* 新段第一帧就在这里 */
+	g_due_last = 0;		/* 新段重新起锚，别拿上一段的 due 递推 */
 	g_pace_seen_t = 0;	/* 新段的音频钟还没"动过"，别拿旧时间戳算停走 */
 	g_aclk_t = 0;		/* 平滑钟重新锚：旧段的位置已经没有意义 */
 	g_pace_anc = 0;		/* 慢环也归零：新段重新量 */
@@ -3465,7 +3495,13 @@ static void on_frame_done(void *ctx, void *owner, double pts, uint32_t latch,
 	if (status == RENDER_SHOWN) {
 		long n = ++g_shown_n;
 		long raw = aout_played_ms();
-		long e = raw - (long)((n - 1) * 1000.0 / g_play_fps);
+		/* 眼睛看到第几秒 = 这一帧自己的内容位置，不是"第 n 个上屏帧"。
+		 * 只要丢过帧，上屏帧数就比内容位置少，用帧数算等于把丢掉的那截
+		 * 当成"画面本来就该在那儿"——慢环于是以为声音超前、拉长等待，
+		 * 下一帧更晚、再丢、位置更小，正反馈到 anc=-1.1s、丢 77% 帧。
+		 * capbuf.cpos 在提交时写死，回调里读到的就是屏幕上这张的画面位置。 */
+		double vpo = ((struct capbuf *)owner)->cpos;
+		long e = raw - (long)(vpo * 1000.0);
 
 		/* 慢环：每真上屏一帧量一次 e = 听到的位置 - 画面该在的位置，
 		 * 死区 40 ms（裸值抖动就有 ±20 ms，别去追它），超了就按 5%
@@ -3484,11 +3520,12 @@ static void on_frame_done(void *ctx, void *owner, double pts, uint32_t latch,
 
 		if (getenv("SYNC") && n % 24 == 0) {
 			/* 绝对值，不相对首帧：音频 played 从"内容 0 秒"起数，
-			 * 画面第 n 帧就该在 (n-1)/fps。两者相减就是此刻耳朵
-			 * 听到的位置和眼睛看到的位置差多少——起播错位也算在内。
+			 * 画面位置 = 这一帧的内容位置（同 e，别再用帧号——丢帧后
+			 * 帧号欠账，会把 skew 报大几百毫秒）。两者相减就是此刻
+			 * 耳朵听到的位置和眼睛看到的位置差多少——起播错位也算在内。
 			 */
 			long au = raw;
-			long vp = (long)((n - 1) * 1000.0 / g_play_fps);
+			long vp = (long)(vpo * 1000.0);
 
 			printf("AVSYNC2 shown=%ld sub=%d q=%ld err=%+ldms "
 			       "音频=%.2fs 画面=%.2fs anc=%+.3f aclk=%.3f\n",
@@ -4883,6 +4920,7 @@ int main(int argc, char **argv)
 		g_t_clock0 = t_play0 - g_ss0;	/* spawn 起播在 SS 秒：位置别从 0 数 */
 		g_seg_ss = g_ss0;
 		g_seek_got = 0;
+		g_due_last = 0;
 
 		/* 控制面起来：/tmp/play.sock（play.sh 用 `player -c ...` 说话）
 		 * + evdev 遥控。盒上不再有 mpvctl / rcinputd 两个常驻件。
@@ -5533,6 +5571,8 @@ no_stall:;
 				cap_busy[b.index] = 1;
 				{
 				double ts = now_s();
+				capbuf[b.index].cpos = g_play_fps > 0
+					? (double)(got - g_seek_got) / g_play_fps : 0.0;
 				rc = render_submit(rend, capbuf[b.index].dmabuf,
 						   capw, caph, cap_bpl,
 						   cap_bpl2 ? cap_bpl2 : cap_bpl,
@@ -5758,8 +5798,11 @@ no_stall:;
 			       rs.submitted,
 			       rs.master ? "" :
 			       "——没拿到 DRM master：桌面/野进程占着 card0");
-		if (rs.draw_ms_sum > 0)
-			if (g_drop_n)
+		/* 曾经写成 `if (rs.draw_ms_sum > 0) if (g_drop_n) printf(…)`：
+		 * PERF=0（默认）时 draw_ms_sum 恒为 0，于是这句话永远不打印——
+		 * 「丢了 414 帧、只上屏 352 帧」在日志里彻底消失，只剩 glout 自己
+		 * 的 drop=0，看着像一帧没丢。卡顿查不出病因就是被这行藏掉的。 */
+		if (g_drop_n)
 			printf("PLAY: 落后丢帧 %ld 帧（阈值 %.0fms，%.2f%%）\n",
 			       g_drop_n, g_drop_late,
 			       100.0 * (double)g_drop_n /
