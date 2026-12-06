@@ -1,0 +1,20 @@
+[Unit]
+Description=USB audio cold-boot reset (re-enumerate DAC once, then unmute mixer)
+# 冷启动时 LC2100 跟 hub 一起上电，固件初始化不干净：Linux 侧全绿
+# （stream0 Running、mixer 63/63、电平 -3.3dBFS）但模拟口不出声，
+# 手动拔插一次就好。这里把「拔插」做成开机的 authorized 0→1。
+# 详见 desktop/deploy/usb-audio-reset.sh 头部。
+After=sound.target
+Wants=sound.target
+# 只开机跑一次；播放中不做，免得把正在放的音频打断。
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/player/usb-audio-reset.sh
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target

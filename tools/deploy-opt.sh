@@ -66,7 +66,8 @@ desktop/deploy/music.sh                         /opt/player/music.sh            
 desktop/deploy/play.sh                          /opt/player/play.sh                               755
 desktop/deploy/audio-dev.sh                      /opt/player/audio-dev.sh                          755
 desktop/deploy/audio-unmute.sh                   /opt/player/audio-unmute.sh                       755
-desktop/deploy/70-usb-audio-unmute.rules         /etc/udev/rules.d/70-usb-audio-unmute.rules       644
+desktop/deploy/95-usb-audio-unmute.rules         /etc/udev/rules.d/95-usb-audio-unmute.rules       644
+desktop/deploy/usb-audio-reset.sh                /opt/player/usb-audio-reset.sh                    755
 desktop/deploy/pl-osd.lua                       /opt/player/pl-osd.lua                            644
 desktop/tools/gen-music-playlist.lua            /opt/player/gen-music-playlist.lua                644
 desktop/tools/lite-send                         /usr/local/bin/lite-send                          755
@@ -99,6 +100,10 @@ desktop/deploy/display-adapt.timer              /etc/systemd/system/display-adap
 desktop/deploy/keybd.service                    /etc/systemd/system/keybd.service                  644
 desktop/deploy/keybd-resident.conf              /etc/systemd/system/keybd.service.d/resident.conf  644
 desktop/deploy/keybd-pathfix.conf               /etc/systemd/system/keybd.service.d/pathfix.conf   644
+# 冷启动 USB 声卡哑：开机对承载声卡的 usb device 写 authorized 0→1（等价拔插，
+# 不动 hub）+ 再跑一遍 audio-unmute.sh。脚本不上 udev，只开机 oneshot——
+# 播放中插拔不该被它打断。
+desktop/deploy/usb-audio-reset.service          /etc/systemd/system/usb-audio-reset.service        644
 
 # 桌面类别图标 + 微信合成器配置 + CMA 排碎片。三个都是「缺了不会报错、只是
 # 悄悄降级」的东西：图标缺 → 书架全是文字徽章；wechat.conf 缺 → sway 起不来；
@@ -200,6 +205,14 @@ deploy() {
 	done < "$LIST"
 	rm -f "$LIST" "$RMAP"
 	echo "  变更 $CHANGED 个文件"
+	# 改名/挪位的文件清单推不到：老盒子留着旧名那一份，两条规则同时命中同一张卡。
+	# 已知的遗留：70-usb-audio-unmute.rules 已改 95-（要排在 alsa-restore 之后）。
+	if [ "$MODE" = deploy ] && [ "$BOOT" = 0 ]; then
+		if ssh -n "$HOST" "[ -e /etc/udev/rules.d/70-usb-audio-unmute.rules ]"; then
+			ssh -n "$HOST" "rm -f /etc/udev/rules.d/70-usb-audio-unmute.rules" &&
+				echo "  清理  /etc/udev/rules.d/70-usb-audio-unmute.rules（已改为 95-）"
+		fi
+	fi
 	ensure_grabplane
 	ensure_player
 	# 下面四个是「清单推不到」的东西：仓库外的交叉产物 / sysroot 里的依赖链 /
@@ -473,7 +486,7 @@ ensure_kmsflip() {
 # 用户桌面掀掉；其余三个守护进程（鼠标/微信检测/分辨率适配）没跑就直接拉起来。
 ensure_units() {
 	units=""
-	for u in desktop vmoused keybd wx-detect display-adapt; do
+	for u in desktop vmoused keybd wx-detect display-adapt usb-audio-reset; do
 		ssh -n "$HOST" "[ -e /etc/systemd/system/$u.service ]" && units="$units $u"
 	done
 	[ -n "$units" ] || return 0
@@ -484,6 +497,13 @@ ensure_units() {
 	if ! ssh -n "$HOST" "[ -x /usr/local/bin/luajit ] && [ -f /opt/keybord/keybd.lua ]"; then
 		units=$(echo " $units " | sed 's/ keybd / /' | sed 's/^ *//;s/ *$//')
 		echo "  跳过 keybd（盒上缺 /usr/local/bin/luajit 或 /opt/keybord/keybd.lua）"
+		[ -n "$units" ] || { ssh -n "$HOST" "systemctl daemon-reload"; return 0; }
+	fi
+	# usb-audio-reset 是 oneshot：缺脚本就是 203/EXEC，且它只在开机跑，
+	# 手工 start 也不该在播放中把声卡复位掉 —— 只在脚本到位时留在名单里。
+	if ! ssh -n "$HOST" "[ -x /opt/player/usb-audio-reset.sh ]"; then
+		units=$(echo " $units " | sed 's/ usb-audio-reset / /' | sed 's/^ *//;s/ *$//')
+		echo "  跳过 usb-audio-reset（盒上缺 /opt/player/usb-audio-reset.sh）"
 		[ -n "$units" ] || { ssh -n "$HOST" "systemctl daemon-reload"; return 0; }
 	fi
 	# display-adapt 除了自己的脚本，还要 /usr/local/bin/drm-setmode（改分辨率用，仓库里
@@ -502,6 +522,8 @@ ensure_units() {
 	ssh -n "$HOST" "systemctl daemon-reload; systemctl enable $units 2>/dev/null >/dev/null
 		for u in $units; do
 			[ \"\$u\" = desktop ] && continue
+			# oneshot 的 usb-audio-reset 只认开机：它会把声卡复位，播放中拉起来就是断音
+			[ \"\$u\" = usb-audio-reset ] && continue
 			systemctl is-active \"\$u\" >/dev/null 2>&1 || systemctl start \"\$u\" 2>/dev/null
 		done
 		echo 单元已加载:$(echo $units | tr ' ' ',')"
