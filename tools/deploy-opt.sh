@@ -119,7 +119,8 @@ desktop/deploy/keybd-pathfix.conf               /etc/systemd/system/keybd.servic
 # 不动 hub）+ 再跑一遍 audio-unmute.sh。脚本不上 udev，只开机 oneshot——
 # 播放中插拔不该被它打断。
 desktop/deploy/usb-audio-reset.service          /etc/systemd/system/usb-audio-reset.service        644
-# lite-serve：开机常驻 agent（0.0.0.0:8765），也持 /root/.local/share/lite-serve/mem.lock
+# lite-serve：开机常驻 agent（0.0.0.0:8765），起始目录 = 记忆目录 = /opt/lite，
+# 它也持 /opt/lite/mem.lock —— desktop/deploy/lite.sh 的 MEMLOCK 必须指同一个路径。
 # ——桌面点 lite 时 TUI 抢不到锁只能 --readonly，靠的就是它。单元以前只在盒上，
 # 换机重装就得凭记忆手写，这里收编：单元 + 放宽说明上限的 drop-in（默认 16000 B
 # 会把 docs/x98h-AGENTS.md 的尾巴切掉）。

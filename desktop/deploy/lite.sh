@@ -21,18 +21,20 @@ set -u
 
 LITE=${LITE_BIN:-/root/.local/share/lite/tools/lite}
 VTCON=${VTCON_BIND:-/sys/class/vtconsole/vtcon1/bind}
-# 锁在 memory_dir（默认 = cwd），不在 ws：serve 的 dir 是 lite-serve，TUI 必须跟它抢
-# 同一把锁，否则 serves 写 mem.bin 的同时 TUI 也写，两边都以为自己是唯一写实例。
-MEMLOCK=${MEMLOCK_PATH:-/root/.local/share/lite-serve/mem.lock}
+# 锁在 memory_dir（默认 = cwd），不在 ws：serve 的 dir 是 /opt/lite，TUI 必须跟它抢
+# 同一把锁，否则 serve 写 mem.bin 的同时 TUI 也写，两边都以为自己是唯一写实例。
+# 路径必须跟 lite-serve.service 的 LITE_SERVE_DIR（=/opt/lite）逐字一致，否则
+# flock 落在不存在的文件上永远成功 → 不加 --readonly → TUI 抢不到锁 rc=3 自退。
+MEMLOCK=${MEMLOCK_PATH:-/opt/lite/mem.lock}
 LOG=${LITE_LOG:-/tmp/lite-tty.log}
 VT=${TERM_VT:-1}
-# 运行时只认 $HOME/.local/share/lite（pip/包管理器口径），没有 /opt/lite 这回事：
-# 模型仍是 /opt/models，记忆索引 $LITE_HOME/memdb。
+# 安装树只认 $HOME/.local/share/lite（pip/包管理器口径）——那是**代码**在哪，不是数据在哪：
+# 模型 /opt/models，记忆索引 $LITE_HOME/memdb，记忆本体和 serve 的 cwd 是 /opt/lite。
 export LITE_HOME=${LITE_HOME:-/root/.local/share/lite}
 export LITE_MODELS=${LITE_MODELS:-/opt/models}
 export LITE_MEMDB_DIR=${LITE_MEMDB_DIR:-/root/.local/share/lite/memdb}
 # 记忆目录跟 lite-serve.service 的 LITE_SERVE_DIR 保持一致 → mem.lock/mem.bin 只有一份。
-export LITE_MEMORY_DIR=${LITE_MEMORY_DIR:-/root/.local/share/lite-serve}
+export LITE_MEMORY_DIR=${LITE_MEMORY_DIR:-/opt/lite}
 
 say() { echo "[lite.sh $(date +%H:%M:%S)] $*"; }
 
@@ -133,6 +135,18 @@ if ! command -v fbterm >/dev/null 2>&1; then
 	say "提示：没装 fbterm，退回内核点阵字体（中文会缺字）"
 fi
 
+# ---- mem.lock：lite-serve 常驻时 TUI 会拒绝启动（rc=3） -------------------
+# lite 的 TUI 抢不到 mem.lock 就当场退出（"memory is locked by pid N，
+# refusing to run without write access"）：它宁可不开，也不愿意整段会话的
+# turns/remember/todo 落进虚空。盒上 lite-serve.service 是常驻的，锁一直
+# 被它抱着 —— 于是桌面点「lite」只闪一下回桌面，日志里就一行 exit 2s。
+# 锁被占时显式 --readonly：命令行照常能敲，记忆落盘交给 serve 那份；
+# serve 哪天退出，lite 自己的 reclaim 会在下一次写的时候惰性升级回可写。
+LITE_ARGS=${LITE_ARGS:-}
+if [ -e "$MEMLOCK" ] && ! flock -n "$MEMLOCK" -c true 2>/dev/null; then
+	LITE_ARGS="$LITE_ARGS --readonly"
+	say "mem.lock 被占用（$(cat "$MEMLOCK" 2>/dev/null)）→ 只读方式起 lite（记忆交给常驻 serve）"
+fi
 say "VT$VT 上启动 lite（退出：遥控「返回」= ESC，或 lite 里 /exit、Ctrl+D）"
 # LITE_ESC_QUIT=1：让 lite 把空闲时的 ESC（遥控「返回」）当成退出键 —— 电视上只有遥控，
 # 没有 Ctrl+D 可敲。lite 里必须同时支持孤立 ESC 超时派发（tui/input.lua 的 flush）。
@@ -157,8 +171,8 @@ fi
 if command -v fbterm >/dev/null 2>&1; then
 	TERM=fbterm openvt -c "$VT" -w -f -- \
 		fbterm -n "$LITE_FONT" -s "$LITE_FONT_SIZE" -- \
-		sh -c "\"$LITE\"; $RUN" >>"$LOG" 2>&1
+		sh -c "\"$LITE\" $LITE_ARGS; $RUN" >>"$LOG" 2>&1
 else
-	openvt -c "$VT" -w -f -- sh -c "\"$LITE\"; $RUN" >>"$LOG" 2>&1
+	openvt -c "$VT" -w -f -- sh -c "\"$LITE\" $LITE_ARGS; $RUN" >>"$LOG" 2>&1
 fi
 say "openvt 返回 rc=$?，回桌面"

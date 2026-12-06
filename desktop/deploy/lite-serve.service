@@ -15,11 +15,14 @@ Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=LITE_BIN=/root/.local/share/lite/tools/lite
 Environment=LITE_SERVE_HOST=0.0.0.0
 Environment=LITE_SERVE_PORT=8765
-Environment=LITE_SERVE_DIR=/root/.local/share/lite-serve
-WorkingDirectory=/root/.local/share/lite-serve
+# 起始目录 = serve 进程的 cwd = 它眼里的 workspace（AGENTS.md/项目文件都从这里往上找）。
+# 单拎到 /opt/lite，别跟记忆/日志混在 ~/.local/share 里：那目录以前既是 cwd 又是
+# mem.bin 的家，等于把「工作区」和「持久数据」钉在一起，换工作区就得连记忆一起搬。
+Environment=LITE_SERVE_DIR=/opt/lite
+WorkingDirectory=/opt/lite
 # 陈 pidfile 会让 alive() 假 true（见头注释坑 1）；mkdir 给 --loop 的 cd 兜底。
-ExecStartPre=-/bin/rm -f /root/.local/share/lite-serve/serve.pid /root/.local/share/lite-serve/.stop
-ExecStartPre=-/bin/mkdir -p /root/.local/share/lite-serve
+ExecStartPre=-/bin/rm -f /opt/lite/serve.pid /opt/lite/.stop
+ExecStartPre=-/bin/mkdir -p /opt/lite
 ExecStart=/root/.local/share/lite/tools/serve_up.sh --loop
 StandardInput=null
 # 内层循环自己不会因 serve 崩溃而退出（它自己重起），这里只兜循环本身死掉。
