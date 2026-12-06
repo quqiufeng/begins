@@ -3445,6 +3445,7 @@ static int spawn_reseek(double ss)
 	s_len = s_pos = s_au_start = 0;
 	h264fix_reset();		/* 新位置可能是另一段码流/另一套 PPS */
 	g_seed_dup = SEEDDUP();		/* 新会话第一帧喂两遍（见 g_seed_dup） */
+	g_seed_drop = 0;			/* 上一次会话没等到出帧就重建，别串到这回 */
 	s_au_open = s_cur_vcl = s_eof = s_release = 0;
 	s_au_rap = s_au_rasl = 0;
 	g_stream_bytes = 0;
@@ -3871,6 +3872,7 @@ static int vdec_open(unsigned w, unsigned h)
 	/* 新会话的第一个 AU 固件解成垃圾（见 g_seed_dup），这里置位，
 	 * 由送码流那段把它喂两遍。首次开、seek、重建会话都走这里。 */
 	g_seed_dup = SEEDDUP();
+	g_seed_drop = 0;
 	return 0;
 }
 
@@ -5735,18 +5737,21 @@ no_stall:;
 			 * QBUF 还回解码器；下一帧的 due 又往后走一格，误差就被
 			 * 钉在阈值以内。前几帧不丢：那时配速锚点刚立、声音闸门刚
 			 * 开，读数不稳，丢了反而是自己制造抖动。 */
+			/* 预热喂两遍时多出来的那一帧是固件解的垃圾
+			 * （q≈1700、y0=255；正确帧 y0≈21），只该当参考帧用，
+			 * 绝不能上屏。定位必须在 pacing 之外：以前放在
+			 * `rend && g_play_fps > 0` 里面，RAW 管道或还没立
+			 * 配速锚点时整段不执行，垃圾帧照样上屏——这就是
+			 * 「片头灰糊几秒」。 */
+			if (g_seed_drop) {
+				g_seed_drop = 0;
+				dropped = 1;
+				if (getenv("SEEDDBG"))
+					printf("SEED: 丢掉预热帧 got=%ld\n", (long)got);
+			}
 			if (rend && g_play_fps > 0) {
 				have_due = 1;
 				due = play_due(got);
-				/* 预热喂两遍时多出来的那一帧是固件解的垃圾，
-				 * 只该当参考帧用，绝不能上屏（不上屏=黑，和黑场一致）。 */
-				if (g_seed_drop) {
-					g_seed_drop = 0;
-					dropped = 1;
-					if (getenv("SEEDDBG"))
-						printf("SEED: 丢掉预热帧 got=%ld\n",
-						       (long)got);
-				}
 				if (!dropped && g_drop_late > 0 && g_shown_n >= 4) {
 					double late = (now_s() - due) * 1000.0;
 
