@@ -269,7 +269,10 @@ vim/ vimrc          盒上终端用的精简 vim 与配置（看脚本/改配置
                     前置：apt-get install -y vim-nox（UltiSnips 要 +python3）；
                     fzf 要两条腿：pack 里的 fzf 本体+fzf.vim 包装层（已打进去），
                     外加二进制 ≥0.63（apt 的 0.60.3 不够，从 GitHub release
-                    取 fzf-*-linux_arm64.tar.gz 装到 /usr/local/bin）
+                    取 fzf-*-linux_arm64.tar.gz 装到 /usr/local/bin）；
+                    tools/deploy-opt.sh 也直接推这两项（vimrc→/root/.vimrc、
+                    vim/→/root/.vim/，全量文件项），ensure_vim 补空目录
+                    backup/swap/undo 并检查 +python3 与 fzf 二进制
 tools/trim/         lint_includes.py（找彻底缺失的头文件）
                     clean-build.sh（真·全新构建+计时，绕开不删 .o 的 make clean）
                     verify-boot.sh（QEMU 真启动 + ext4 挂载断言）
