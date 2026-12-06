@@ -2778,9 +2778,10 @@ static long   g_pace_seen;	/* 上次看到的 played_ms */
 static double g_pace_seen_t;	/* played_ms 上次变化的墙钟（0 = 本段还没动过） */
 static double g_aclk;		/* 平滑后的音频位置（秒） */
 static double g_aclk_t;		/* 上次采样墙钟（0 = 还没采过） */
+static double g_fw_lag;		/* 兜底接管那一刻锁存的滞后（秒），本段内恒定 */
+static int    g_fw_on;		/* 本段是否已进入兜底（滞后已量过） */
 static double g_pace_anc;	/* 配速的目标偏移（秒）：见 aclk_pos 上面那段 */
 static int    g_pace_anc_set;	/* 本段锚点是否已经量过 */
-static double g_due_last;	/* 上一次真算出的 due（兜底递推的基准） */
 
 /* 平滑的音频钟：配速只能用它，不能用 aout_played_ms() 的裸值。
  *
@@ -2843,19 +2844,53 @@ static double aclk_pos(long ms, double now)
  *
  * 大跳（seek 重建、xrun 后 ring 一次预灌、断流 1 s）不是漂移，是跳变：
  * 大于 2 s 就不追也不等，当帧直接放掉。 */
-/* 声音停走时的兜底：以上一次真算出的 due 为基准递推一帧。
+/* 声音停走时的兜底：画面自己按帧率往前走，但**仍然走绝对时间轴**。
  *
- * 老写法拿绝对零点算：g_t_clock0 + pause + got/fps。可 g_t_clock0 建的时候
- * 已经减过起播位置（t_play0 - g_ss0，等于"内容 0 秒"的墙钟），而 got 是从
- * seek 之后 0 数的 → 60 s 处起播的片子这两笔一凑就凭空多出 60 s 的迟到
- * （实测 4K 片末尾连丢 36 帧，日志 late=61261.3 ms）。而"声音停走"恰恰
- * 只在两种时候触发：片子收尾关音频、以及 xrun/FIFO 断流 —— 两处都该只是
- * 画面自己按帧率往前走，不该判成"晚了 60 s，全丢"。
- * 递推还有个好处：兜底和正常路径的 due 是同一条时间轴，音频回来不用重锚。 */
-static double due_freewheel(void)
+ * 关键是锚点要算对。g_t_clock0 建的时候就减过段起点（t_play0 - g_ss0），
+ * 而 got 是从段起点 0 数的 → 内容绝对位置 = g_seg_ss + (got - g_seek_got)/fps。
+ * 老写法把这两笔漏了，60 s 处起播的片子 due 就比 now 早 60 s，帧帧判
+ * "late=61261.3 ms"（4K 片末尾连丢 36 帧，那 9.5% 里 8% 是假的）。而
+ * "声音停走"恰恰只在片子收尾关音频、xrun/FIFO 断流时触发，两处都该只是
+ * 画面自己往前走，不该全丢。
+ *
+ * 为什么不改成「上一帧 due + 1/fps」递推（试过，能跑，但更差）：递推没有
+ * 绝对锚点，掉一帧就永久偏一帧，没声卡（-a 0）时越播越飘。这里只补漏掉的
+ * 两笔，绝对轴自带纠偏；SS=0 且没 seek 时（123/121 的常态）g_seg_ss=0、
+ * g_seek_got=0，公式与改动前逐字等价 —— 对它们是零行为差异。 */
+static double due_freewheel(long got)
 {
-	if (g_due_last > 0) return g_due_last + 1.0 / g_play_fps;
-	return now_s();
+	double abs_due;
+
+	if (g_t_clock0 <= 0) return now_s();
+	/* 绝对轴上这一帧该出现的时刻。g_t_clock0 建的时候就减过段起点
+	 * （t_play0 - g_ss0），got 是从段起点 0 数的，所以内容绝对位置 =
+	 * g_seg_ss + (got - g_seek_got)/fps。老写法把这两笔漏了：60 s 处起播
+	 * 的片子 due 比 now 早整整 60 s，帧帧判 "late=61261.3 ms"（4K 片末尾
+	 * 连丢 36 帧，那 9.5% 里 8% 是假的）。 */
+	abs_due = g_t_clock0 + pctl_pause_seconds() + g_seg_ss +
+	          (double)(got - g_seek_got) / g_play_fps;
+	/* 只补锚点还不够：兜底接管的那一刻，画面往往已经有存量滞后（这颗
+	 * SoC 上实测 1.1 s —— 音频先 EOF，画面还在按音频钟走，交接瞬间就
+	 * 差了这么多）。绝对轴如实反映，于是尾巴上每一帧都"迟到 1.1 s"、
+	 * 全被判丢（实测掉 11%）。存量不是漂移，不该倒到帧上：接管时把它
+	 * 量一次、锁成常量，之后按绝对轴匀速走。
+	 *
+	 * 锁存而不是"上一帧 due + 1/fps"递推：递推没有绝对锚点，掉一帧就
+	 * 永久偏一帧，没声卡（-a 0）时越播越飘。这里 abs_due 是绝对量，滞后
+	 * 恒定，晶振差/调度抖动照样被纠回来。
+	 *
+	 * 对 121/123 是零行为差异：它们有声卡时根本不走这条路；无声卡时
+	 * 接管瞬间滞后 ≈ 0（画面本来就按墙钟走），公式退化成改动前那条。 */
+	if (!g_fw_on) {
+		double l = now_s() - abs_due;
+
+		g_fw_on = 1;
+		if (l > 2.0) l = 2.0;
+		if (l < -2.0) l = -2.0;
+		g_fw_lag = l;
+		printf("PACE: 配速转兜底（声音停走），锁存滞后 %+.0f ms\n", l * 1000.0);
+	}
+	return abs_due + g_fw_lag;
 }
 
 static double play_due_calc(long got)
@@ -2867,7 +2902,7 @@ static double play_due_calc(long got)
 	/* 没声卡 / 声音停走 1 s 以上（xrun、FIFO 断流）：退回墙钟按帧率走，
 	 * 画面不能陪着冻死。 */
 	if (ms < 0)
-		return due_freewheel();
+		return due_freewheel(got);
 	/* 第一次调用必须自己锚住时间戳。老写法只在"ms 变了"时才记时间，
 	 * 起播头一帧 ms 恰好是 0、g_pace_seen 也是 0 → 一帧没记 → 之后
 	 * 1 s 判成"声音停走"，整段退回墙钟自由跑，音频位置再也没被用过
@@ -2877,8 +2912,9 @@ static double play_due_calc(long got)
 		g_pace_seen = ms;
 		g_pace_seen_t = now;
 	} else if (now - g_pace_seen_t > 1.0) {
-		return due_freewheel();
+		return due_freewheel(got);
 	}
+	g_fw_on = 0;	/* 音频回来了：下次再转兜底要重新量滞后 */
 	vp = (double)(got - g_seek_got) / g_play_fps + g_pace_anc;
 	au = aclk_pos(ms, now);
 	/* 只许迟到，不许早到：配速钟绝不能跑到硬件钟前头。
@@ -2906,13 +2942,7 @@ static double play_due_calc(long got)
 	return now + (vp - au);
 }
 
-static double play_due(long got)
-{
-	double d = play_due_calc(got);
-
-	if (d > 0) g_due_last = d;
-	return d;
-}
+static double play_due(long got) { return play_due_calc(got); }
 
 static long pl_pos_ms(void)
 {
@@ -3295,8 +3325,8 @@ static int spawn_reseek(double ss)
 	g_sync_ms0 = -1;
 	g_shown_n = 0;
 	g_seg_ss = ss;
+	g_fw_on = 0;
 	g_seek_got = g_au_pub;	/* 新段第一帧就在这里 */
-	g_due_last = 0;		/* 新段重新起锚，别拿上一段的 due 递推 */
 	g_pace_seen_t = 0;	/* 新段的音频钟还没"动过"，别拿旧时间戳算停走 */
 	g_aclk_t = 0;		/* 平滑钟重新锚：旧段的位置已经没有意义 */
 	g_pace_anc = 0;		/* 慢环也归零：新段重新量 */
@@ -4920,7 +4950,6 @@ int main(int argc, char **argv)
 		g_t_clock0 = t_play0 - g_ss0;	/* spawn 起播在 SS 秒：位置别从 0 数 */
 		g_seg_ss = g_ss0;
 		g_seek_got = 0;
-		g_due_last = 0;
 
 		/* 控制面起来：/tmp/play.sock（play.sh 用 `player -c ...` 说话）
 		 * + evdev 遥控。盒上不再有 mpvctl / rcinputd 两个常驻件。
