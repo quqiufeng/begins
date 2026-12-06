@@ -1491,20 +1491,31 @@ static const unsigned char *au_deblock_fix(const unsigned char *p, size_t n,
 	}
 	if (!g_fix_on || !g_h264 || n == 0)
 		return p;
-	if (n + 64 > g_fixcap) {
-		/* 防竞争插入最多 +n/2（fx_escape 的保险），留够才不会被
-		 * 判 over 退回原样（退回=没修，条带照旧） */
+	{	/* 防竞争插入最多 +n/2（fx_escape 的保险），留够才不会被
+		 * 判 over 退回原样（退回=没修，条带照旧）。
+		 * 判据必须是"这个 AU 需要的整个 +1.5n"，不能是 n+64：
+		 * 只按 n+64 判，缓冲会停在"历史最大 AU 的 1.28 倍"上，
+		 * 于是每个比历史最大更大的 AU（换镜头的 IDR，20~240KB 的
+		 * 大 AU）都够不着 1.5n → FXOVER 整段退回 → 大 IDR 不做去块
+		 * 就喂固件，当场花屏、靠后面 intra 块刷几秒才好，下一次换
+		 * 镜头再犯。2026-12-07 实测：cap=52282 收 40705 字节的 AU。 */
 		size_t nc = n + (n >> 1) + 4096;
-		unsigned char *nb = realloc(g_fixbuf, nc);
 
-		if (!nb)
-			return p;
-		g_fixbuf = nb;
-		g_fixcap = nc;
+		if (nc > g_fixcap) {
+			unsigned char *nb = realloc(g_fixbuf, nc);
+
+			if (!nb)
+				return p;
+			g_fixbuf = nb;
+			g_fixcap = nc;
+		}
 	}
 	fl = h264fix_au(p, n, g_fixbuf, g_fixcap, &ch, &dg);
 	if (!fl || dg) {
 		g_fix_deg++;
+		if (getenv("H264FIXDBG"))
+			printf("H264FIXDBG au=%lu len=%zu DEGRADED(原样喂) deg=%lu\n",
+			       g_fix_au + 1, n, g_fix_deg);
 		return p;
 	}
 	g_fix_au++;
