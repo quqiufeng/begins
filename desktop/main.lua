@@ -91,6 +91,10 @@ end
 local fbcon = require("util.fbcon")
 
 fbcon.hold()
+-- 开机时若 VT1 上还有上次留下的 lite（fbterm 直接 mmap /dev/fb0 画字），
+-- 它会在任何 master 空档里把整屏刷成 lite —— 用户看到的就是「点开什么都
+-- 显示 lite」。桌面持有显示器期间一律先冻住，进 VT1 时再由 launcher 解冻。
+fbcon.term_pause()
 -- 顺手把开机时残留在 /dev/fb0 里的 tty1 文本换成壁纸：
 -- 之后释放 DRM master 的空档里露出来的是壁纸，不是命令行。
 fbcon.wall()
