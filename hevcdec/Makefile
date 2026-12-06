@@ -63,10 +63,10 @@ AV_LIBS := $(FFSRC)/libavformat/libavformat.a $(FFSRC)/libavcodec/libavcodec.a \
 AV_DEPS := $(wildcard $(FFBUILD)/chew/libav*/libav*.a) avdec.c avdec.h
 AV_CFLAGS := -DHAVE_AVDEC -I$(FFSRC)
 
-$(BIN): $(PLAY_SRC) glout.c avdec.c $(PLAY_HDR) avdec.h $(GL_LIBS) $(SUB_LIB) $(AV_DEPS)
+$(BIN): $(PLAY_SRC) glout.c avdec.c compat_glibc.c $(PLAY_HDR) avdec.h $(GL_LIBS) $(SUB_LIB) $(AV_DEPS)
 	$(CC) $(GL_CFLAGS) -rdynamic -DUSE_DRM -DAOUT_EMBED -DHAVE_GLOUT -DGLOUT_NO_MAIN \
 	  -pthread $(AV_CFLAGS) -o $@ \
-	  $(PLAY_SRC) glout.c avdec.c \
+	  $(PLAY_SRC) glout.c avdec.c compat_glibc.c \
 	  -idirafter /usr/include -idirafter /usr/include/libdrm -lm $(GL_LIBS) \
 	  -L$(CROSSLIB) -l:libass.so.9 -l:libfontconfig.so.1 -Wl,--allow-shlib-undefined \
 	  $(AV_LIBS) $(FFBUILD)/sysroot/lib/libz.a $(FFBUILD)/sysroot/lib/libdrm.a -lpthread -lm
@@ -203,8 +203,8 @@ PCTL_SO := libpctl$(if $(filter 1,$(CROSS)),-aarch64,).so
 
 pctlffi: $(PCTL_SO)
 
-$(PCTL_SO): pctl_ffi.c
-	$(CC) -O2 -Wall -Wextra -fPIC -shared -o $@ $<
+$(PCTL_SO): pctl_ffi.c compat_glibc.c
+	$(CC) -O2 -Wall -Wextra -fPIC -shared -DCOMPAT_NO_FMOD -o $@ pctl_ffi.c compat_glibc.c
 
 
 clean:

@@ -612,6 +612,18 @@ static struct {
 	drmModeModeInfo mode;
 	struct sbuf sb[3];		/* scanout 环（dma_heap），见 struct sbuf 注释 */
 	int nsb, sbi;			/* 环深 / 当前要画的那块 */
+	/* 一帧流水（没有 EGL native fence 时用它顶掉逐帧 glFinish）。
+	 * 本帧只把 GL 命令塞进队列、挂一个 GL fence，真正交给 KMS 的是
+	 * **上一帧**：它的 GPU 活已经隔了整整一帧，到这里必已 signal，
+	 * glClientWaitSync 基本立刻返回。于是那 20 ms 片元运算和下一帧的
+	 * 读帧/导入重叠，不再整段串进 submit。
+	 * 环深 3 正好：正在画的、刚交出去的、屏上正扫的各占一块。
+	 */
+	int pipe;			/* 1 = 流水生效（GLPIPE=0 可关） */
+	GLsync pend_sync;		/* 上一帧（= 待交出去那块）的 GL fence */
+	int pend_sbi;			/* 它的槽位，-1 = 没有待交的 */
+	unsigned long n_pipe_ok;	/* 交出去时 fence 已就绪 */
+	unsigned long n_pipe_wait;	/* 交出去时还得真等（片源跑赢渲染） */
 	struct gbm_bo *prev_bo;
 	uint32_t prev_fb;
 	struct gbm_bo *fly[8];		/* 在飞的上屏 bo 环（fly[0] 最老） */
@@ -1543,9 +1555,28 @@ int glout_init(unsigned sw, unsigned sh)
 		/* 自动模式：target 由屏尺寸整除得到，与源尺寸无关。pass1 反正会
 		 * 把 4K/1080p 源都缩到 1080p 量级，target 跟着源走只会多填像素
 		 * （4K 源尤其明显：以前 target 4K = 1080p 上做 tone map 再放大
-		 * 回 4K，白写 8.3M 片元）。 */
-		g.vw = g.up ? g.dw / g.up : g.dw;
-		g.vh = g.up ? g.dh / g.up : g.dh;
+		 * 回 4K，白写 8.3M 片元）。
+		 * 非整数倍也放行：2560x1440 屏 + 1080p 量级的 pass1 是 1.333，
+		 * 老逻辑只认整除就退回整屏 target，等于 GL 多写 1.6M 片元
+		 * （实测 8 ms/帧），而 DPU 那一路是免费的硬件插值。判据和下面的
+		 * 显式 DPUSCALE 一致：target 与屏同比例（0.5% 容差）、倍数 ≤ 4。 */
+		if (!g.up) {
+			unsigned pw, ph;
+
+			p1_size(sw ? sw : g.dw, sh ? sh : g.dh, &pw, &ph);
+			if (pw < g.dw && pw >= 640 && ph >= 360 &&
+			    (double)g.dw / pw <= 4.0 &&
+			    fabs((double)pw / ph - (double)g.dw / g.dh) <=
+			    (double)g.dw / g.dh * 0.005) {
+				g.vw = pw & ~1u;
+				g.vh = ph & ~1u;
+				g.up = (g.dw + g.vw - 1) / g.vw;	/* 名义倍数，只用于探针/日志 */
+			}
+		}
+		if (!g.vw) {
+			g.vw = g.up ? g.dw / g.up : g.dw;
+			g.vh = g.up ? g.dh / g.up : g.dh;
+		}
 		g.vw &= ~1u;
 		g.vh &= ~1u;
 		if (!g.vw || !g.vh) { g.vw = g.dw; g.vh = g.dh; g.up = 0; }
@@ -1663,8 +1694,17 @@ int glout_init(unsigned sw, unsigned sh)
 		}
 		printf("GLOUT: EGL native fence %s\n",
 		       g.nfence ? "可用（不 glFinish，交给 KMS 等）"
-				: "不可用（退回逐帧 glFinish）");
+				: "不可用（改走 GL fence 一帧流水）");
 	}
+	/* 没有 native fence 时用 GL fence 流水顶掉逐帧 glFinish：
+	 * glFenceSync 只是往队列里插个标记，不需要任何 EGL 扩展，
+	 * GLES3 就有。GLFIN=1 / GLPIPE=0 都能退回老的同步路径。 */
+	g.pend_sbi = -1;
+	g.pipe = !(g.nfence && !g.glfin);
+	if (getenv("GLPIPE") && !atoi(getenv("GLPIPE")))
+		g.pipe = 0;
+	printf("GLOUT: 上屏流水 %s（环深 %d）\n",
+	       g.pipe ? "开（本帧入队，交上一帧）" : "关（逐帧 glFinish）", g.nsb);
 	g.twopass = getenv("GL1PASS") ? 0 : 1;
 	g.inited = 1;
 	g.first = 1;
@@ -2027,9 +2067,32 @@ void glout_present_stats(long *sub, unsigned *shown, long *drops, int *master)
 	if (master) *master = g.master;
 }
 
+/* 把流水里那一帧真正交出去。
+ * 流水的代价是「屏上永远差一帧」——只要有下一帧来接力，差一帧看不出来；
+ * 但 EOS、暂停、seek、关窗这类"没有下一帧"的时刻必须显式收尾，否则
+ * 最后一帧永远上不了屏（暂停后停在倒数第二帧 = 看完一集往回退一格）。
+ */
+void glout_flush_pending(void)
+{
+	if (!g.inited || !g.pipe || g.pend_sbi < 0)
+		return;
+	if (g.pend_sync) {
+		glClientWaitSync(g.pend_sync, GL_SYNC_FLUSH_COMMANDS_BIT,
+				 1000000000ULL);
+		glDeleteSync(g.pend_sync);
+		g.pend_sync = NULL;
+	}
+	if (present_atomic(g.sb[g.pend_sbi].fb, -1) == 0)
+		g.presented++;
+	else
+		present_fail("dma_heap 环");
+	g.pend_sbi = -1;
+}
+
 void glout_reset(void)
 {
 	if (!g.inited) return;
+	glout_flush_pending();	/* seek 前把旧内容交出去，别把它带进新会话 */
 	drop_tex();
 }
 
@@ -2050,6 +2113,11 @@ void glout_perf_print(void)
 		       g.h_flip.maxv, g.vbl_ms > 0 ? g.h_flip.maxv / g.vbl_ms : 0);
 	}
 	ps_print(&g.h_int);
+	if (g.pipe)
+		printf("PERF 流水  交上一帧时 fence 已就绪 %lu 次 / 需真等 %lu 次"
+		       "%s\n", g.n_pipe_ok, g.n_pipe_wait,
+		       g.n_pipe_wait > g.n_pipe_ok / 4 ?
+		       "  ← 真等偏多：渲染跑输片源，该压 pass1 尺寸" : "");
 	printf("PERF 上屏 %ld 帧 / 提交 %ld 帧（丢弃 %ld）%s\n",
 	       g.presented, g.sub, g.drops,
 	       g.presented ? "" : "  ← 一帧都没上屏，屏幕不会变！");
@@ -2601,10 +2669,20 @@ static void sub_draw(void)
  */
 int glout_repaint(void)
 {
+	int rc, save;
+
 	if (!g.inited || !g.have_last)
 		return -1;
-	return glout_frame(g.last_fy, g.last_fc, g.last_w, g.last_h,
-			   g.last_yp, g.last_cp);
+	/* 暂停时没有下一帧来接力：先把流水里那帧交出去（它才是用户该看见的
+	 * 那张），再同步重画一遍 —— 新的提示条/字幕必须这一下就上屏，不能
+	 * 留在流水里等下一帧（暂停时根本不会再有下一帧）。 */
+	glout_flush_pending();
+	save = g.pipe;
+	g.pipe = 0;
+	rc = glout_frame(g.last_fy, g.last_fc, g.last_w, g.last_h,
+			 g.last_yp, g.last_cp);
+	g.pipe = save;
+	return rc;
 }
 
 static int twopass_frame(unsigned w, unsigned h)
@@ -2750,6 +2828,29 @@ static int twopass_frame(unsigned w, unsigned h)
 		}
 	}
 	return 0;
+}
+
+/* 流水路径（pipe）在 s_flip 之后直接 return，走不到下面的 GLSPLIT 账，
+ * 结果 GLDBG=1 时 4K/1080p 的 in/draw/flip 全看不见。抽成函数两处都用。 */
+static void glsplit_note(double tg0, double tg1, double tg2)
+{
+	if (g.split) {
+		g.s_in += tg1 - tg0;
+		g.s_draw += tg2 - tg1;
+	} else {
+		g.s_in = g.s_draw = 0;
+	}
+	if (g.split && ++g.s_n >= 60) {
+		printf("GLSPLIT in=%.1f draw=%.1f swap=%.1f lock=%.1f flip=%.1f "
+		       "sum=%.1f ms/帧 (n=%u)\n",
+		       g.s_in / g.s_n * 1000.0, g.s_draw / g.s_n * 1000.0,
+		       g.s_swap / g.s_n * 1000.0, g.s_lock / g.s_n * 1000.0,
+		       g.s_flip / g.s_n * 1000.0,
+		       (g.s_in + g.s_draw + g.s_swap + g.s_lock + g.s_flip) /
+		       g.s_n * 1000.0, g.frames);
+		g.s_swap = g.s_lock = g.s_flip = g.s_in = g.s_draw = 0;
+		g.s_n = 0;
+	}
 }
 
 static int glout_frame_impl(int fd_y, unsigned off_y, int fd_c,
@@ -2965,6 +3066,48 @@ swap:
 		int ff = -1;
 		double tf = now_s();
 
+		if (g.pipe) {
+			/* 一帧流水：本帧只把 GL 命令塞进队列并挂一个 fence，
+			 * 真正交给 KMS 的是**上一帧**——它的 GPU 活已经隔了
+			 * 整整一帧（41.7 ms 预算 vs 20.5 ms 绘制），到这儿
+			 * 必已 signal，等它是 0 开销。这么一来那 20.5 ms 片元
+			 * 运算就和下一帧的读帧/导入/直方图重叠，不再整段串进
+			 * submit（改前 submit 39-40 ms，只剩 2 ms 余量）。
+			 * 环深 3 对一帧延迟正好：正在画的、刚交出去的、屏上
+			 * 正扫的各一块，重画某块之前它已离屏两帧。
+			 */
+			GLsync s = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+
+			glFlush();	/* 不 flush 命令永不执行，fence 永不 signal */
+			if (g.pend_sbi >= 0) {
+				GLenum w = glClientWaitSync(g.pend_sync, 0, 0);
+
+				if (w == GL_ALREADY_SIGNALED ||
+				    w == GL_CONDITION_SATISFIED) {
+					g.n_pipe_ok++;
+				} else {
+					/* 上一帧还没画完 = 渲染跑输片源：这里必须
+					 * 老实等，半张画交给 KMS 就是撕裂/花屏。
+					 * 等完照常交，不丢帧（丢帧由播放器决定）。 */
+					g.n_pipe_wait++;
+					glClientWaitSync(g.pend_sync,
+							 GL_SYNC_FLUSH_COMMANDS_BIT,
+							 1000000000ULL);
+				}
+				glDeleteSync(g.pend_sync);
+				g.pend_sync = NULL;
+				if (present_atomic(g.sb[g.pend_sbi].fb, -1) == 0)
+					g.presented++;
+				else
+					present_fail("dma_heap 环");
+			}
+			g.pend_sync = s;
+			g.pend_sbi = g.sbi;
+			g.s_flip += now_s() - tf;
+			g.sbi = (g.sbi + 1) % g.nsb;
+			glsplit_note(tg0, tg1, tg2);
+			return 0;
+		}
 		if (g.nfence && !g.glfin) ff = make_fence();
 		else glFinish();
 		if (present_atomic(g.sb[g.sbi].fb, ff) == 0)
@@ -3133,23 +3276,7 @@ swap:
 	g.prev_bo = bo;
 	g.frames++;		/* 画完并交出去了（= 提交，未必上屏） */
 	if (!g.atomic) g.presented++;	/* legacy 走到这里是真的 flip 成功了 */
-	if (g.split) {
-		g.s_in += tg1 - tg0;
-		g.s_draw += tg2 - tg1;
-	} else {
-		g.s_in = g.s_draw = 0;
-	}
-	if (g.split && ++g.s_n >= 60) {
-		printf("GLSPLIT in=%.1f draw=%.1f swap=%.1f lock=%.1f flip=%.1f "
-		       "sum=%.1f ms/帧 (n=%u)\n",
-		       g.s_in / g.s_n * 1000.0, g.s_draw / g.s_n * 1000.0,
-		       g.s_swap / g.s_n * 1000.0, g.s_lock / g.s_n * 1000.0,
-		       g.s_flip / g.s_n * 1000.0,
-		       (g.s_in + g.s_draw + g.s_swap + g.s_lock + g.s_flip) /
-		       g.s_n * 1000.0, g.frames);
-		g.s_swap = g.s_lock = g.s_flip = g.s_in = g.s_draw = 0;
-		g.s_n = 0;
-	}
+	glsplit_note(tg0, tg1, tg2);
 	return 0;
 }
 

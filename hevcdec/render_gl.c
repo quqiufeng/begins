@@ -32,6 +32,7 @@ extern double g_play_fps __attribute__((weak));
 int  glout_frame(int fd_y, int fd_c, unsigned w, unsigned h,
 		 unsigned ypitch, unsigned cpitch);
 int  glout_repaint(void);
+void glout_flush_pending(void);		/* 流水里那帧强制交出去 */
 void glout_reset(void);
 void glout_perf_print(void);
 void glout_stats(double *draw_sum, double *draw_max, double *swap_sum,
@@ -51,6 +52,14 @@ static double gl_now(void)
 
 struct gl_priv {
 	int dfd;
+	/* glout 的流水把上屏推迟了一帧，owner 也得跟着推迟一帧再还：
+	 * 那一帧的 GPU 采样还没确认读完，提前 QBUF 回 vdec 就是让它往
+	 * GPU 正在读的 dmabuf 里写新图 —— 花屏/撕裂，而且不报错。
+	 */
+	void *pend_owner;
+	double pend_pts;
+	unsigned pend_latch;
+	int have_pend;
 	unsigned sw, sh;
 	unsigned frames, latch, subs;	/* frames=真上屏；subs=提交尝试 */
 	double draw_sum, draw_max, swap_sum;
@@ -118,9 +127,19 @@ static int gl_submit(struct renderer *r, const int fd[2], unsigned w, unsigned h
 	p->t_last = gl_now();
 	p->frames++;
 	p->latch++;
-	if (r->done)
-		r->done(r->done_ctx, owner, pts, p->latch, RENDER_SHOWN);
-	return 1;			/* 同步：返回即已上屏 */
+	/* glout_frame 这次交出去的是**上一帧**（它的 GPU 活在这一刻已确认
+	 * 完成），所以还回去的也是上一帧的 owner。顺序因此自然对齐：
+	 * 上屏和 owner 回收永远是同一张画面，慢环量到的音频位置不错位。 */
+	if (r->done) {
+		if (p->have_pend)
+			r->done(r->done_ctx, p->pend_owner, p->pend_pts,
+				p->pend_latch, RENDER_SHOWN);
+		p->pend_owner = owner;
+		p->pend_pts = pts;
+		p->pend_latch = p->latch;
+		p->have_pend = 1;
+	}
+	return 1;			/* 返回即已交出一帧（差一帧是流水的代价） */
 }
 
 static int gl_pump(struct renderer *r, int timeout_ms)
@@ -130,24 +149,46 @@ static int gl_pump(struct renderer *r, int timeout_ms)
 	return 0;			/* 同步后端没有队列可推 */
 }
 
+/* 没有下一帧来接力时的收尾：把流水里那帧交上屏，再还它的 owner。
+ * 不这么做，最后一帧永远上不了屏，那个 capbuf 也永远卡在 busy。
+ */
+static void gl_drain(struct renderer *r, int status)
+{
+	struct gl_priv *p = r->priv;
+
+	if (!p || !p->have_pend)
+		return;
+	glout_flush_pending();
+	if (r->done)
+		r->done(r->done_ctx, p->pend_owner, p->pend_pts, p->pend_latch,
+			status);
+	p->have_pend = 0;
+	p->pend_owner = NULL;
+}
+
 static int gl_repaint(struct renderer *r)
 {
 	(void)r;
+	/* 暂停重画走的是 glout 的同步路径（它自己 flush 掉流水），
+	 * owner 不用动：上次 submit 压着的那帧等下一次 submit 才还。 */
 	return glout_repaint();
 }
 
 static int gl_flush(struct renderer *r)
 {
-	(void)r;
+	/* 先把压着的那帧还回去（g_drop_owners 期间 cap_recycle 不会真的
+	 * QBUF，所以不会把旧会话的缓冲塞回新队列），再丢旧纹理。 */
+	gl_drain(r, RENDER_ABORTED);
 	glout_reset();			/* seek 后 fd 全换了，旧纹理丢掉 */
 	return 0;
 }
 
 static int gl_wait_shown(struct renderer *r, int timeout_ms)
 {
-	(void)r;
 	(void)timeout_ms;
-	return 1;			/* 每帧都同步上完了，没有在飞的帧 */
+	/* EOS 前调用：流水里还压着最后一帧，这里把它交出去。 */
+	gl_drain(r, RENDER_SHOWN);
+	return 1;			/* 交完就没有在飞的帧了 */
 }
 
 static void gl_close(struct renderer *r)
@@ -156,6 +197,7 @@ static void gl_close(struct renderer *r)
 
 	if (!p)
 		return;
+	gl_drain(r, RENDER_ABORTED);	/* 统计要准：最后一帧也得交出去 */
 	/* 收尾前把 GPU 完成时间/vblank miss/帧间隔/掉帧的分布打出来：
 	 * 平均 fps 在这里毫无用处，卡顿和稳定低帧率是同一个平均数。 */
 	glout_perf_print();
