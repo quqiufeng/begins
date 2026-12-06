@@ -1636,11 +1636,85 @@ static void write_nv12(unsigned idx, unsigned w, unsigned h)
 		fwrite(p1 + (size_t)y * stride2, 1, w, out);
 }
 
+/* ---- CPU 读 dma-buf 前后必须 sync ----------------------------------
+ * dma-heap 出来的缓冲对 CPU 是 cacheable 的，驱动（vdec）写进去之后 CPU
+ * 侧的映射不会自动失效。不 sync 就直接读，看到的是**进程第一次读时缓存
+ * 下来的那份**：整段播放里每一帧都一模一样，而屏幕上画面明明在动。
+ * 这个坑吃掉过一整天的排障——CAPDBG 报"1234/1234 帧全脏、q 恒定"，
+ * dump_frame 报"same-as-first=1、ysum 恒定"，据此得出的"首帧被解成垃圾"
+ * 一类结论全是假的。dma_buf 的 ioctl 在少数堆上不支持，那就退回 pread：
+ * 它走驱动拷贝，天然一致。
+ */
+#ifndef DMA_BUF_IOCTL_SYNC
+#define DMA_BUF_SYNC_READ	(1 << 0)
+#define DMA_BUF_SYNC_START	(0 << 2)
+#define DMA_BUF_SYNC_END	(1 << 2)
+struct dma_buf_sync { unsigned long long flags; };
+#define DMA_BUF_IOCTL_SYNC _IOW('b', 0, struct dma_buf_sync)
+#endif
+
+static int cap_sync(unsigned idx, int end)
+{
+	struct dma_buf_sync s;
+	int fd0 = capbuf[idx].dmabuf[0];
+
+	if (fd0 < 0)
+		return 0;
+	s.flags = (unsigned long long)(DMA_BUF_SYNC_READ |
+				       (end ? DMA_BUF_SYNC_END : DMA_BUF_SYNC_START));
+	return ioctl(fd0, DMA_BUF_IOCTL_SYNC, &s) == 0;
+}
+
+/* 拿一份"确定能看到硬件刚写的内容"的 Y 面指针。sync 不支持时用 pread 拷
+ * 到静态缓冲里（探针用，慢一点无妨）。返回 NULL = 这块读不到，别下结论。 */
+/* 探针可信度：1=pread 走驱动拷贝，数字可信；0=只能读 mmap，
+ * 而 DMA_BUF_IOCTL_SYNC 在 SM1 的 dma-heap 上是空操作，读到的是陈旧缓存。
+ * 不可信时 CAPDBG 只报元数据，不报"脏帧/卡帧"结论——假数字比没数字更贵。 */
+static int g_peek_ok;
+
+static unsigned char *cap_peek(unsigned idx, unsigned *outn)
+{
+	static unsigned char *cp;
+	static size_t cpn;
+	static int pread_dead;
+	unsigned n = g_mp ? cap_psize[0] : capbuf[idx].len[0];
+	int fd0 = capbuf[idx].dmabuf[0];
+
+	if (!capbuf[idx].mem[0])
+		return NULL;
+	if (outn)
+		*outn = n;
+	/* pread 优先：它让驱动自己拷出来，绕过 CPU cache，是唯一权威路径 */
+	if (fd0 >= 0 && !pread_dead) {
+		if (cpn < n) {
+			free(cp);
+			cp = malloc(n);
+			if (!cp) {
+				cpn = 0;
+				return NULL;
+			}
+			cpn = n;
+		}
+		if (pread(fd0, cp, n, 0) == (ssize_t)n) {
+			g_peek_ok = 1;
+			return cp;
+		}
+		/* 不支持 pread 的堆：不要再每帧重试，转 mmap 并标记不可信 */
+		pread_dead = 1;
+	}
+	g_peek_ok = 0;
+	cap_sync(idx, 0);	/* 能生效最好，不能生效也得试 */
+	return capbuf[idx].mem[0];	/* 调用方读完要 cap_sync(idx, 1) */
+}
+
 static void dump_frame(unsigned idx, struct v4l2_plane *pl)
 {
 	static unsigned char pat[64];
 	unsigned i, n = g_mp ? cap_psize[0] : capbuf[idx].len[0];
-	unsigned char *y = capbuf[idx].mem[0];
+	unsigned char *y = cap_peek(idx, NULL);
+
+	if (!y)
+		return;
 
 	if (got == 0) {
 		memcpy(pat, y, 64);
@@ -1662,6 +1736,7 @@ static void dump_frame(unsigned idx, struct v4l2_plane *pl)
 			    : (unsigned)(capbuf[idx].len[0] - cap_ysize),
 		       sum);
 	}
+	cap_sync(idx, 1);
 }
 
 /* ---- minimal HEVC SPS parser: get coded width/height before REQBUFS ----
@@ -5773,28 +5848,115 @@ no_stall:;
 			 * 换镜头后的脏帧常常出现在第几百帧，窗口卡死就看不见。
 			 */
 			if (getenv("CAPDBG") && capbuf[b.index].mem[0]) {
-				unsigned char *yp = capbuf[b.index].mem[0];
-				unsigned q = 0;
-				static int win, thr, ini;
+				/* 判据只有两条有真义：整面单色（固件压根没写）和
+				 * 与上一帧逐点相同（卡帧）。别用"q 超过某个数"当
+				 * 脏帧门限——q 是 16 个 luma 采样之和，亮的画面
+				 * 本身就 1400+，一开就 100% 报警，等于没判。
+				 * 读之前必须 cap_peek：不 sync 读到的是首帧缓存，
+				 * 每帧都"相同"，会得出"全片脏"的假结论。
+				 */
+				static unsigned char prev[16];
+				static int win, ini, have_prev, warned;
+				unsigned off = pl[0].data_offset;
+				unsigned char *yp = cap_peek(b.index, NULL);
 
 				if (!ini) {
 					const char *e1 = getenv("CAPDBGN");
-					const char *e2 = getenv("CAPDBGQ");
 
 					win = e1 ? atoi(e1) : 70;
-					thr = e2 ? atoi(e2) : 400;
 					ini = 1;
 				}
-				for (unsigned k = 0; k < 65536; k += 4096)
-					q += yp[k];
-				if (got < win || q > (unsigned)thr)
-					printf("CAPDBG got=%d au=%d idx=%u flags=%08x "
-					       "used=%u q=%u y0=%u%s\n",
-					       got, g_stream_au, b.index, b.flags,
-					       pl[0].bytesused, q, yp[0],
-					       q > (unsigned)thr ? " <<脏" : "");
+				if (yp && getenv("CAPDBGX")) {
+					/* 直读 vs 同步 vs 驱动拷贝(pread) 三路比对：
+					 * 只 READ 同步无效的堆，只有 pread 是准的。
+					 */
+					int sok = cap_sync(b.index, 0);
+					unsigned qm = 0, qp = 0, i;
+					unsigned char *tmp = malloc(pl[0].bytesused
+								    ? pl[0].bytesused : 1);
+
+					unsigned qm1 = 0, q2 = 0;
+					unsigned char *m0 = capbuf[b.index].mem[0];
+					unsigned char *m1 = capbuf[b.index].mem[1];
+
+					for (i = 0; i < 65536; i += 4096)
+						qm += m0[off + i];
+					if (m1) {
+						for (i = 0; i < 65536; i += 4096)
+							qm1 += m1[i];
+						for (i = 0; i < 65536; i += 4096)
+							q2 += m1[i + 100000];
+					}
+					printf("CAPDBGX planes got=%d mp=%d q_p0=%u "
+					       "q_p1=%u q_p1b=%u len0=%zu len1=%zu\n",
+					       got, g_mp, qm, qm1, q2,
+					       capbuf[b.index].len[0], capbuf[b.index].len[1]);
+					cap_sync(b.index, 1);
+					if (tmp && capbuf[b.index].dmabuf[0] >= 0) {
+						ssize_t r = pread(capbuf[b.index].dmabuf[0],
+								  tmp, pl[0].bytesused, 0);
+
+						if (r > 65536)
+							for (i = 0; i < 65536; i += 4096)
+								qp += tmp[off + i];
+						printf("CAPDBGX got=%d sync=%d qm=%u qp=%u "
+						       "pread=%zd\n", got, sok, qm, qp, r);
+					} else {
+						printf("CAPDBGX got=%d sync=%d qm=%u "
+						       "(no pread)\n", got, sok, qm);
+					}
+					free(tmp);
+				}
+				/* 探针不可信（SM1：sync 空操作、pread 被驱动拒）就
+				 * 只报元数据。宁可没结论，也别再拿陈旧缓存报
+				 * "帧全脏/首帧是垃圾"——那种假数字排了一整天的障。
+				 */
+				if (!g_peek_ok && !warned) {
+					warned = 1;
+					printf("CAPDBG: CPU 读 dma-buf 不可信"
+					       "（DMA_BUF_IOCTL_SYNC 空操作且 pread 不支持）"
+					       "，已停用脏帧/卡帧判据，仅报元数据\n");
+				}
+				if (yp && g_peek_ok) {
+					unsigned char s16[16];
+					unsigned q = 0, frozen = 0, flat;
+					unsigned char lo = 255, hi = 0;
+
+					for (unsigned k = 0; k < 65536; k += 4096) {
+						unsigned char v = yp[off + k];
+
+						q += v;
+						s16[k >> 12] = v;
+						if (v < lo)
+							lo = v;
+						if (v > hi)
+							hi = v;
+					}
+					flat = (hi == lo);
+					if (have_prev && !memcmp(prev, s16, sizeof(prev)))
+						frozen = 1;
+					memcpy(prev, s16, sizeof(prev));
+					have_prev = 1;
+					if (got < win || flat || frozen)
+						printf("CAPDBG got=%d au=%d idx=%u "
+						       "used=%u q=%u y0=%u%s%s\n",
+						       got, g_stream_au, b.index,
+						       pl[0].bytesused, q, yp[off],
+						       flat ? " <<单色" : "",
+						       frozen ? " <<卡帧" : "");
+					cap_sync(b.index, 1);
+				} else if (got < win) {
+					/* 探针不可信时只报可信元数据（都来自 ioctl） */
+					printf("CAPDBG got=%d au=%d idx=%u used=%u "
+					       "flags=%08x\n", got, g_stream_au,
+					       b.index, pl[0].bytesused, b.flags);
+				}
 			}
-			if ((g_verbose || got == 0) && capbuf[b.index].mem[0])
+			/* dump_frame 也是走 mmap 读的，探针不可信时落盘的
+			 * 是陈旧缓存（整片一个样），只会再骗人一次：直接不落。
+			 */
+			if ((g_verbose || got == 0) && capbuf[b.index].mem[0] &&
+			    (g_peek_ok || !getenv("CAPDBG")))
 				dump_frame(b.index, pl);
 			/* §4.3.8 每次内容信号变化打一条完整 COLOR: 行。
 			 * 放在 g_need_tm 之外：SDR 片（on=0/透传）也得有这条，
