@@ -126,6 +126,70 @@ function M.wall(force)
 	return true
 end
 
+-- ---------- VT1 上常驻的 lite（fbterm）----------
+-- lite 终端是「返回 = 挂后台继续跑」的：进程不退出，fbterm 就一直 mmap
+-- /dev/fb0 自己往上画字。桌面只要一 suspend（开任何 app 都要放 master），
+-- 主 plane 没人重画，显存里剩下的就是 fbterm 最后画的那一屏 —— 表现是
+-- 「点开什么都显示 lite」（2026-12-06 实测，用户报的就是这个）。
+-- 桌面持有显示器期间把它冻住（SIGSTOP），要进 VT1 时再解冻（SIGCONT）。
+-- 注意别用 pgrep 找 'lua/main.lua'：lite-serve 也是一条同名的常驻进程，
+-- 冻了它整机自动化就哑了。只认 fbterm 那一档，再顺着子进程往下收。
+local TERM_FBTERM = "fbterm -n .*[l]ite/tools/lite"
+
+local function sh_out(cmd)
+	local p = io.popen(cmd)
+
+	if not p then return "" end
+	local s = p:read("*a") or ""
+
+	p:close()
+	return s
+end
+
+local function kids(pid, depth, acc)
+	if depth > 4 then return end
+	for k in sh_out(("pgrep -P %s 2>/dev/null"):format(pid)):gmatch("%d+") do
+		acc[k] = true
+		kids(k, depth + 1, acc)
+	end
+end
+
+local function term_pids()
+	local acc = {}
+
+	for pid in sh_out("pgrep -f '" .. TERM_FBTERM .. "' 2>/dev/null"):gmatch("%d+") do
+		acc[pid] = true
+		kids(pid, 1, acc)
+	end
+	return acc
+end
+
+local term_frozen = false
+
+local function term_sig(sig)
+	local n = 0
+
+	for pid in pairs(term_pids()) do
+		if os.execute(("kill -%s %s 2>/dev/null"):format(sig, pid)) then n = n + 1 end
+	end
+	return n
+end
+
+-- 冻住 VT1 的 lite：之后任何 master 空档露出来的都是壁纸。
+function M.term_pause()
+	if term_frozen then return true end
+	term_frozen = term_sig("STOP") > 0
+	return term_frozen
+end
+
+-- 解冻并让它重画一屏（SIGCONT 之后它自己不会主动重绘）。
+function M.term_wake()
+	term_frozen = false
+	if term_sig("CONT") == 0 then return false end
+	term_sig("WINCH")
+	return true
+end
+
 function M.is_held() return held end
 
 return M

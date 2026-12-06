@@ -111,6 +111,10 @@ if live=$(find_live); then
 	# 把 fbcon 绑回来它就接管 console 重画一张空白 tty1 —— 屏幕直接黑掉（实测过）。
 	# 只有「要起新实例」那条路才需要先把 fbcon 绑回去给 tty 撑住字形。
 	keybd_off
+	# 桌面持有显示器期间会把常驻的 lite 冻住（util/fbcon.term_pause，SIGSTOP），
+	# 直接跑本脚本这条路上没人替我们解冻，切过去会是一屏冻住的旧字。
+	# 只认 fbterm 那一档（[l] 是为了别让 pgrep 匹配到自己这条命令行）。
+	pkill -CONT -f 'fbterm -n .*[l]ite/tools/lite' 2>/dev/null
 	if command -v chvt >/dev/null 2>&1; then
 		chvt "$VT" || say "提示：chvt $VT 失败，按 Ctrl+Alt+F$VT 手动切"
 	else

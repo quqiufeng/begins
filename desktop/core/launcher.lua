@@ -179,6 +179,9 @@ function M:run(label, cmd, opts)
 		if not self.bgable then term_gate(false) end
 		screen:suspend()
 		fbcon_bind()
+		-- 桌面持有显示器期间把 bg 的 lite 冻住了（见 util/fbcon.term_pause），
+		-- 要交给 VT 之前先解冻，否则切过去是一屏冻住的旧字。
+		fbcon.term_wake()
 		os.execute(("chvt %d >/dev/null 2>&1"):format(TERM_VT))
 	else
 		self.chrome:toast(self.bgable
@@ -188,6 +191,15 @@ function M:run(label, cmd, opts)
 		-- 让出 master 的空档（suspend 到子进程上屏之间）里，fbcon 会立刻把
 		-- 命令行推上主 plane：读文件开头说的「闪回命令行」。先解绑再放手。
 		fbcon.hold()
+		-- 非 term app：VT1 上常驻的 lite 若还在画，master 空档里屏上就是它
+		-- （「点什么都显示 lite」）。冻住 + 铺壁纸，露出的是壁纸。
+		if not self.bgable and not self.keep_kbd then
+			fbcon.term_pause()
+			fbcon.wall(true)
+		end
+		-- 反过来：term app（lite）自己就是 VT1 上那个 fbterm，起来前先解冻，
+		-- 否则切过去是一屏冻住的旧字（lite.sh 里也兜了一次，两手都要）。
+		if self.keep_kbd then fbcon.term_wake() end
 		screen:suspend()
 	end
 
@@ -271,6 +283,9 @@ function M:run(label, cmd, opts)
 	end
 	local ok, rerr = screen:resume()
 	if detached then term_gate(true) end
+	-- 回桌面这条路也要冻住它：back 到桌面后 lite 还在后台跑，不冻它就又会
+	-- 在下一个 master 空档里把整屏刷成 lite。
+	if detached then fbcon.term_pause() end
 	-- resume 成功时桌面已拿回 master，rebind 不会真扫出命令行；
 	-- resume 失败也必须 rebind，否则命令行一直黑着。
 	fbcon.release()
