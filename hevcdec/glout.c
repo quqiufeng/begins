@@ -1476,11 +1476,25 @@ int glout_init(unsigned sw, unsigned sh)
 	 * 也随之 EGL_BAD_ALLOC——每帧都失败，但解码循环照跑，fps 看着还挺好。
 	 * 所以这里显式要一次，失败就喊出来，别让"解码正常"冒充"在放"。
 	 */
-	if (drmSetMaster(g.dfd) == 0) {
-		g.master = 1;
-	} else {
-		printf("GLOUT: 拿不到 DRM master (%s)：显示被别的进程占着，"
-		       "画面会一帧都上不去\n", strerror(errno));
+	/* 只试一次是不够的（2026-12-06 实测）：play.sh 起播时「先踹一脚」停
+	 * 桌面，`systemctl is-active` 变 inactive 早于 SDL 真正 drop master，
+	 * 那几十～几百毫秒里 SetMaster 拿到的是 -EBUSY。一次失败就认输的后果
+	 * 是：解码一路正常、HB 漂亮、EACCES 每帧刷屏，但屏上一帧都没有——停在
+	 * 谁最后画的那块上（VT1 的 fbterm，看着就是「打开什么都显示 lite」）。
+	 * 所以有界重试 3s（60×50ms），失败才真报错。 */
+	{
+		int _try, _last = 0;
+		for (_try = 0; _try < 60; _try++) {
+			if (drmSetMaster(g.dfd) == 0) { g.master = 1; break; }
+			_last = errno;
+			if (_try == 0)
+				printf("GLOUT: DRM master 还被占着（%s），"
+				       "等它让出来…\n", strerror(_last));
+			usleep(50000);
+		}
+		if (!g.master)
+			printf("GLOUT: 拿不到 DRM master (%s)：显示被别的进程占着，"
+			       "画面会一帧都上不去\n", strerror(_last));
 	}
 	if (kms_pick() < 0) return -1;
 	/* ATOMIC=1：上屏改走平面提交，这样「渲染 1280x720、由 DPU 放大到整屏」
@@ -2913,7 +2927,7 @@ static int glout_frame_impl(int fd_y, unsigned off_y, int fd_c,
 			int cpu = 0;
 
 			if (g.ntc >= (int)(sizeof(g.tc) / sizeof(g.tc[0]))) drop_tex();
-			if ((ypitch & 15u) || (cpitch & 15u)) {
+			if ((ypitch & 15u) || (cpitch & 15u) || getenv("GLOUTCPU")) {
 				/* panfrost 只认 16 对齐的 stride。RAW 通路 pitch=w，
 				 * 404 这种宽度必然被拒，改 CPU 上传（小分辨率无所谓）。 */
 				static int warned;
