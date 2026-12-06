@@ -11,14 +11,14 @@
 #   audio-dev.sh node            打印 ALSA 节点：/dev/snd/pcmC3D0p（aout/play.sh 用）
 #   audio-dev.sh card            只打印卡名（混音器 amixer -c 用）
 #   audio-dev.sh set <名字|序号>  指定用哪张（LC2100 / 3 / card3 / HDMI 都认）
-#   audio-dev.sh auto            清掉指定，回到自动（优先 HDMI，其次 USB/板载）
+#   audio-dev.sh auto            清掉指定，回到自动（优先 USB，其次 HDMI/板载）
 #   audio-dev.sh test [名字|序号] 用 4 秒正弦试一下哪张卡真出声
 #
 # 选择顺序（auto）：
 #   1) 用户指定（$AUDIO_DEV_FILE，默认 /opt/player/audio.dev）里那张，还在、还能放音、不忙
-#   2) 第一张空闲的 HDMI/板载卡（有 /proc/asound/cardN/eld#*）
-#   3) 第一张空闲的 USB 声卡（有 /proc/asound/cardN/usbid）
-#   4) 其它板载 codec
+#   2) 第一张空闲的 USB 声卡（有 /proc/asound/cardN/usbid）
+#   3) HDMI（ELD 里有 monitor_name 才说明真接通了）
+#   4) 板载 codec
 # 全部忙/不存在 → 退到第一张能放音的卡，至少别静默退出。
 set -u
 
@@ -38,8 +38,9 @@ is_busy() { # $1=card 号 $2=dev
 
 is_usb() { [ -e "/proc/asound/card$1/usbid" ]; }
 
-is_hdmi() { # 有 eld#* = 走 HDMI 的卡（DDC 死透用固件 EDID 时 monitor_name 是空的，不能只认它）
-	[ -n "$(ls /proc/asound/card$1/eld#* 2>/dev/null)" ]
+is_hdmi() { # ELD 里 monitor_name 非空 = 对端真接了
+	_n=$(cat "/proc/asound/card$1/eld#0.0" 2>/dev/null | sed -n 's/^monitor_name[[:space:]]*//p')
+	[ -n "$_n" ]
 }
 
 # 把 "LC2100" / "3" / "card3" / "alsa/plughw:CARD=LC2100,DEV=0" 归一成 "卡号 卡名 dev"
@@ -70,14 +71,14 @@ pick() {
 			fi
 		fi
 	fi
-	# 2) 空闲 HDMI → 3) USB → 4) 其它板载
-	for _pass in hdmi usb other; do
+	# 2) 空闲 USB → 3) HDMI → 4) 板载
+	for _pass in usb hdmi other; do
 		cards | while read -r i id d; do
 			is_busy "$i" "$d" && continue
 			case "$_pass" in
-			hdmi)  is_usb "$i" && continue; { [ "$id" = "HDMI" ] || is_hdmi "$i"; } || continue ;;
 			usb)   is_usb  "$i" || continue ;;
-			other) is_usb "$i" && continue; { [ "$id" = "HDMI" ] || is_hdmi "$i"; } && continue ;;
+			hdmi)  [ "$id" = "HDMI" ] || continue; is_hdmi "$i" || continue ;;
+			other) is_usb "$i" && continue; [ "$id" = "HDMI" ] && continue ;;
 			esac
 			echo "$i $id $d"; exit 0
 		done | head -n1 | grep . && return 0
@@ -94,7 +95,7 @@ list)
 	cards | while read -r i id d; do
 		_tag=""
 		is_usb "$i" && _tag="USB"
-		[ -z "$_tag" ] && { [ "$id" = "HDMI" ] || is_hdmi "$i"; } && _tag="HDMI"
+		[ "$id" = "HDMI" ] && _tag="HDMI"
 		[ -z "$_tag" ] && _tag="板载"
 		_st="空闲"; is_busy "$i" "$d" && _st="占用中"
 		echo "card$i  $id  dev$d  [$_tag] $_st  /dev/snd/pcmC${i}D${d}p"
