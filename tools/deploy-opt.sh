@@ -555,13 +555,39 @@ ensure_kmsflip() {
 # 而 vimrc 里 `set undodir=~/.vim/undo//` 要求 undo/ 先存在（不存在时 vim 每次
 # 写 undo 都报 E828，undo 直接废掉；backup/ swap/ 是同一处境，虽然 nobackup/
 # noswapfile 关着不用，留着跟 123 的目录形状一致）。
-# 另外 UltiSnips 要 +python3，Debian/Armbian 默认那版是 -python3，缺了会在
-# 打开文件时满屏红字 —— 这里只报，不装（装包不在部署脚本的职责里）。
+# 另外 UltiSnips 要 +python3，Debian/Armbian 默认那版（vim.basic）是 -python3，
+# 缺了会在打开文件时满屏红字。缺就装 vim-nox（同一份源码的 +python3+lua 版）并把
+# alternatives 指过去 —— 换台盒子不该再靠人记这一步。
+# 盒上的阿里云镜像整站 403（限流），直接 apt-get 会一排 "Failed to fetch"，所以备
+# 一条 tuna 临时源：只作用于这一次 install，不动 /etc/apt。
 ensure_vim() {
 	ssh -n "$HOST" 'mkdir -p /root/.vim/backup /root/.vim/swap /root/.vim/undo' ||
 		{ echo "  失败 建 /root/.vim/{backup,swap,undo}"; FAILED=$((FAILED + 1)); return 1; }
 	if ! ssh -n "$HOST" 'vim --version 2>/dev/null | tr " " "\n" | grep -qx "+python3"'; then
-		echo "  注意 盒上 vim 没有 +python3，UltiSnips 会禁用（apt-get install -y vim-nox && update-alternatives --set vim /usr/bin/vim.nox）"
+		echo "  安装 vim-nox（盒上 vim 缺 +python3）"
+		ssh -n "$HOST" '
+			printf "Types: deb\nURIs: https://mirrors.tuna.tsinghua.edu.cn/debian\nSuites: bookworm bookworm-updates\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\n\nTypes: deb\nURIs: https://mirrors.tuna.tsinghua.edu.cn/debian-security\nSuites: bookworm-security\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\n" > /tmp/deploy-tuna.sources
+			DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends vim-nox >/dev/null 2>&1
+			if [ $? -ne 0 ]; then
+				mkdir -p /tmp/deploy-aptlists
+				apt-get update -o Dir::Etc::sourcelist=/tmp/deploy-tuna.sources \
+					-o Dir::Etc::sourceparts=/dev/null \
+					-o Dir::State::lists=/tmp/deploy-aptlists >/dev/null 2>&1
+				DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+					-o Dir::Etc::sourcelist=/tmp/deploy-tuna.sources \
+					-o Dir::Etc::sourceparts=/dev/null \
+					-o Dir::State::lists=/tmp/deploy-aptlists vim-nox >/dev/null 2>&1
+			fi
+			rm -rf /tmp/deploy-tuna.sources /tmp/deploy-aptlists
+			update-alternatives --set vim /usr/bin/vim.nox >/dev/null 2>&1
+			true
+		' || true
+		if ssh -n "$HOST" 'vim --version 2>/dev/null | tr " " "\n" | grep -qx "+python3"'; then
+			echo "  完成  vim +python3（/usr/bin/vim.nox）"
+		else
+			echo "  失败  vim 仍缺 +python3（盒上 /etc/apt 源不可用？）"
+			FAILED=$((FAILED + 1))
+		fi
 	fi
 	if ! ssh -n "$HOST" '[ -x /usr/local/bin/fzf ]'; then
 		echo "  注意 盒上没有 /usr/local/bin/fzf，:Files/:Buffers 用不了（要 ≥0.63 的 arm64 release 版）"
