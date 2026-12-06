@@ -610,7 +610,7 @@ static struct {
 	unsigned dW, dH;
 	uint32_t crtc_id, conn_id, cur_fb;
 	drmModeModeInfo mode;
-	struct sbuf sb[3];		/* scanout 环（dma_heap），见 struct sbuf 注释 */
+	struct sbuf sb[4];		/* scanout 环（dma_heap），见 struct sbuf 注释 */
 	int nsb, sbi;			/* 环深 / 当前要画的那块 */
 	/* 一帧流水（没有 EGL native fence 时用它顶掉逐帧 glFinish）。
 	 * 本帧只把 GL 命令塞进队列、挂一个 GL fence，真正交给 KMS 的是
@@ -1680,8 +1680,6 @@ int glout_init(unsigned sw, unsigned sh)
 		printf("GLOUT: eglMakeCurrent 失败 0x%x\n", eglGetError());
 		return -1;
 	}
-	/* 上屏缓冲：优先 dma_heap（不吃连续 CMA），失败才留 gbm */
-	sb_init(3);
 	/* EGL native fence：有它才能把「GPU 还没画完」交给 KMS 等，
 	 * 省掉逐帧 glFinish（实测 720p pass1 的 glFinish 要 8.3ms，
 	 * 其中大部分是等 GPU，本来可以流水到下一帧）。没有就退回 glFinish。
@@ -1711,6 +1709,13 @@ int glout_init(unsigned sw, unsigned sh)
 	g.pipe = !(g.nfence && !g.glfin);
 	if (getenv("GLPIPE") && !atoi(getenv("GLPIPE")))
 		g.pipe = 0;
+	/* 上屏缓冲：优先 dma_heap（不吃连续 CMA），失败才留 gbm。
+	 * 环深跟流水配套：流水把上屏滞后一帧（本帧画、交上一帧），
+	 * 环深 3 时"正在画的"那块常常就是刚提交、还在被扫描的那块 ——
+	 * 实测局部横条撕裂。环形里必须留出「正在画 / 待交 / 屏幕在扫 /
+	 * 上上块」四块，故 pipe 时给 4。
+	 */
+	sb_init(g.pipe ? 4 : 3);
 	printf("GLOUT: 上屏流水 %s（环深 %d）\n",
 	       g.pipe ? "开（本帧入队，交上一帧）" : "关（逐帧 glFinish）", g.nsb);
 	g.twopass = getenv("GL1PASS") ? 0 : 1;
