@@ -36,6 +36,21 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 CHANGED=0
 FAILED=0
 
+# 连接复用：一次部署要发上百条 ssh（清单远端 md5 一条、自举件各 3 条、unit/服务
+# 探针十好几条、校验里逐个 systemctl status + md5sum …）。建连约 0.35s，加起来
+# 就是两分钟纯握手 —— 跟推了多少字节毫无关系。开一条 ControlMaster 后第一条付
+# 建连费，其余全走本地 socket（每条 ~10ms），退出时拆。
+CTL=/tmp/.deploy-ctl-$(id -u)-$(printf '%s' "$HOST" | tr -c 'a-zA-Z0-9' _)
+ssh() {
+	command ssh -o ControlMaster=auto -o ControlPath="$CTL" \
+		-o ControlPersist=60 -o ConnectTimeout=10 "$@"
+}
+scp() {
+	command scp -o ControlMaster=auto -o ControlPath="$CTL" \
+		-o ControlPersist=60 -o ConnectTimeout=10 "$@"
+}
+trap 'command ssh -O exit -o ControlPath="$CTL" "$HOST" >/dev/null 2>&1; rm -f "$CTL"' EXIT
+
 # 本地路径:远端路径:权限
 MANIFEST="
 desktop/deploy/lite.sh                          /opt/desktop/deploy/lite.sh                       755
@@ -177,9 +192,14 @@ build_list() {
 # 「先落临时、再 mv」——断流只会弄脏临时目录，不会在现场留半个文件。
 push_batch() {
 	[ -s "$1" ] || return 0
-	local stage rc=0 n=0 src dst perm rmd5 lmd5
+	# 分隔符必须是真 TAB，而 `IFS=$'\t'` 是 bash 专属：本脚本 shebang 是
+	# #!/bin/sh（Ubuntu 上是 dash），那样写会被当成字面串 `$\t` → IFS 变成
+	# 「`$` `\` `t` 三个字符」，于是每个带 t 的路径（/opt/…）都被拆碎。
+	# dash 里 `read` 的 IFS 收尾空字段也会塌，所以字段一律不留空。
+	local stage rc=0 n=0 src dst perm rmd5 lmd5 TAB
+	TAB=$(printf '\t')
 	stage=$(mktemp -d)
-	while IFS=$'\t' read -r src dst perm rmd5 lmd5; do
+	while IFS="$TAB" read -r src dst perm rmd5 lmd5; do
 		mkdir -p "$stage/$(dirname "${dst#/}")" &&
 			cp "$ROOT/$src" "$stage/${dst#/}" &&
 			chmod "$perm" "$stage/${dst#/}"
@@ -200,13 +220,13 @@ push_batch() {
 		cd /
 		rm -rf "$stage"
 	'; then
-		while IFS=$'\t' read -r src dst perm rmd5 lmd5; do
+		while IFS="$TAB" read -r src dst perm rmd5 lmd5; do
 			printf '  更新  %s  (%s -> %s)\n' "$dst" "$rmd5" "$lmd5"
 			n=$((n + 1))
 		done < "$1"
 		CHANGED=$((CHANGED + n))
 	else
-		while IFS=$'\t' read -r src dst perm rmd5 lmd5; do
+		while IFS="$TAB" read -r src dst perm rmd5 lmd5; do
 			printf '  失败  %s\n' "$dst"
 		done < "$1"
 		rc=1
