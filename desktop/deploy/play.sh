@@ -120,14 +120,160 @@ export HW_ARGS
 # 各函数都从这份文本 sed 出来，格式一换（-f mpegts 重试）才重跑。
 PTXT_A=""; PTXT_A_OK=0	# 自动探测的 stderr
 PTXT_T=""; PTXT_T_OK=0	# 带 -f mpegts 重试的 stderr
+PTXT_PID=""; PTXT_TMP=""	# 预取中的探测进程
+# 声卡/混音/输出设备：起播前把该出声的那张卡挑出来、音量泵到位。
+# 整段 ~0.6s（audio-dev.sh node 129ms + 几次 amixer 20ms），不依赖片源
+# 探测结果，所以挪到探测之前，跟后台的 ffmpeg -i 并行干。
+audio_prep() {
+	[ "$AUDIO" = 1 ] || return 0
+		_i=0
+		while [ -z "$(ls /proc/asound/card*/id 2>/dev/null)" ] && [ "$_i" -lt 15 ]; do
+			[ "$_i" = 0 ] && modprobe snd_soc_meson_axg_sound_card 2>/dev/null
+			_i=$((_i + 1)); sleep 0.2
+		done
+		[ -n "$(ls /proc/asound/card*/id 2>/dev/null)" ] || say "警告：声卡没起来，只放画面"
+		# 把指定卡上「所有」音量控件推到最大、所有开关打开，而不是死认
+		# 'PCM'/'Master' 这几个名字：板载 H616 codec 的控件叫 'Line Out
+		# Playback Volume' / 'DAC Playback Volume' / 'Speaker Switch'，USB 小尾巴
+		# 叫 'PCM Playback Volume'/'PCM Playback Switch'，耳放类还可能叫
+		# 'Headphone'。名字对不上就等于没开音量，出来就是「只有音响响、耳机不响」
+		# 或者干脆没声。capture 侧不动。
+		_mixer_open() {
+			[ -n "${1:-}" ] || return 0
+			# 按控件「类型」开，不按名字猜，也不用 sset（板载 H616 codec 的
+			# simple 名和 full 名不一致：scontrols 叫 'Line Out'，contents 里叫
+			# 'Line Out Playback Volume'，sset 'Line Out Playback Volume' 直接
+			# 报找不到 → 音量永远停在出厂 -40dB，听着就是「音响响、耳机不响」
+			# 「板载口没声」）。cset 认 numid，绕开名字差异。
+			# BOOLEAN→on，INTEGER→100%；capture/mic/反相/枚举路由不碰。
+			amixer -c "$1" contents 2>/dev/null | awk -F"'" '
+				/^numid=/ {
+					if (match($0, /numid=[0-9]+/)) id = substr($0, RSTART + 6, RLENGTH - 6)
+					n = (NF >= 2) ? $2 : ""
+					next
+				}
+				/; type=/ {
+					t = $0; sub(/.*type=/, "", t); sub(/,.*/, "", t)
+					if (n != "" && n !~ /Capture|Boost|Mic|Reversed|Source/)
+						print id "|" t
+					n = ""
+				}
+			' | while IFS='|' read -r _id _t; do
+				case "$_t" in
+				BOOLEAN) amixer -c "$1" cset numid="$_id" on >/dev/null 2>&1 ;;
+				INTEGER) amixer -c "$1" cset numid="$_id" 100% >/dev/null 2>&1 ;;
+				esac
+			done
+		}
+		# 挑出声的那张卡，别按 index 写死：card 号随驱动加载顺序变。
+		# 2026-11-27 x98h：这次 H616 模拟 codec 拿到 card0、HDMI 拿到 card1，
+		# 上次顺序反过来。所以判据既不能是卡号，也不能是「避开 HDMI」——
+		# 这台盒子接的是 HDMI 屏，模拟 Line Out 上没接东西，只有 ELD 里报出
+		# monitor_name 才说明 HDMI 真接通了，优先选它；没接通才退回别的卡。
+		# USB 小尾巴（DAC/耳放/声卡）优先：USB 音频设备在 /proc/asound/cardN/
+		# 下有个 usbid，板载 codec 和 HDMI 都没有这个文件，所以它既不会认错卡号
+		# （卡号随驱动加载顺序变），也不会把 HDMI 误当成 USB。
+		# 插上就默认走它；想回 HDMI 给 AUDIO_DEV=/dev/snd/pcmC<n>D0p 显式指定，
+		# 或 AUDIO_PREFER_USB=0 临时关掉这一层。
+		# 继承来的 AUDIO_DEV（env 里上一轮/上一条链留下的）可能已经失效：
+		# USB 卡拔了再插，card 号会变（3→5），死拿着旧节点只会一路 ENODEV。
+		# 存在性过不了就当没给过，下面重新扫一遍；aout 内部也有同样的兜底。
+		if [ -n "${AUDIO_DEV:-}" ] && [ ! -e "$AUDIO_DEV" ]; then
+			AUDIO_DEV=""; AUDIO_DEV_ID=""
+		fi
+		# 1) 统一的选择器（/opt/player/audio-dev.sh）：用户可以用
+		#    `audio-dev.sh set HDMI` 把声音切到别的卡，也可以 list 看有哪些卡，
+		#    指定哪张就哪张，没指定它自己挑（空闲 USB → 接通了的 HDMI → 板载）。
+		if [ -z "${AUDIO_DEV:-}" ] && [ -x /opt/player/audio-dev.sh ]; then
+			_ad=$(/opt/player/audio-dev.sh node 2>/dev/null)
+			if [ -n "$_ad" ] && [ -e "$_ad" ]; then
+				AUDIO_DEV=$_ad
+				_cn=$(printf '%s' "$_ad" | sed 's#.*/pcmC##; s#D.*##')
+				AUDIO_DEV_ID="$(cat "/proc/asound/card${_cn}/id" 2>/dev/null)"
+				_mixer_open "$_cn"
+			fi
+		fi
+		# 2) 没有选择器（老部署）时退回「第一张 USB 卡」
+		if [ -z "${AUDIO_DEV:-}" ] && [ "${AUDIO_PREFER_USB:-1}" != 0 ]; then
+			for _f in /proc/asound/card*/usbid; do
+				[ -e "$_f" ] || continue
+				_n=$(printf '%s' "$_f" | sed 's#.*/card##; s#/usbid##')
+				[ -e "/dev/snd/pcmC${_n}D0p" ] || continue
+				AUDIO_DEV="/dev/snd/pcmC${_n}D0p"
+				AUDIO_DEV_ID="$(cat "/proc/asound/card${_n}/id" 2>/dev/null) USB $(cat "$_f" 2>/dev/null)"
+				# USB 小尾巴的 UAC 硬件音量出厂是压着的（LC2100 43/63 = -20dB）：
+				# 播放器软件音量拧到 200% 也才 +6dB，抵不过 -20dB，听着就是"声音小"
+				# 而且声音发闷（低频被抬不起来）。起播前推到 0dB（=100%）+ 解静音。
+				# 每台 USB 声卡都可能有自己的控件名，失败直接放过，别影响起播。
+				_mixer_open "$_n"
+				break
+			done
+		fi
+
+		if [ -z "${AUDIO_DEV:-}" ]; then
+			for _p in hdmi other; do
+				for _f in /proc/asound/card*/id; do
+					[ -e "$_f" ] || continue
+					_cid=$(cat "$_f" 2>/dev/null)
+					_n=$(printf '%s' "$_f" | sed 's#.*/card##; s#/id##')
+					case "$_p:$_cid" in
+					hdmi:HDMI*|hdmi:hdmi*) ;;
+					hdmi:*) continue ;;
+					other:HDMI*|other:hdmi*) continue ;;
+					esac
+					if [ "$_p" = hdmi ] && ! grep -q monitor_name "/proc/asound/card${_n}/eld#0" 2>/dev/null; then
+						continue
+					fi
+					if [ -e "/dev/snd/pcmC${_n}D0p" ]; then
+						AUDIO_DEV="/dev/snd/pcmC${_n}D0p"; AUDIO_DEV_ID="$_cid"
+						_mixer_open "$_n"; break 2
+					fi
+				done
+			done
+		fi
+		if [ -n "${AUDIO_DEV:-}" ]; then
+			export AOUT_DEV="$AUDIO_DEV"
+			say "音频设备 $AUDIO_DEV（${AUDIO_DEV_ID:-?} 卡）"
+		fi
+}
+
+# 探测要 1.1s，而且这 1.1s 全花在 ffmpeg 进程自己身上：`ffmpeg -version`
+# 也是 1127ms（213 个动态库的符号重定位），跟片源大小、probesize 都无关
+# （实测加 -probesize 32k -analyzeduration 0 反而更慢）。所以别在起播路径
+# 上干等它：先扔后台，前面的声卡/混音活儿（实测 0.6s）干完它也就好了。
+probe_prefetch() {
+	[ -n "${SRC:-}" ] || return 0
+	[ -n "${PTXT_PID:-}" ] && return 0
+	PTXT_TMP="${TMPDIR:-/tmp}/play.probe.$$"
+	# shellcheck disable=SC2086
+	( "$FFMPEG" -hide_banner -nostdin ${HTTP_OPT:-} \
+		-i "$SRC" >"$PTXT_TMP" 2>&1 </dev/null ) &
+	PTXT_PID=$!
+}
+probe_settle() {	# 父 shell 里收掉预取的探测：子 shell 里 wait 不了自己兄弟
+	[ -n "${PTXT_PID:-}" ] || return 0
+	wait "$PTXT_PID" 2>/dev/null
+	PTXT_A=$(cat "$PTXT_TMP" 2>/dev/null)
+	PTXT_A_OK=1
+	rm -f "$PTXT_TMP" 2>/dev/null
+	PTXT_PID=""
+}
 probe_text() {	# probe_text [额外输入格式]；回显整段 stderr（同格式只跑一次）
 	case "${1:-}" in
 	"")
 		if [ "$PTXT_A_OK" = 0 ]; then
 			PTXT_A_OK=1
-			# shellcheck disable=SC2086
-			PTXT_A=$("$FFMPEG" -hide_banner -nostdin ${HTTP_OPT:-} \
-				-i "${SRC:-}" 2>&1 </dev/null)
+			if [ -n "${PTXT_PID:-}" ]; then
+				# 正常路径上 probe_settle 已经在父 shell 里收过尸了，这里
+				# 只是兜底（别在这儿 wait：probe_text 几乎总被 $( ) 包着，
+				# 子 shell 等不了父 shell 的作业，而父 shell 不回收的话
+				# 子进程是僵尸，kill -0 永远为真 → 死循环）。
+				PTXT_A=$(cat "$PTXT_TMP" 2>/dev/null)
+			else
+				# shellcheck disable=SC2086
+				PTXT_A=$("$FFMPEG" -hide_banner -nostdin ${HTTP_OPT:-} \
+					-i "${SRC:-}" 2>&1 </dev/null)
+			fi
 		fi
 		printf '%s\n' "$PTXT_A" ;;
 	*)
@@ -928,6 +1074,13 @@ do_play() {
 	# 藏在这里面了（-n 只验片源，不碰屏也不停桌面）。
 	mark "参数/片源解析完"
 	[ "${DRYRUN:-0}" = 1 ] || drm_yield_kick
+	# 探测扔后台（ffmpeg 光启动就 1.1s），中间这段原地干声卡/混音：
+	# 两件事谁也不等谁，串着干就是白等 0.6s。
+	probe_prefetch
+	audio_prep
+	mark "声卡/混音完（探测在后台跑着）"
+	probe_settle
+	mark "探测回来（ffmpeg -i 已收）"
 
 	# 探测一次视频流（codec + 宽高）。$1 是额外输入格式（-f mpegts）。
 	# 空输出 = 没有任何 demuxer 认领这个片源。
@@ -1069,11 +1222,14 @@ do_play() {
 		_rank=-1; _h2=
 		for _h in $_ls; do
 			_h=${_h%/}; _h=${_h##*/}
-			_h=$(url_decode "$_h")
+			# 先按扩展名筛，再解码 —— 顺序反过来就是每个文件一次 $( )，
+			# 也就是一次 fork：/tmp 里 339 个文件实测吃掉 0.5s，而里面
+			# 一个字幕都没有。扩展名是纯 ASCII，编码过的名字也照样能认。
 			case "$_h" in
 			*.ass|*.ASS|*.ssa|*.SSA|*.srt|*.SRT|*.vtt|*.VTT) ;;
 			*) continue ;;
 			esac
+			case "$_h" in *%*) _h=$(url_decode "$_h") ;; esac
 			_hb=$(_side_norm "${_h%.*}"); _he=${_h##*.}
 			case "$_hb" in
 			"$_sbn"|"$_sbn".*) ;;
@@ -1146,6 +1302,7 @@ do_play() {
 	if [ "$SUBS" != 0 ] && [ -z "$SUB" ] && [ "${PLAY_SIDE:-1}" != 0 ]; then
 		pick_side_sub
 	fi
+	mark "外挂字幕挑完"
 	# H.264 硬解这块板子是通的（实测 2026-11-19：1080p h264 解 424 帧
 	# /14.4s ≈ 29.5 fps，gl 后端正常上屏）。2026-11-19 之前那句"H.264 解不出帧、
 	# 只会黑屏"是误判，真因是播放器 spawn_argv 的切词上限只有 32 个 token：
@@ -1393,6 +1550,7 @@ do_play() {
 	# 清掉。实测残留 240s 被并进来 → 目标 277s 超过片长 → ffmpeg "Output file
 	# is empty" → 快进=直接黑屏停机，看着像"快进不管用"。
 	rm -f "$PEND" /tmp/play.seek.stamp 2>/dev/null
+	mark "起播收尾（PEND/seek 清完）"
 
 	# DUR=0 意为「放到结尾」：绝不能展开成 -t 0。
 	# ffmpeg 的 -t 0 会在 1s 内灌完 14MB 就退出（-re 都失效），
@@ -1498,120 +1656,7 @@ do_play() {
 	if [ -n "$AFIFO_USE" ]; then export AUDIO_FIFO="$AFIFO_USE"; else unset AUDIO_FIFO; fi
 	export AUDIO_BUF AUDIO_PERIOD AUDIO_VOL
 
-	# 声卡没加载就等于彻底没声音：axg-sound-card 是 =m，开机没人 modprobe，
-	# 播放器只会打一行 "AUDIO: 声卡打不开" 然后只放画面（2026-11-19 重启后
-	# /proc/asound/cards 是空的，就是这么哑掉的）。这里兜一下，别静默。
-	if [ "$AUDIO" = 1 ]; then
-		_i=0
-		while [ -z "$(ls /proc/asound/card*/id 2>/dev/null)" ] && [ "$_i" -lt 15 ]; do
-			[ "$_i" = 0 ] && modprobe snd_soc_meson_axg_sound_card 2>/dev/null
-			_i=$((_i + 1)); sleep 0.2
-		done
-		[ -n "$(ls /proc/asound/card*/id 2>/dev/null)" ] || say "警告：声卡没起来，只放画面"
-		# 把指定卡上「所有」音量控件推到最大、所有开关打开，而不是死认
-		# 'PCM'/'Master' 这几个名字：板载 H616 codec 的控件叫 'Line Out
-		# Playback Volume' / 'DAC Playback Volume' / 'Speaker Switch'，USB 小尾巴
-		# 叫 'PCM Playback Volume'/'PCM Playback Switch'，耳放类还可能叫
-		# 'Headphone'。名字对不上就等于没开音量，出来就是「只有音响响、耳机不响」
-		# 或者干脆没声。capture 侧不动。
-		_mixer_open() {
-			[ -n "${1:-}" ] || return 0
-			# 按控件「类型」开，不按名字猜，也不用 sset（板载 H616 codec 的
-			# simple 名和 full 名不一致：scontrols 叫 'Line Out'，contents 里叫
-			# 'Line Out Playback Volume'，sset 'Line Out Playback Volume' 直接
-			# 报找不到 → 音量永远停在出厂 -40dB，听着就是「音响响、耳机不响」
-			# 「板载口没声」）。cset 认 numid，绕开名字差异。
-			# BOOLEAN→on，INTEGER→100%；capture/mic/反相/枚举路由不碰。
-			amixer -c "$1" contents 2>/dev/null | awk -F"'" '
-				/^numid=/ {
-					if (match($0, /numid=[0-9]+/)) id = substr($0, RSTART + 6, RLENGTH - 6)
-					n = (NF >= 2) ? $2 : ""
-					next
-				}
-				/; type=/ {
-					t = $0; sub(/.*type=/, "", t); sub(/,.*/, "", t)
-					if (n != "" && n !~ /Capture|Boost|Mic|Reversed|Source/)
-						print id "|" t
-					n = ""
-				}
-			' | while IFS='|' read -r _id _t; do
-				case "$_t" in
-				BOOLEAN) amixer -c "$1" cset numid="$_id" on >/dev/null 2>&1 ;;
-				INTEGER) amixer -c "$1" cset numid="$_id" 100% >/dev/null 2>&1 ;;
-				esac
-			done
-		}
-		# 挑出声的那张卡，别按 index 写死：card 号随驱动加载顺序变。
-		# 2026-11-27 x98h：这次 H616 模拟 codec 拿到 card0、HDMI 拿到 card1，
-		# 上次顺序反过来。所以判据既不能是卡号，也不能是「避开 HDMI」——
-		# 这台盒子接的是 HDMI 屏，模拟 Line Out 上没接东西，只有 ELD 里报出
-		# monitor_name 才说明 HDMI 真接通了，优先选它；没接通才退回别的卡。
-		# USB 小尾巴（DAC/耳放/声卡）优先：USB 音频设备在 /proc/asound/cardN/
-		# 下有个 usbid，板载 codec 和 HDMI 都没有这个文件，所以它既不会认错卡号
-		# （卡号随驱动加载顺序变），也不会把 HDMI 误当成 USB。
-		# 插上就默认走它；想回 HDMI 给 AUDIO_DEV=/dev/snd/pcmC<n>D0p 显式指定，
-		# 或 AUDIO_PREFER_USB=0 临时关掉这一层。
-		# 继承来的 AUDIO_DEV（env 里上一轮/上一条链留下的）可能已经失效：
-		# USB 卡拔了再插，card 号会变（3→5），死拿着旧节点只会一路 ENODEV。
-		# 存在性过不了就当没给过，下面重新扫一遍；aout 内部也有同样的兜底。
-		if [ -n "${AUDIO_DEV:-}" ] && [ ! -e "$AUDIO_DEV" ]; then
-			AUDIO_DEV=""; AUDIO_DEV_ID=""
-		fi
-		# 1) 统一的选择器（/opt/player/audio-dev.sh）：用户可以用
-		#    `audio-dev.sh set HDMI` 把声音切到别的卡，也可以 list 看有哪些卡，
-		#    指定哪张就哪张，没指定它自己挑（空闲 USB → 接通了的 HDMI → 板载）。
-		if [ -z "${AUDIO_DEV:-}" ] && [ -x /opt/player/audio-dev.sh ]; then
-			_ad=$(/opt/player/audio-dev.sh node 2>/dev/null)
-			if [ -n "$_ad" ] && [ -e "$_ad" ]; then
-				AUDIO_DEV=$_ad
-				_cn=$(printf '%s' "$_ad" | sed 's#.*/pcmC##; s#D.*##')
-				AUDIO_DEV_ID="$(cat "/proc/asound/card${_cn}/id" 2>/dev/null)"
-				_mixer_open "$_cn"
-			fi
-		fi
-		# 2) 没有选择器（老部署）时退回「第一张 USB 卡」
-		if [ -z "${AUDIO_DEV:-}" ] && [ "${AUDIO_PREFER_USB:-1}" != 0 ]; then
-			for _f in /proc/asound/card*/usbid; do
-				[ -e "$_f" ] || continue
-				_n=$(printf '%s' "$_f" | sed 's#.*/card##; s#/usbid##')
-				[ -e "/dev/snd/pcmC${_n}D0p" ] || continue
-				AUDIO_DEV="/dev/snd/pcmC${_n}D0p"
-				AUDIO_DEV_ID="$(cat "/proc/asound/card${_n}/id" 2>/dev/null) USB $(cat "$_f" 2>/dev/null)"
-				# USB 小尾巴的 UAC 硬件音量出厂是压着的（LC2100 43/63 = -20dB）：
-				# 播放器软件音量拧到 200% 也才 +6dB，抵不过 -20dB，听着就是"声音小"
-				# 而且声音发闷（低频被抬不起来）。起播前推到 0dB（=100%）+ 解静音。
-				# 每台 USB 声卡都可能有自己的控件名，失败直接放过，别影响起播。
-				_mixer_open "$_n"
-				break
-			done
-		fi
-
-		if [ -z "${AUDIO_DEV:-}" ]; then
-			for _p in hdmi other; do
-				for _f in /proc/asound/card*/id; do
-					[ -e "$_f" ] || continue
-					_cid=$(cat "$_f" 2>/dev/null)
-					_n=$(printf '%s' "$_f" | sed 's#.*/card##; s#/id##')
-					case "$_p:$_cid" in
-					hdmi:HDMI*|hdmi:hdmi*) ;;
-					hdmi:*) continue ;;
-					other:HDMI*|other:hdmi*) continue ;;
-					esac
-					if [ "$_p" = hdmi ] && ! grep -q monitor_name "/proc/asound/card${_n}/eld#0" 2>/dev/null; then
-						continue
-					fi
-					if [ -e "/dev/snd/pcmC${_n}D0p" ]; then
-						AUDIO_DEV="/dev/snd/pcmC${_n}D0p"; AUDIO_DEV_ID="$_cid"
-						_mixer_open "$_n"; break 2
-					fi
-				done
-			done
-		fi
-		if [ -n "${AUDIO_DEV:-}" ]; then
-			export AOUT_DEV="$AUDIO_DEV"
-			say "音频设备 $AUDIO_DEV（${AUDIO_DEV_ID:-?} 卡）"
-		fi
-	fi
+	# 声卡/混音/输出设备已提前到探测之前（audio_prep），这里不再重复。
 	[ -n "$FPS" ] && export FPS
 	[ -n "$LEAD" ] && export LEAD
 	[ -n "$DITHER" ] && export TMDITHER="$DITHER"
@@ -1708,6 +1753,7 @@ fi >>"$LOG" 2>&1'
 		esac ;;
 	esac
 
+	mark "音轨/fifo/参数模板拼完"
 	say "起播参数：SRC=$SRC SS=$SS DUR=$DUR RAWMODE=${RAWMODE:-0} PIPE=${OPIPE:-0} VOUT_MODE=$VOUT_MODE"
 	# </dev/null：不然 ssh 远端起播时子进程握着 stdin，ssh 永远等不到 EOF
 	# 外层 sh 也要重定向：否则它握着调用者的 stdout，ssh 远端起播会一直等 EOF
