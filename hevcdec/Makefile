@@ -38,8 +38,8 @@ SUB_LIB  := $(CROSSLIB)/libass.so.9 $(CROSSLIB)/libfontconfig.so.1
 GL_CFLAGS := -O2 -Wall -Wformat
 
 # 播放器 = 主循环 + Renderer 分发 + 两个后端 + vout
-PLAY_SRC := v4l2hevc.c spscolor.c render.c render_drm.c render_gl.c vout.c vout_mode.c aout.c pctl.c osd.c sub.c
-PLAY_HDR := render.h vout.h vout_mode.h hdrcolor.inc csig.h spscolor.h aout.h pctl.h rcmap.h osd.h sub.h
+PLAY_SRC := v4l2hevc.c h264fix.c spscolor.c render.c render_drm.c render_gl.c vout.c vout_mode.c aout.c pctl.c osd.c sub.c
+PLAY_HDR := h264fix.h render.h vout.h vout_mode.h hdrcolor.inc csig.h spscolor.h aout.h pctl.h rcmap.h osd.h sub.h
 
 .PHONY: all clean modetest probe pctlffi drm gl vout voutprobe glselftest aout aoutprobe hdrselftest mpvctl rcd
 
