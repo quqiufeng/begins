@@ -248,7 +248,11 @@ local function app_items(cfg)
 			dir = false, kind = a.kind, ext = "", size = 0, mtime = 0,
 			-- bg：term app（lite 终端）按「返回」挂后台而不是退出，这个字段必须
 			-- 带到条目上，launcher:open 是拿 item.bg 去决定 run() 的 bgable 的。
+			-- keep_kbd：跑在 VT 上的 app（lite 终端）要留住 keybd，否则遥控器
+			-- 事件进不去 tty，按不出「返回」。跟 bg 一样是 cfg.apps → 条目的搬运，
+			-- 漏一个字段 launcher 那边就整个失效（item.keep_kbd 恒 nil）。
 			app = true, cmd = a.cmd, goto = a.goto, last = a.last, bg = a.bg,
+			keep_kbd = a.keep_kbd,
 			-- icon：借用别的 kind 的图标（两个二维码格子都画 qr.png）
 			icon = a.icon,
 			meta = a.meta or "应用",
