@@ -186,12 +186,23 @@ local function line_call(path, tbl, timeout)
         s:close()
         return nil, "send: " .. tostring(serr)
     end
-    -- 服务端回完就关连接。注意桌面自动化（desktop/core/automation.lua）是
-    -- 裸 send，不带结尾换行 —— 用 "*a" 读到 EOF 才稳，按行收会误判成 closed。
-    local data, rerr = s:receive("*a")
+    -- 两种服务端行为都得认，不能只用 receive("*a") 读 EOF：
+    --   desktop-automation  应答不带换行，但**回完就 close** → EOF 才是句号
+    --   reader-automation   应答带 "\n"，但**连接复用不关**（rdctl 长连接）
+    -- 用 "*a" 对 reader 必等到超时（曾经 8080 的 /api/reader 全 503 就是这个）。
+    -- 按行收：带换行的立刻返回；不带换行的会在 EOF 时以 nil,"closed",partial
+    -- 的形式把已收字节交出来 —— 两种都拿得到，且都不必等满超时。
+    local line, rerr, partial = s:receive("*l")
     s:close()
-    if not data or data == "" then return nil, "recv: " .. tostring(rerr or "closed") end
-    local line = data:match("^%s*(.-)%s*$")
+    if not line then
+        if partial and partial ~= "" then
+            line = partial
+        else
+            return nil, "recv: " .. tostring(rerr or "closed")
+        end
+    end
+    if line == "" then return nil, "recv: empty" end
+    line = line:match("^%s*(.-)%s*$")
     local ok2, v = pcall(cjson.decode, line)
     if not ok2 or type(v) ~= "table" then
         return nil, "bad json: " .. line:sub(1, 200)
