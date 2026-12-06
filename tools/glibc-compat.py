@@ -138,6 +138,23 @@ def downgrade_verneed(elf):
     return n
 
 
+def rehash_verneed(elf):
+    """把每条 vernaux 的 vna_hash 重算成当前名字的 ELF hash。
+
+    就地改名（GLIBC_2.38 -> GLIBC_2.17）之后**必须**重算：ld.so 是拿 hash 去依赖的
+    .gnu.version_d 里比对，hash 还对 2.38 的值时，2.36 的 libc 里永远找不到，
+    报的却是 `version GLIBC_2.17 not found`（名字新、hash 旧，最容易看糊涂）。
+    """
+    n = 0
+    for e in elf.verneed_entries():
+        cur = struct.unpack_from("<I", elf.b, e["aux"])[0]
+        want = elf_hash(e["name"])
+        if cur != want:
+            struct.pack_into("<I", elf.b, e["aux"], want)
+            n += 1
+    return n
+
+
 def process(src, dst=None, check=False):
     elf = Elf(open(src, "rb").read())
     vmap = elf.verneed()
@@ -153,6 +170,8 @@ def process(src, dst=None, check=False):
         # —— 上一轮就是漏了这步，盒上仍报 version not found。
         if bad and downgrade_verneed(elf):
             print("   .gnu.version_r: GLIBC_2.38 需求 -> GLIBC_2.17")
+        if rehash_verneed(elf):
+            print("   .gnu.version_r: 重算 vna_hash")
         if dst:
             open(dst, "wb").write(elf.b)
         return 0
@@ -175,6 +194,8 @@ def process(src, dst=None, check=False):
         print(f"   {base} -> {newname or base}(不指定版本)")
     if downgrade_verneed(elf):
         print("   .gnu.version_r: GLIBC_2.38 需求 -> GLIBC_2.17")
+    if rehash_verneed(elf):
+        print("   .gnu.version_r: 重算 vna_hash")
     if dst:
         open(dst, "wb").write(elf.b)
         print(f"   写入 {dst}")
