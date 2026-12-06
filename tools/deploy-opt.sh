@@ -119,6 +119,14 @@ desktop/deploy/keybd-pathfix.conf               /etc/systemd/system/keybd.servic
 # 不动 hub）+ 再跑一遍 audio-unmute.sh。脚本不上 udev，只开机 oneshot——
 # 播放中插拔不该被它打断。
 desktop/deploy/usb-audio-reset.service          /etc/systemd/system/usb-audio-reset.service        644
+# lite-serve：开机常驻 agent（0.0.0.0:8765），也持 /root/.local/share/lite-serve/mem.lock
+# ——桌面点 lite 时 TUI 抢不到锁只能 --readonly，靠的就是它。单元以前只在盒上，
+# 换机重装就得凭记忆手写，这里收编：单元 + 放宽说明上限的 drop-in（默认 16000 B
+# 会把 docs/x98h-AGENTS.md 的尾巴切掉）。
+# 注意它跑的是另一棵树 /root/.local/share/lite/tools/serve_up.sh（lite 单独部署，
+# 不在本仓库），缺那个入口时 ensure_units 会跳过，别硬 enable 成 203/EXEC。
+desktop/deploy/lite-serve.service               /etc/systemd/system/lite-serve.service             644
+desktop/deploy/lite-serve-instructions.conf     /etc/systemd/system/lite-serve.service.d/10-instructions.conf 644
 
 # 桌面类别图标 + 微信合成器配置 + CMA 排碎片。三个都是「缺了不会报错、只是
 # 悄悄降级」的东西：图标缺 → 书架全是文字徽章；wechat.conf 缺 → sway 起不来；
@@ -615,7 +623,7 @@ ensure_vim() {
 # 用户桌面掀掉；其余三个守护进程（鼠标/微信检测/分辨率适配）没跑就直接拉起来。
 ensure_units() {
 	units=""
-	for u in desktop vmoused keybd wx-detect display-adapt usb-audio-reset; do
+	for u in desktop vmoused keybd wx-detect display-adapt usb-audio-reset lite-serve; do
 		ssh -n "$HOST" "[ -e /etc/systemd/system/$u.service ]" && units="$units $u"
 	done
 	[ -n "$units" ] || return 0
@@ -633,6 +641,16 @@ ensure_units() {
 	if ! ssh -n "$HOST" "[ -x /opt/player/usb-audio-reset.sh ]"; then
 		units=$(echo " $units " | sed 's/ usb-audio-reset / /' | sed 's/^ *//;s/ *$//')
 		echo "  跳过 usb-audio-reset（盒上缺 /opt/player/usb-audio-reset.sh）"
+		[ -n "$units" ] || { ssh -n "$HOST" "systemctl daemon-reload"; return 0; }
+	fi
+	# lite-serve 跑的是另一棵树（lite 单独部署的 /root/.local/share/lite），
+	# ExecStart 或 LITE_BIN 缺一个就是 203/EXEC 的 failed；而 Restart=always 会
+	# 每 3s 撞一次，比 inactive 更吵。只有入口真在才留在名单里。
+	# 已经在跑时上面那条 daemon-reload + enable 不会碰它 —— 它持 mem.lock 且
+	# 正背着手头这轮会话，绝不能为了「让新配置生效」把它重启掉。
+	if ! ssh -n "$HOST" "[ -x /root/.local/share/lite/tools/serve_up.sh ] && [ -x /root/.local/share/lite/tools/lite ]"; then
+		units=$(echo " $units " | sed 's/ lite-serve / /' | sed 's/^ *//;s/ *$//')
+		echo "  跳过 lite-serve（盒上缺 /root/.local/share/lite/tools/serve_up.sh 或 tools/lite）"
 		[ -n "$units" ] || { ssh -n "$HOST" "systemctl daemon-reload"; return 0; }
 	fi
 	# display-adapt 除了自己的脚本，还要 /usr/local/bin/drm-setmode（改分辨率用，仓库里
