@@ -8,6 +8,8 @@
 -- 摇控器上 fwd/back/fwdmore/backmore/menu 这些语义在 play.sh 里（play.sh key <动作>），
 -- 这里给映射表，逐键直接走 pctl，只有 menu 才 fork 一次 play.sh。
 
+local proc = require("proc")
+
 local M = {
 	name = "player",
 	desc = "v4l2hevc 播放器（/tmp/play.sock）",
@@ -82,11 +84,18 @@ local function pctl(env, cmd)
 	return true, r:gsub("%s+$", "")
 end
 
--- 前台判定：socket 在且 status 有回应
+-- 前台判定：socket 在、status 有回应，**且真的是屏幕上那个**（DRM master）。
+-- 播放器退出后 play.sh 有时还没收干净，socket 仍应答；只按 socket 判前台会让
+-- 遥控继续派给已不在屏上的播放器，桌面按键全失效。debugfs 读不到才退回老逻辑。
 function M.detect(env)
 	local ok, r = pctl(env, "status")
 
-	return ok and r ~= nil, ok and "status ok" or "no reply"
+	if not ok or r == nil then return false, "no reply" end
+
+	local master = proc.is_master("v4l2hevc")
+
+	if master == false then return false, "后台（不是 DRM master）" end
+	return true, "status ok"
 end
 
 function M.run(action, key, env)

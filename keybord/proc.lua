@@ -83,6 +83,77 @@ function M.comm_any(names)
 	return hit
 end
 
+-- 列一个目录下的条目名（不含 . 与 ..）
+local function listdir(path)
+	local out = {}
+	local d = ffi.C.opendir(path)
+
+	if d == nil then return out end
+	while true do
+		local e = ffi.C.readdir(d)
+
+		if e == nil then break end
+		local n = ffi.string(e.d_name)
+
+		if n ~= "." and n ~= ".." then out[#out + 1] = n end
+	end
+	ffi.C.closedir(d)
+	return out
+end
+
+-- —— DRM master 判定：谁真的在屏幕上 ——
+-- socket 通 ≠ 在前台。被 drm_yield 让位、或者干脆忘了收的进程照样 ping 得通，
+-- 于是 keybd 把遥控全派给它，屏幕上那个 app 一点反应都没有
+-- （2026-12-07 现场：遗留 native-reader PID 11166 不在屏上，RIGHT/LEFT 全进它，
+--  桌面文件浏览器不动，日志里还全是 "-> next ok"）。
+-- 权威判据是内核 debugfs 的 clients 表（CONFIG_DRM_DEBUGFS_CLIENTS）：
+--     command tgid dev master a uid magic name id
+--     luajit 12196   0   y    y     0 ...        ← master=y 才是出图的那个
+-- 返回 { [tgid] = command }；debugfs 没挂 / 没这个文件返回 nil（调用方退回老逻辑）。
+local DRI = "/sys/kernel/debug/dri"
+
+function M.drm_masters()
+	local set, seen = {}, false
+
+	for _, d in ipairs(listdir(DRI)) do
+		if d:match("^%d+$") then
+			local s = readfile(DRI .. "/" .. d .. "/clients")
+
+			if s then
+				seen = true
+				for line in s:gmatch("[^\n]+") do
+					-- 表头那一行的第二列是 "tgid" 不是数字，%d+ 天然把它筛掉
+					local _, tgid, _, master = line:match("^%s*(%S+)%s+(%d+)%s+(%d+)%s+(%a)")
+
+					if tgid and master == "y" then set[tonumber(tgid)] = true end
+				end
+			end
+		end
+	end
+	if not seen then return nil end
+	return set
+end
+
+-- cmdline 命中 pat 的进程里，有没有正在当 DRM master 的。
+-- 返回 true / false；debugfs 读不到时返回 nil（= 判不了，别因此把 app 判死）。
+function M.is_master(pat)
+	local set = M.drm_masters()
+
+	if not set then return nil end
+	pat = pat:gsub("%[([^%]]*)%]", "%1")
+
+	local hit = false
+
+	each(function(pid)
+		if set[pid] then
+			local c = readfile("/proc/" .. pid .. "/cmdline")
+
+			if c and c:find(pat, 1, true) then hit = true; return true end
+		end
+	end)
+	return hit
+end
+
 -- cmdline 子串匹配（等价 pgrep -f 'pat'），pat 里的 [x] 写法照旧可用
 function M.cmdline(pat)
 	-- '[n]ative-reader' → 'native-reader'：pgrep 用它躲开自身的写法
