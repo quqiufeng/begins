@@ -4156,7 +4156,15 @@ static void cap_recycle(int idx)
  * 闪出「一半新一半旧」的帧，解出来正是按 16 行宏块带拼出来的横纹，而且只在
  * 片头几秒（解码器带跑、缓冲轮转最快）出现，之后被配速压住就看不见了。
  * 从解码侧 dbg 落盘（OUTYUV）永远是干净的，差别就在这里。
- * HOLDREC=n：把回收延后 n 帧再交回，默认 0（老行为）。8 是环上限。
+ * HOLDREC=n：把回收延后 n 帧再交回，默认 3。8 是环上限。
+ *
+ * 2026-12-08 实测（1080p H.264 Main@L4.0 60fps，rebd-966.mp4）：
+ *   HOLDREC=0（老的默认）→ grab2 干净，grab4/5/6 满屏 16 行宏块带花块，
+ *                          且逐张加重（坏帧一进参考链就一路传染）；
+ *   HOLDREC=3            → grab3..grab6 全干净；
+ *   同一段解码输出 dump 出来与软解逐帧一致 → 坏的不是解码，是上屏。
+ * 6 会因 capbuf 压太多（20 张里压 6 张）偶发跑不满，3 是够用且稳的最小值。
+ * 这就是「GL 还在采样、vdec 已覆写」那个竞态，延迟回收是唯一解。
  */
 static int g_hold_rec;
 static int rec_q[8];
@@ -4166,7 +4174,7 @@ static int HOLDREC(void)
 	static int v = -1;
 
 	if (v < 0)
-		v = getenv("HOLDREC") ? atoi(getenv("HOLDREC")) : 0;
+		v = getenv("HOLDREC") ? atoi(getenv("HOLDREC")) : 3;
 	if (v < 0) v = 0;
 	if (v > (int)(sizeof(rec_q) / sizeof(rec_q[0]))) v = (int)sizeof(rec_q) / sizeof(rec_q[0]);
 	return v;
