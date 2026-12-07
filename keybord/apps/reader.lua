@@ -10,6 +10,8 @@
 --   font+ / font- / font0   改字号（读 state.font_size 再 settings.set）
 --   page3 / chapter2        直接跳页 / 跳章
 
+local proc = require("proc")
+
 local M = {
 	name = "reader",
 	desc = "native-reader 阅读器（socket 自动化）",
@@ -97,6 +99,13 @@ function M.detect(env)
 	local r = env.sock.json_req(M.socket, '{"cmd":"ping"}', 400)
 
 	if not r or r.ok ~= true then return false, "no reply" end
+
+	-- socket 通 ≠ 在屏幕上：被让位（drm_yield）或忘了收的阅读器照样 ping 得通，
+	-- 一旦判它在前台，遥控就全派进去，屏幕上那个 app 毫无反应。
+	-- 只认正在当 DRM master 的那个；debugfs 读不到才退回 ping-only。
+	local master = proc.is_master("native-reader")
+
+	if master == false then return false, "后台（不是 DRM master）" end
 
 	local s = env.sock.json_req(M.socket, '{"cmd":"state"}', 1200)
 	local st = s and (s.state or s)   -- json_req 已平铺，s.state 不一定存在
