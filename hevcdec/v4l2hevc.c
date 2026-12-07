@@ -1979,6 +1979,254 @@ static int g_spawn_mode;	/* 定义见 SPAWN 段，这里要判能不能重连 */
 static int player_starve_recover(void);
 static double t_last_byte;	/* 上一次真读到字节的时刻（0 = 还没开始计时） */
 
+/* ── 码流预读（PREKB，默认 8MB）──────────────────────────────────────
+ * 为什么：4K NAS 实测读码流 2.34ms/帧（帧预算 41.7ms），平均只占 5.6%，
+ * 但那是平均。NAS 抽风一次就是上百毫秒，而 s_fill 是同步 read——字节没
+ * 到，解码和上屏就一起停在那儿，表现为"一会儿一卡"。后台线程提前把字节
+ * 搬进环形缓冲，主循环只在缓冲空时才等，等到的字节直接 memcpy：把不可
+ * 预测的网络延迟换成有界的内存等待。
+ *
+ * 边界：
+ *   PREKB=0  完全关掉，s_fill 走原来的 poll+read（A/B 用）；
+ *   缓冲写满 → 线程阻塞 → ffmpeg 写管道阻塞 → 供流停在水位上，
+ *   不会无限制吃内存（默认 8MB ≈ 4K 60Mbps 的 1s）。
+ *   只吃普通内存，不碰 CMA / 不碰 vdec 会话——和"4K 缓冲张数"无关。
+ *
+ * 唯一的坑：tx_flush_pipe() 自己 read(s_fd) 排空管道，会跟线程抢字节。
+ * 那边进出各做一次 pf_close/pf_start（见函数内注释）。
+ */
+#ifndef PF_CHUNK
+#define PF_CHUNK (256u << 10)	/* 线程单次最多搬多少：大块少 syscall */
+#endif
+#ifndef PF_WAIT_MS
+#define PF_WAIT_MS 100		/* 消费者一次最多等多久（留看门狗落脚点） */
+#endif
+static unsigned char *pf_ring;
+static size_t pf_cap, pf_mask, pf_head, pf_tail;	/* head-tail = 已有字节 */
+static pthread_mutex_t pf_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pf_rd_cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t pf_wr_cv = PTHREAD_COND_INITIALIZER;
+static pthread_t pf_th;
+static int pf_fd = -1, pf_on, pf_stop, pf_eof, pf_err;
+static double pf_wait_max, pf_rd_tot;	/* 最长一次等字节 / 线程 read 总耗时 */
+static int pf_wait_n, pf_wait_slow;	/* 等字节次数 / 其中 >20ms 的次数 */
+
+static void *pf_thread(void *arg)
+{
+	(void)arg;
+	for (;;) {
+		size_t room, off, nb;
+		ssize_t r;
+		struct pollfd sp;
+		int pn;
+
+		pthread_mutex_lock(&pf_mtx);
+		while (!pf_stop && pf_cap - (pf_head - pf_tail) == 0)
+			pthread_cond_wait(&pf_wr_cv, &pf_mtx);
+		if (pf_stop) {
+			pthread_mutex_unlock(&pf_mtx);
+			break;
+		}
+		room = pf_cap - (pf_head - pf_tail);
+		off = pf_head & pf_mask;
+		pthread_mutex_unlock(&pf_mtx);
+
+		if (room > PF_CHUNK)
+			room = PF_CHUNK;
+		if (room > pf_cap - off)	/* 环尾：先填到末尾，下一次填头 */
+			room = pf_cap - off;
+		sp.fd = pf_fd;
+		sp.events = POLLIN;
+		sp.revents = 0;
+		/* 100ms 一片而不是死等：pf_close() 只 signal 唤不醒阻塞在
+		 * read/poll 里的线程，用 poll 上限兜住退出延迟。
+		 */
+		pn = poll(&sp, 1, PF_WAIT_MS);
+		if (pn < 0) {
+			if (errno == EINTR)
+				continue;
+			pthread_mutex_lock(&pf_mtx);
+			pf_err = errno;
+			pthread_cond_broadcast(&pf_rd_cv);
+			pthread_mutex_unlock(&pf_mtx);
+			break;
+		}
+		if (pn == 0)
+			continue;
+		{
+			double t0 = now_s();
+
+			r = read(pf_fd, pf_ring + off, room);
+			pf_rd_tot += now_s() - t0;
+		}
+		if (r == 0) {
+			pthread_mutex_lock(&pf_mtx);
+			pf_eof = 1;
+			pthread_cond_broadcast(&pf_rd_cv);
+			pthread_mutex_unlock(&pf_mtx);
+			break;
+		}
+		if (r < 0) {
+			if (errno == EINTR || errno == EAGAIN)
+				continue;
+			pthread_mutex_lock(&pf_mtx);
+			pf_err = errno;
+			pthread_cond_broadcast(&pf_rd_cv);
+			pthread_mutex_unlock(&pf_mtx);
+			break;
+		}
+		pthread_mutex_lock(&pf_mtx);
+		pf_head += (size_t)r;
+		pthread_cond_broadcast(&pf_rd_cv);
+		pthread_mutex_unlock(&pf_mtx);
+	}
+	return NULL;
+}
+
+/* 起预读。fd<0 或 PREKB=0 时什么都不做，s_fill 自动走老路。 */
+static void pf_start(int fd)
+{
+	const char *e = getenv("PREKB");
+	size_t cap, p;
+	long kb;
+
+	pf_on = 0;
+	if (fd < 0)
+		return;
+	kb = e ? atol(e) : 8192;
+	if (kb <= 0)
+		return;
+	cap = (size_t)kb << 10;
+	for (p = 1; p < cap; p <<= 1)
+		;
+	cap = p;		/* 掩码要求 2 的幂 */
+	if (!pf_ring) {
+		pf_ring = malloc(cap);
+
+		if (!pf_ring) {
+			printf("PREFETCH: 内存不足，退回同步读\n");
+			return;
+		}
+	} else if (cap > pf_cap) {
+		unsigned char *nr = realloc(pf_ring, cap);
+
+		if (!nr) {
+			printf("PREFETCH: 扩不了，按旧尺寸继续\n");
+			cap = pf_cap;
+		} else {
+			pf_ring = nr;
+		}
+	}
+	pf_cap = cap;
+	pf_mask = cap - 1;
+	pf_head = pf_tail = 0;
+	pf_stop = pf_eof = pf_err = 0;
+	pf_wait_max = pf_rd_tot = 0.0;
+	pf_wait_n = pf_wait_slow = 0;
+	pf_fd = fd;
+	if (pthread_create(&pf_th, NULL, pf_thread, NULL)) {
+		printf("PREFETCH: 线程起不来，退回同步读\n");
+		pf_fd = -1;
+		return;
+	}
+	pf_on = 1;
+	printf("PREFETCH: 预读 %.1f MB（后台线程，read 不再压在上屏前）\n",
+	       cap / 1048576.0);
+	fflush(stdout);
+}
+
+/* 收预读：线程立刻停、缓冲里的字节全部作废（调用方要么换流要么排空管道）。 */
+static void pf_close(void)
+{
+	if (!pf_on)
+		return;
+	pthread_mutex_lock(&pf_mtx);
+	pf_stop = 1;
+	pthread_cond_broadcast(&pf_wr_cv);
+	pthread_cond_broadcast(&pf_rd_cv);
+	pthread_mutex_unlock(&pf_mtx);
+	pthread_join(pf_th, NULL);
+	pf_on = 0;
+	pf_fd = -1;
+	pf_head = pf_tail = 0;
+	/* 平时安静，只在"真等过"或 PREFDBG=1 时说话：这条数字就是预读
+	 * 到底有没有用的判据（最长等待 = 老路径会卡住主循环的时长）。
+	 */
+	if (getenv("PREFDBG") || pf_wait_max >= 40.0)
+		printf("PREFETCH: 等字节 %d 次，最长 %.0fms，>20ms %d 次"
+		       "（线程 read 共 %.2fs）\n",
+		       pf_wait_n, pf_wait_max, pf_wait_slow, pf_rd_tot);
+}
+
+/* 等缓冲里有字节：1=有（*got 给字节数），0=超时（调用方跑看门狗），-1=EOF/错 */
+static int pf_wait(size_t *got)
+{
+	struct timespec ts;
+	double t0 = now_s();
+	int rc = 0;
+
+	pthread_mutex_lock(&pf_mtx);
+	for (;;) {
+		size_t used = pf_head - pf_tail;
+
+		if (used) {
+			*got = used;
+			rc = 1;
+			break;
+		}
+		if (pf_eof || pf_err || pf_stop) {
+			rc = -1;
+			break;
+		}
+		clock_gettime(CLOCK_REALTIME, &ts);
+		ts.tv_nsec += PF_WAIT_MS * 1000000L;
+		if (ts.tv_nsec >= 1000000000L) {
+			ts.tv_sec++;
+			ts.tv_nsec -= 1000000000L;
+		}
+		if (pthread_cond_timedwait(&pf_rd_cv, &pf_mtx, &ts) == ETIMEDOUT)
+			break;		/* 0：这段时间一个字节都没来 */
+	}
+	pthread_mutex_unlock(&pf_mtx);
+	{
+		double d = (now_s() - t0) * 1000.0;
+
+		if (rc == 1) {
+			pf_wait_n++;
+			pf_wait_max = d > pf_wait_max ? d : pf_wait_max;
+			if (d > 20.0)
+				pf_wait_slow++;
+		}
+	}
+	return rc;
+}
+
+/* 从环形缓冲取走至多 want 字节 */
+static size_t pf_pop(void *dst, size_t want)
+{
+	size_t used, n, off, first;
+	unsigned char *d = dst;
+
+	pthread_mutex_lock(&pf_mtx);
+	used = pf_head - pf_tail;
+	n = used < want ? used : want;
+	if (!n) {
+		pthread_mutex_unlock(&pf_mtx);
+		return 0;
+	}
+	off = pf_tail & pf_mask;
+	first = pf_cap - off;
+	if (first > n)
+		first = n;
+	memcpy(d, pf_ring + off, first);
+	if (n > first)
+		memcpy(d + first, pf_ring, n - first);
+	pf_tail += n;
+	pthread_cond_signal(&pf_wr_cv);
+	pthread_mutex_unlock(&pf_mtx);
+	return n;
+}
+
 static void s_fill(size_t want)
 {
 	if (s_eof)
@@ -1999,6 +2247,43 @@ static void s_fill(size_t want)
 	}
 	for (;;) {
 		double tf = now_s();
+
+		/* 预读开着：字节由后台线程搬进环形缓冲，这里只等 + memcpy。
+		 * 等待仍是 100ms 一片，所以下面那套看门狗（串流挂死自愈 /
+		 * seek 打断 / quit）落脚点一个不少，只是"读"挪出了关键路径。
+		 */
+		if (pf_on) {
+			size_t room = s_cap - s_len, got = 0, n;
+			int w;
+
+			if (room > (CHUNK_RD))
+				room = (CHUNK_RD);
+			w = pf_wait(&got);
+			if (w == 0) {		/* 100ms 没字节：跑一遍看门狗 */
+				if (g_reinit)
+					return;
+				if (pctl_want_exit()) {
+					g_reinit = 1;
+					return;
+				}
+				if (t_last_byte > 0.0 &&
+				    player_starve_recover())
+					return;
+				continue;
+			}
+			if (w < 0) {		/* EOF 或读错 */
+				if (pf_err)
+					die("read stream");
+				s_eof = 1;
+				return;
+			}
+			n = pf_pop(s_buf + s_len, room);
+			if (!n)
+				continue;
+			s_len += n;
+			t_last_byte = now_s();
+			return;
+		}
 		{	/* 供流卡住诊断：每 100 次空转（10s）打一次缓冲水位 */
 			static int guard;
 			static const char *dbg;
@@ -3626,6 +3911,7 @@ static int spawn_reseek(double ss)
 	 * 之前还能往 fifo 里塞满一管（64 KB ≈ 170 ms 的老片）。杀完再排空，
 	 * 新位置才不会以"上一段的声音"开头。 */
 	audio_reseek();
+	pf_close();	/* 线程还拿着旧管道，不先收掉会读到旧片尾巴 */
 	if (s_fd >= 0) {
 		close(s_fd);
 		s_fd = -1;
@@ -3634,6 +3920,7 @@ static int spawn_reseek(double ss)
 	if (fd < 0)
 		return -1;
 	s_fd = fd;
+	pf_start(fd);	/* 新管道接上预读：下面 s_fill(1MB) 直接吃缓冲 */
 	s_len = s_pos = s_au_start = 0;
 	h264fix_reset();		/* 新位置可能是另一段码流/另一套 PPS */
 	g_seed_dup = SEEDDUP();		/* 新会话第一帧喂两遍（见 g_seed_dup） */
@@ -4337,6 +4624,12 @@ static const char *tx_why_name(int why)
  */
 static void tx_flush_pipe(void)
 {
+	/* 预读线程正拿着 s_fd 在读，它和这里的排空会抢字节（谁先读到算谁的），
+	 * 所以先收线程、缓冲里那些字节一并作废，排空完再按同一个 fd 重启。
+	 */
+	int pfd = s_fd;
+
+	pf_close();
 	if (s_fd >= 0) {
 		int fl = fcntl(s_fd, F_GETFL);
 
@@ -4360,6 +4653,7 @@ static void tx_flush_pipe(void)
 	s_release = 0;
 	s_au_rap = 0;
 	s_au_rasl = 0;
+	pf_start(pfd);
 }
 
 /* 失败注入（§3.2.6）：REBUILD_FAIL=STEP:ERRNO，STEP∈{S_FMT,REQBUFS,
@@ -5305,6 +5599,7 @@ int main(int argc, char **argv)
 		if (sf < 0) die("open stream");
 	}
 	s_fd = sf;
+	pf_start(sf);		/* 码流一接上就后台预读，下面 s_fill 吃缓冲 */
 	t_last_byte = now_s();	/* 饿死计时从接上码流开始算 */
 	/* 先接上声音 fifo 再去预读码流：ffmpeg 那边是顺序写多路输出的，
 	 * 没人读 PCM 就会卡在写 fifo 上，连视频一起停。
@@ -6520,6 +6815,11 @@ no_stall:;
 			       rs.draw_ms_sum / (rs.shown ? rs.shown : 1),
 			       rs.draw_ms_max, rs.swap_ms_sum);
 	}
+	/* 收预读线程并把它的账一起结算：quit 是直接退出进程，不经过
+	 * tx_flush_pipe/pf_close，"最长等了多久"这条就永远不打——而它正是
+	 * 判断预读有没有用的唯一指标（老路径上这段等待就卡在主循环里）。
+	 */
+	pf_close();
 	{
 		/* 纯解码吞吐：只看首帧到末帧，排除启动、收尾(tail)和写盘 */
 		double active = t_last_rx - t_first_rx;
