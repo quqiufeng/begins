@@ -1070,7 +1070,37 @@ static int dma_heap_alloc(size_t len)
 	return (int)da.fd;
 }
 
-static int cap_setup(void)
+/* CmaFree（kB）。读不到返回 0 表示"不知道"，调用方沿用老行为。 */
+static unsigned long cma_free_kb(void)
+{
+	char buf[1024];
+	FILE *f = fopen("/proc/meminfo", "r");
+	unsigned long kb = 0;
+
+	if (!f)
+		return 0;
+	while (fgets(buf, sizeof buf, f)) {
+		if (sscanf(buf, "CmaFree: %lu kB", &kb) == 1)
+			break;
+	}
+	fclose(f);
+	return kb;
+}
+
+/* 这张 capture buffer 大概占多少 CMA。实测 3840x1600 一张 12324864 字节，
+ * 1920x1088 一张 3133440（= w*h*1.5）；按 2.2 倍估是为了**宁少不多**：
+ * 估小了只会少要几张，估大了就又会撞 ENOMEM —— 而 ENOMEM 会把已经分配
+ * 出去的那几张留在驱动里再也收不回来（实测一次 seek 漏 185 MB，漏三次
+ * CMA 见底，桌面连 scanout 都分不出来，屏幕上就是"快进卡死"）。
+ */
+static unsigned long cap_est_bytes(unsigned w, unsigned h)
+{
+	if (!w || !h)
+		return 12u << 20;	/* 没给分辨率就按 4K 一张估 */
+	return (unsigned long)w * h * 22 / 10 + (64u << 10);
+}
+
+static int cap_setup(unsigned w, unsigned h)
 {
 	struct v4l2_requestbuffers rb = {0};
 	unsigned i;
@@ -1089,10 +1119,67 @@ static int cap_setup(void)
 					 : V4L2_MEMORY_MMAP;
 	rb.type = CAP_T;
 	rb.memory = cap_memory;
-	rb.count = want;
-	if (xioctl(fd, VIDIOC_REQBUFS, &rb) < 0) {
-		printf("REQBUFS cap 失败: %s\n", strerror(errno));
-		return -errno;
+	/* CMA 紧张时会话直接开不出来。4K（3840x1600 双平面）一张 capture
+	 * buffer 9.2 MB，20 张就是 185 MB **连续** CMA —— 快进 seek 要重开
+	 * 会话，这时上一段播放已经让 CMA 碎片化/被占，REQBUFS 返回 ENOMEM。
+	 * 老代码把错误原样抛给重建事务，事务拿同样的 20 张重试 12 次、耗掉
+	 * 3 秒预算后 FATAL 退出：屏幕一黑，就是"快进卡死"。
+	 * 这里就地降档：少几张仍能出帧，开不出流才真没救。
+	 */
+	{
+		unsigned floor = getenv("CAPBUFMIN")
+					 ? (unsigned)atoi(getenv("CAPBUFMIN"))
+					 : 6;
+
+		if (floor < 2)
+			floor = 2;
+		/* 开局先按 CmaFree 算能开几张：只要不撞 ENOMEM，驱动就不会把
+		 * 分到一半的 buffer 留在自己手里（CAPRESERVE 单位 MB，默认 96，
+		 * 留给桌面 scanout / GL 纹理）。
+		 */
+		{
+			unsigned long freekb = cma_free_kb();
+			unsigned long reserve = getenv("CAPRESERVE")
+						? (unsigned long)atoi(getenv("CAPRESERVE"))
+						: 96;
+			unsigned long est = cap_est_bytes(w, h) >> 10;
+			unsigned long n;
+
+			if (freekb && est) {
+				unsigned long budget = freekb >
+					reserve * 1024 ? freekb - reserve * 1024 : 0;
+
+				n = budget / est;
+				if (n < floor)
+					n = floor;
+				if (n < want) {
+					printf("CAPBUF: CMA 剩 %lu MB，约 %lu MB/张"
+					       " → 要 %lu 张（原 %u）\n",
+					       freekb / 1024, est / 1024, n, want);
+					fflush(stdout);
+					want = (unsigned)n;
+				}
+			}
+		}
+		for (;;) {
+			rb.count = want;
+			if (xioctl(fd, VIDIOC_REQBUFS, &rb) == 0)
+				break;
+			if (errno != ENOMEM || want <= floor) {
+				printf("REQBUFS cap 失败: %s (count=%u)\n",
+				       strerror(errno), want);
+				return -errno;
+			}
+			{
+				unsigned next = want > 12 ? 12
+					     : (want > 8 ? 8 : floor);
+
+				printf("REQBUFS cap ENOMEM(count=%u)，降档到 %u 重试\n",
+				       want, next);
+				fflush(stdout);
+				want = next;
+			}
+		}
 	}
 	/* DMABUF 模式必须按驱动返回的数量**全部** QBUF：meson vdec 会把
 	 * count 抬到 16，只喂一部分时它不报错、STREAMON 也返回 0，但永远
@@ -3995,7 +4082,7 @@ static int vdec_open(unsigned w, unsigned h)
 	probe_planes();
 	r = out_fmt_setup(w, h);
 	if (!r) r = s_fmt_cap(w, h);
-	if (!r) r = cap_setup();
+	if (!r) r = cap_setup(w, h);
 	if (!r) r = out_setup();
 	/* SOURCE_CHANGE 只是"分辨率变了主动叫我"的加速通道，不是开流前提：
 	 * cedrus 的 subscribe_event 是 v4l2_ctrl_subscribe_event，只认 control
@@ -4035,6 +4122,22 @@ static int vdec_close(int hard_reset)
 		return 0;
 
 	stop_stream();
+	/* STREAMOFF 之后固件那边的 abort 是在 workqueue 里异步走的，还在拿
+	 * 着这组 capture buffer 的地址。这时候立刻拆队列 → dma_free_coherent
+	 * 在"buffer 仍被 VPU 引用"的状态下跑，驱动那条释放路径就整组放弃：
+	 * 一整个 4K 会话（20 张 × 12.3 MB ≈ 250 MB）挂在 vmallocinfo 里，
+	 * 进程退出也不还。实测连做三次 seek 就把它漏光，之后 REQBUFS 一律
+	 * ENOMEM（哪怕 CmaFree 还有 650 MB）——屏幕黑掉，就是"快进卡死"。
+	 * 这里在拆队列**之前**留一段静止期，让 abort 打完再放内存。
+	 * VDEQUIESCE 单位 ms，0 = 老行为。
+	 */
+	{
+		const char *e = getenv("VDEQUIESCE");
+		int ms = e ? atoi(e) : 150;
+
+		if (ms > 0)
+			usleep((useconds_t)ms * 1000);
+	}
 	/* 顺序要紧：先让 Renderer 交回/丢弃旧帧，再关它们引用的 dmabuf，
 	 * 最后才拆队列。反过来会把还在用的 dmabuf fd 关在纹理下面。
 	 */
@@ -4054,7 +4157,22 @@ static int vdec_close(int hard_reset)
 		if (vdec_hard_reset() < 0)
 			r = -1;
 	} else {
-		usleep(80000);
+		/* 原来只等 80 ms。4K 会话一次要 20 张 capture buffer（约
+		 * 185 MB CMA），close 之后驱动是在 workqueue 里异步打
+		 * "Aborting decoding session!" 并把整组队列的 CMA 还回去；
+		 * 80 ms 常常不够，seek 紧跟着 open 会开在还没收尾的旧状态上，
+		 * 旧会话那组 buffer 就再也没人还 —— 连 seek 几次 CMA 见底，
+		 * 桌面连 scanout 都分配不出来（实测 741 MB 悬着）。
+		 * VDECSETTLE 单位 ms，留着做 A/B（0 = 老行为）。
+		 */
+		{
+			const char *e = getenv("VDECSETTLE");
+			int ms = e ? atoi(e) : 250;
+
+			if (ms < 0)
+				ms = 0;
+			usleep((useconds_t)ms * 1000);
+		}
 	}
 	printf("VDEC: 会话 #%d 已关闭%s\n", g_sess, hard_reset ? "（硬复位）" : "");
 	return r;
@@ -4076,7 +4194,7 @@ static int vdec_resize(unsigned w, unsigned h)
 	g_w = w;
 	g_h = h;
 	r = s_fmt_cap(w, h);
-	if (!r) r = cap_setup();
+	if (!r) r = cap_setup(w, h);
 	if (!r) r = out_setup();
 	if (!r) r = start_stream();
 	if (r) {
@@ -4091,6 +4209,102 @@ static int vdec_resize(unsigned w, unsigned h)
 	capw = g_w;
 	caph = g_h;
 	printf("RESIZE: %ux%u 会话 #%d 已重建\n", capw, caph, g_sess);
+	return 0;
+}
+
+/* ---- 不拆会话的地点换流（seek 快路）----
+ *
+ * 与 vdec_close/vdec_open 的唯一区别：**不 close(fd)、不 REQBUFS(0)**。
+ * 漏 CMA 的路径只有一条（见 vdec_close 顶上那段）：STREAMOFF 之后固件在
+ * workqueue 里异步 abort，仍持有整组 capture buffer 的地址，这时候去
+ * REQBUFS(0)/close 会让 dma_free_coherent 在"buffer 仍被引用"的状态下跑，
+ * 驱动那条释放路径整组放弃 —— 一次 4K seek 漏约 250 MB，连做几次就 ENOMEM。
+ * 这里一张 buffer 都不释放：只 STREAMOFF → 整组重排 → STREAMON，
+ * 内存原地不动，固件按新码流从头再解一遍（SPS+IDR 由 spawn_reseek 后的
+ * 新管道送进来）。
+ *
+ * 返回 0=已在新位置接着解；-1=做不到（没会话/分辨率变了/队列回不来），
+ * 调用方回落 tx_run() 走整会话重建。INPLACE=0 强制走老路，留着做 A/B。
+ */
+static int vdec_reseek_inplace(unsigned w, unsigned h)
+{
+	int i, r;
+
+	if (getenv("INPLACE") && atoi(getenv("INPLACE")) == 0)
+		return -1;
+	if (fd < 0 || !cap_count || n_out <= 0) {
+		printf("SEEK-INPLACE: 没有可用会话（fd=%d cap=%u out=%d），走整重建\n",
+		       fd, cap_count, n_out);
+		return -1;
+	}
+	/* 分辨率变了就得 S_FMT + 换整套 capture buffer，那是 vdec_resize 的活 */
+	if (capw && caph && (w != capw || h != caph)) {
+		printf("SEEK-INPLACE: %ux%u→%ux%u 分辨率变了，走整重建\n",
+		       capw, caph, w, h);
+		return -1;
+	}
+
+	/* 1) Renderer 手里属于旧码流的帧全部作废：不 munmap、不 close dmabuf */
+	retire_capture_frames();
+	/* 2) 停两条队列。STREAMOFF 把在飞的 buffer 全退回用户态，驱动侧
+	 *    cur_sess 也回到未启动，但**一个字节都没释放**。 */
+	stop_stream();
+	/* 3) 等固件把 abort 走完（语义同 VDEQUIESCE）：它还在 workqueue 里
+	 *    引用这组地址。我们什么都不释放，所以这里只是别在新流刚开时
+	 *    跟它抢同一组 buffer。 */
+	{
+		int ms = env_i("VDEQUIESCE", 150);
+
+		if (ms > 0)
+			usleep((useconds_t)ms * 1000);
+	}
+	/* 4) capture 整组重排（DMABUF 每次都要重报 fd 与长度，见 cap_recycle） */
+	for (i = 0; i < (int)cap_count; i++) {
+		struct vbuf vb;
+		int p, np = g_mp ? (int)g_cap_planes : 1;
+
+		cap_busy[i] = 0;
+		vb_prep(&vb, CAP_T, cap_memory, (unsigned)i);
+		if (cap_memory == V4L2_MEMORY_DMABUF)
+			for (p = 0; p < np; p++) {
+				vb_set_fd(&vb, p, capbuf[i].dmabuf[p]);
+				vb_set_len(&vb, p, g_mp ? capbuf[i].len[p]
+							: capbuf[i].len[0]);
+			}
+		if (xioctl(fd, VIDIOC_QBUF, &vb.b) < 0) {
+			printf("SEEK-INPLACE: QBUF cap[%d] 失败: %s，走整重建\n",
+			       i, strerror(errno));
+			return -1;
+		}
+	}
+	/* 5) output 空闲表重建：STREAMOFF 已把在飞的码流 buffer 全退回来 */
+	out_nfree = 0;
+	for (i = 0; i < (int)n_out; i++)
+		out_free[out_nfree++] = i;
+	/* 6) 只开码流侧；CAPTURE 由主循环在第一批 AU 之后开（同 start_stream） */
+	r = start_stream();
+	if (r) {
+		printf("SEEK-INPLACE: STREAMON 失败 (%s)，走整重建\n", strerror(-r));
+		return -1;
+	}
+	/* 7) 门控/计数器归位：等价 tx_commit，只是不占事务代数。
+	 *    g_sess 仍然是"提交计数"，只有整会话重建才 ++，这样
+	 *    "成功率 = g_sess 增量 / g_tx_attempt" 的口径不被这条快路污染。
+	 */
+	rap_enter(RAP_WAIT, "seek-inplace");
+	g_rap_degraded = 0;
+	g_rap_rasl_over = 0;
+	g_reinit = 0;
+	g_req_lvl = 0;
+	g_req_why = 0;
+	{
+		static unsigned ninp;
+
+		printf("SEEK-INPLACE: 会话 #%d 内换流 v%u（%ux%u，cap=%u out=%u，"
+		       "未 close/未 REQBUFS）\n",
+		       g_sess, ++ninp, capw, caph, cap_count, n_out);
+	}
+	fflush(stdout);
 	return 0;
 }
 
@@ -5432,7 +5646,11 @@ int main(int argc, char **argv)
 					fflush(stdout);
 					return 3;
 				}
-				rr = tx_run(0);
+				/* seek 快路：原 fd 上换流（不 close、不 REQBUFS(0)），
+				 * 这是"4K 快进漏 CMA 卡死"的根治点。做不到（分辨率
+				 * 变了/队列回不来/INPLACE=0）才回落整会话重建。
+				 */
+				rr = vdec_reseek_inplace(g_w, g_h) ? tx_run(0) : 0;
 			} else
 				rr = tx_run(1);
 			if (rr == -2) {
