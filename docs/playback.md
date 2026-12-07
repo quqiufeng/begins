@@ -740,3 +740,46 @@ E01 只吃 E01 的、E02 只吃 E02 的；没有 sidecar 的片源仍然无字�
 播放器都是 `aa655aa61457a445b83f94f05a0bbc31`，`/root/v4l2hevc-aarch64`
 是软链。以后 `tools/deploy-opt.sh --host root@192.168.1.121|123` 一条命令
 把壳和本体一起对齐。
+
+### 9) 抓「播放中」的真实画面帧：`grabplane`（2026-12-08 实测，125）
+
+判断花屏/灰屏/分辨率不对时，**不能靠日志、不能靠 `/api/box` 报的窗口尺寸**（那是上一次
+commit 的残留），只能读当前扫描出的 DRM plane 原始像素。盒上没有 xwd/import，也没有
+能编 PNG 的 ffmpeg，唯一路径是 `/opt/drm/grabplane-aarch64`（纯 C，`GETFB` +
+`PRIME_HANDLE_TO_FD`，**不需要 DRM master**，所以能在播放器占屏时抓）。
+
+```sh
+# 1) 用 play.sh 起播（它负责 qdisc/音频/清场），等 8s 出帧
+ssh 125 'set -a; . /root/.env 2>/dev/null; set +a
+  nohup /opt/player/play.sh "nas:/av/新妻优香/4k2.com@rebd-966.mp4" >/tmp/g.out 2>&1 &
+  sleep 8'
+
+# 2) 几何一律取 grabplane 自报的，别写死
+out=$(/opt/drm/grabplane-aarch64 2>&1)        # crtc=46 fb=52 1920x1080@30 / 已存 /tmp/plane.raw
+geo=$(echo "$out" | awk '/^fb /{print $2; exit}')
+w=${geo%x*}; h=${geo#*x}
+
+# 3) raw → PNG（-s 必须等于 geo，否则 "Invalid buffer size"）
+ffmpeg -v error -f rawvideo -pix_fmt bgra -s ${w}x${h} -i /tmp/plane.raw -frames:v 1 -y /tmp/shot.png
+```
+
+**四个必须知道的点**：
+
+- **播放中 ≠ 桌面分辨率**。实测该片：播放中 crtc 是 `1920x1080@30`（屏 2560x1440 被切到片源
+  分辨率，帧率跟 29.97fps 走），播放一退出立刻回 `2560x1440@60`。**`sleep 20` 再抓通常已经
+  抓到桌面**，看到的就是「桌面截图冒充播放画面」，会据此误判「分辨率不对」。间隔 3s 连抓 4 张。
+- **grabplane 落的 PNG 是 rgba 且 alpha=0**。直接看图 → 按全透明叠白底 → 显示成纯白，
+  误判黑屏/白屏。看之前必须 `-vf "format=rgb24,scale=960:-1"` 丢掉 alpha：
+  `ffmpeg -i shot.png -vf "format=rgb24,scale=960:-1" -y view.png`。
+  量平均色可判定有没有内容：`ffmpeg -i x.png -vf scale=1:1 -f rawvideo -pix_fmt rgb24 - | od -An -tu1`
+  （纯白给 `255 255 255`；实抓该片给 157/151/151、152/114/105）。
+- **杀进程别用 `pkill`**：盒上进程名是 `v4l2hevc-aarch64`（>15 字符，`pkill -x` 零匹配），
+  `pkill -f v4l2hevc` 会连带杀掉自己的 ssh。
+  `pid=$(ps -eo pid,cmd | awk '/[v]4l2hevc-aarch64 -/{print $1}'); kill $pid`
+- **调试开关名**：h264fix 的调用点在 `v4l2hevc.c`，开关是 **`H264FIXDBG`**（打印每个 AU 的
+  len / 改了几个 slice 头）；`FXDBG` 只在 `h264fix.c` 内部（FXCNT/FXARG）生效。
+  日志里没有 FXCNT **不等于** h264fix 没被调用 —— 之前就因这个错判过一次。
+
+该方法一次抓到的事实（`av/新妻优香/4k2.com@rebd-966.mp4`，1080p H.264）：画面有内容但带
+**散点黑色花块**，与 `6bf5bcd` 描述的「屏上散点花块」同型 —— 即在 `H264FIXDBG` 下做
+`H264FIX=0` A/B 才能定责，不要拿日志猜。
