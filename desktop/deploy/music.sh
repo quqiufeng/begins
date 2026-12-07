@@ -155,6 +155,9 @@ fi
 # mpv 偶发段错误（vo/panfrost）时自动重启，别让音乐直接断在那里；
 # 正常退出（桌面 IPC quit / 歌单放完 loop）退出码 0，不进重启分支。
 tries=0
+# 起 mpv 前确认本轮开机 USB DAC 真的放过电（详见 audio-ensure.sh 注释）。
+# 只做一次：mpv 崩溃重启的循环里不必再复检。
+[ -x /opt/player/audio-ensure.sh ] && /opt/player/audio-ensure.sh
 while :; do
 raise_usb_vol
 mpv --no-config --vo=gpu --gpu-context=drm $MODE_ARG $GPU_FLAGS --fs --osc=no \
