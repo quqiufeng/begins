@@ -29,6 +29,8 @@ VIDPID=${VIDPID:-262a:0001}
 PORTFILE=${PORTFILE:-/run/usb-audio-port}
 UNMUTE=${UNMUTE:-/opt/player/audio-unmute.sh}
 STAMP=${STAMP:-/run/usb-audio-guard.stamp}
+# VBUS 放电时间：模拟级复位靠它，2 秒只重启数据链路（详见 usb-audio-reset.sh 注释）
+POWEROFF_SECS=${POWEROFF_SECS:-12}
 
 say() { logger -t usb-audio-guard "$*" 2>/dev/null; echo "usb-audio-guard: $*" >&2; }
 
@@ -80,16 +82,33 @@ replug() {
 	[ -e "$_pd/disable" ] || return 1
 	say "断电重枚举 ${_pd##*/}"
 	echo 1 >"$_pd/disable" 2>/dev/null || { say "写 $_pd/disable=1 失败"; return 1; }
-	sleep 2
+	sleep "$POWEROFF_SECS"
 	echo 0 >"$_pd/disable" 2>/dev/null || { say "写 $_pd/disable=0 失败"; return 1; }
 	_i=0
 	while [ "$_i" -lt 20 ]; do
-		[ -n "$(cards)" ] && return 0
+		if [ -n "$(cards)" ]; then
+			# 刚做过一次真放电：把"本轮已复位"标记补上，否则 audio-ensure.sh
+			# 起播时还会再白等一轮 12 秒放电。
+			_c=$(cards); _c=${_c%% *}
+			printf '%s:%s\n' "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" \
+				"$(cat "/proc/asound/card$_c/id" 2>/dev/null)" \
+				>"${RESET_STAMP:-/run/usb-audio-reset.stamp}" 2>/dev/null
+			return 0
+		fi
 		sleep 0.5
 		_i=$((_i + 1))
 	done
 	return 1
 }
+
+# 复位脚本正在故意断电（最多 POWEROFF_SECS+枚举）时别插手，否则两边抢端口。
+# 锁是 /run 下的，重启自然没了；超过 90 秒的锁当陈货忽略，免得挡住 guard。
+_busy=/run/usb-audio-busy
+if [ -e "$_busy" ]; then
+	_age=$(( $(date +%s) - $(stat -c %Y "$_busy" 2>/dev/null || echo 0) ))
+	if [ "$_age" -lt 90 ]; then say "复位中（锁 ${_age}s），跳过"; exit 0; fi
+	rm -f "$_busy"
+fi
 
 pin_power
 _cur=$(cards)
