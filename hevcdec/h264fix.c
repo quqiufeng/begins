@@ -470,6 +470,77 @@ static void fx_escape(struct fxout *w, const unsigned char *rb, size_t n)
 
 static unsigned char *g_rb;		/* 解出来的 RBSP（全程复用） */
 
+/* 一遍「只统计不改」的预扫：数这个 AU 里有多少个 slice、其中判定
+ * disable_deblocking_filter_idc==1 的（且 ue 码长 3）有几个。
+ *
+ * 为什么必须先整帧统计再决定改不改：H.264 要求同一图像内所有 slice 的
+ * disable_deblocking_filter_idc 一致，驱动/固件按首个 slice 建去块参数。
+ * 这里只要有一部分 slice 判成 1、另一部分判成别的（典型是解析错位），
+ * 改完就是"半帧开去块、半帧关去块" —— 屏上散点花块 + 画面晃动。
+ * 2026-12-08 av/新妻优香 1080p Main：一帧 44 个 slice，只有 15 个被判成
+ * idc==1，其余没改 → 就是这种半帧不一致，花屏。
+ * 所以策略改成：整帧全员 idc==1 才动手，否则一个字节都不碰。
+ */
+static void fx_count(const unsigned char *src, size_t n,
+		     unsigned *nsl, unsigned *nidc1)
+{
+	size_t i = 0;
+
+	*nsl = 0;
+	*nidc1 = 0;
+	while (i + 3 <= n) {
+		size_t sc, st, en, k, body, trail, rbn;
+		unsigned type, nri;
+
+		if (!(src[i] == 0 && src[i+1] == 0 && src[i+2] == 1)) {
+			i++;
+			continue;
+		}
+		sc = i;
+		st = sc + 3;
+		en = n;
+		for (k = st; k + 2 < n; k++)
+			if (src[k] == 0 && src[k+1] == 0 && src[k+2] == 1) {
+				en = k;
+				break;
+			}
+		i = en;
+		if (sc + 4 >= en)
+			continue;
+		type = src[st] & 0x1f;
+		nri = (src[st] >> 5) & 3;
+		body = st + 1;
+		trail = en;
+		while (trail > body && src[trail-1] == 0)
+			trail--;
+		if (trail - body > FX_NAL_MAX)
+			continue;
+		if (type == 7) {
+			rbn = fx_unescape(g_rb, FX_RB_CAP, src + body,
+					  trail - body);
+			if (rbn)
+				fx_sps_parse(g_rb, rbn);
+		} else if (type == 8) {
+			rbn = fx_unescape(g_rb, FX_RB_CAP, src + body,
+					  trail - body);
+			if (rbn)
+				fx_pps_parse(g_rb, rbn);
+		} else if (type == 1 || type == 5) {
+			size_t pos = 0;
+			unsigned idc = 0, len = 0;
+
+			rbn = fx_unescape(g_rb, FX_RB_CAP, src + body,
+					  trail - body);
+			if (!rbn)
+				continue;
+			(*nsl)++;
+			if (fx_slice_find(g_rb, rbn, nri, type, &pos, &idc,
+					  &len) && idc == 1 && len == 3)
+				(*nidc1)++;
+		}
+	}
+}
+
 size_t h264fix_au(const unsigned char *src, size_t n,
 		  unsigned char *dst, size_t cap,
 		  int *changed, int *degraded)
@@ -500,6 +571,21 @@ size_t h264fix_au(const unsigned char *src, size_t n,
 			return n;
 		}
 	}
+	/* 整帧一致性门槛：全员 idc==1 才改，半个都不改（见 fx_count 注释） */
+	{
+		unsigned nsl = 0, nidc1 = 0;
+
+		fx_count(src, n, &nsl, &nidc1);
+		if (getenv("FXDBG"))
+			printf("FXCNT n=%zu slice=%u idc1=%u\n", n, nsl, nidc1);
+		if (!nsl || nsl != nidc1) {
+			/* 一帧里判定不一致（或压根解析不出来）：原样放行，
+			 * 绝不做"半帧开去块"那种必然花屏的改动 */
+			memcpy(dst, src, n);
+			return n;
+		}
+	}
+
 	w.p = dst;
 	w.o = 0;
 	w.cap = cap;
