@@ -1371,23 +1371,27 @@ do_play() {
 	fi
 	export RAWMODE VSCALE
 
-	# ── 输出模式跟着片源走：小源进大屏时把屏切到片源分辨率 ──────────────
-	# 卡顿的量化根因（见下一节注释）：GL 渲染 2560x1440 只有 15.2fps，而片源
-	# 要 23.98 —— 每帧都来不及，越放越落后，观感就是"卡住/追不上"。DPU 又
-	# 不能缩放（sun50i_planes.c 的 scaler_mask=0，src!=dst 一律 -ERANGE），
-	# 所以"小 fb + 硬件放大"这条路在 DE33 上不存在，能选的只有：
-	#   ① 整屏 2560x1440 GL 放大 → 15.2fps（慢 1.6×，卡）
-	#   ② 把输出模式切到 1920x1080 → plane 1:1，GL 只画 1920x1080 → 22.8fps
-	# 播电影时屏就是播放器的屏，所以选 ② 。代价是切模式时 HDMI 会黑一下，
-	# 退出播放由桌面壳恢复 2560x1440（launcher 的 suspend→resume 本来就是这
-	# 个语义）。只在小源（面积小于当前屏）且用户没显式指定 VOUT_MODE 时生效；
-	# VOUT_FOLLOW=0 可关。
+	# ── 输出模式是否跟着片源走（默认关）────────────────────────────────
+	# 默认 "不切模式"：屏始终留在原生分辨率，缩放交给播放器自己选路。
+	#
+	# 为什么改默认（2026-12-08，125 实测）：这一段原先默认开，1080p 源会把
+	# HDMI 输出从 2560x1440 切到 1920x1080，BenQ 显示器因此弹 OSD
+	# 「建议采用 2560x1440 分辨率」，等于每部片都被屏判一次"分辨率不对"。
+	# 而 125（meson / S905X3）的 DPU 本来就支持 plane 缩放，播放器运行期
+	# 自动走 "DPU 2x 放大，GL 自己只渲染 1920x1080"：同一部 1080p 片实测
+	# 屏留 2560x1440 → decode=29.86 fps 满帧（片源 29.97），GL 负载反而
+	# 比切到 1:1 更低。既然不切模式又快又不挨 OSD，就没理由再切。
+	#
+	# 保留开关：H618 / DE33 那类 plane 不能缩放的板子（sun50i_planes.c 的
+	# scaler_mask=0，src!=dst 一律 -ERANGE）看 1080p 源时，屏留 2560x1440
+	# 只能让 GL 整屏放大（实测 15.2fps，慢 1.6×），那种情况显式设
+	# VOUT_FOLLOW=1 才划算。4K 源（面积 ≥ 屏）无论开关都不触发这一段。
 	SCREEN_GEO=$(awk 'NR==1{print $1; exit}' /sys/class/drm/card0-HDMI-A-1/modes 2>/dev/null)
 	SCREEN_W=${SCREEN_GEO%%x*}
 	SCREEN_H=${SCREEN_GEO#*x}
 	case "$SCREEN_W" in ''|*[!0-9]*) SCREEN_W=0 ;; esac
 	case "$SCREEN_H" in ''|*[!0-9]*) SCREEN_H=0 ;; esac
-	if [ "${VOUT_FOLLOW:-1}" != 0 ]; then
+	if [ "${VOUT_FOLLOW:-0}" != 0 ]; then
 		case "${VOUT_MODE:-}" in
 		preferred|auto|"")
 			# 只有"屏上确实有这个尺寸的模式"才切：-M 是纯协商（只读，不抢
