@@ -142,6 +142,9 @@ DRM master；master 在 desktop/player 手里时只会 EACCES。所以按「屏�
   别照抄旧 `shot.lua` 里硬编码的 2560/1440/10240——那个脚本只在 2560x1440@60 下正确。
 - H5 的 `curl localhost:8080/shot.png`（`site-remote.conf:42` 的 `location = /shot.png`）是最外一层，
   外部 app 占屏时同样 503，**别拿它当探针**。
+- **要抓「播放中」的真实画面帧**（判花屏/灰屏/分辨率不对）：见 `docs/playback.md` §9 ——
+  播放中 crtc 会被切到片源分辨率（实测 1080p 片 → `1920x1080@30`，退出即回 2560x1440@60），
+  且 grabplane 落的 PNG 是 rgba 且 `alpha=0`，**不 `format=rgb24` 丢掉 alpha 就是一张纯白**。
 - **别用 `cat /sys/class/drm/card0-HDMI-A-1/status` 判能不能截**：这些盒子 HPD 会假报
   `disconnected`（电视开着也这么说）。`/api/box` 里 desktop 报的 `window 2560x1440 KMSDRM`
   是**上一次 commit 残留的模式**，也不是实况。
