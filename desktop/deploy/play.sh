@@ -129,7 +129,16 @@ audio_prep() {
 		# 先确认本轮开机 USB DAC 真的放过电：LC2100 模拟级静音时软件侧全绿
 		# （stream0 Running / mixer 0dB / usbmon 有字节），唯一判据是"做过真放电"。
 		# 标记对得上就秒过；对不上（开机复位没跑成）就地补一次 12s 复位。
-		[ -x /opt/player/audio-ensure.sh ] && /opt/player/audio-ensure.sh
+		# 加超时：复位脚本要断电 12s + 重枚举轮询，声卡真坏了会一直等，
+		# 起播就被它拖成黑屏不动。宁可 40s 后放弃音频、先把画面放出来。
+		if [ -x /opt/player/audio-ensure.sh ]; then
+			if command -v timeout >/dev/null 2>&1; then
+				timeout 40 /opt/player/audio-ensure.sh ||
+					say "audio-ensure 超时/失败，跳过音频继续放画面"
+			else
+				/opt/player/audio-ensure.sh
+			fi
+		fi
 		_i=0
 		while [ -z "$(ls /proc/asound/card*/id 2>/dev/null)" ] && [ "$_i" -lt 15 ]; do
 			[ "$_i" = 0 ] && modprobe snd_soc_meson_axg_sound_card 2>/dev/null
@@ -1091,6 +1100,27 @@ do_play() {
 	vline_of() {	# 第一条 Video: 行
 		probe_text "${1:-}" | grep -m1 'Stream #.*: Video:'
 	}
+	# 兜底：ffprobe 直读 width/height，不落临时文件、不吃 $TMPDIR。
+	# 为什么需要：probe_prefetch 把 `ffmpeg -i` 的 stderr 重定向到
+	# $TMPDIR/play.probe.$$，/tmp 满了（或 tmpfs 不够）时那个文件写不全，
+	# vline_of 拿到的是一行残缺文本 → sed 抠不出宽高 → VW/VH 空 →
+	# 下面 VOUT_FOLLOW 整段被跳过 → 屏不切到片源尺寸 → 落到 DPU 的
+	# 1.33x 非整数缩放（1920→2560），就是「分辨率不对/花屏/画面晃动」。
+	# 实测（2026-12-08，125）：/tmp 剩 0 字节时同一部 1080p 片 100% 花屏，
+	# 清出 1.2G 后立刻恢复 1:1 干净画面。所以宽高不能只靠临时文件那条路。
+	probe_wh_direct() {
+		command -v ffprobe >/dev/null 2>&1 || return 0
+		command -v timeout >/dev/null 2>&1 || return 0
+		_wh2=$(timeout 20 ffprobe -v error -select_streams v:0 \
+			-show_entries stream=width,height -of csv=p=0:s=x \
+			"${SRC:-}" 2>/dev/null </dev/null | head -n 1)
+		case "$_wh2" in
+		''|*[!0-9x]*) return 0 ;;
+		x*|*x) ;;
+		*) return 0 ;;
+		esac
+		printf '%s\n' "$_wh2"
+	}
 	probe_video() {
 		_l=$(vline_of "${1:-}")
 		[ -n "$_l" ] || return 0
@@ -1098,6 +1128,11 @@ do_play() {
 		[ -n "$_c" ] || return 0
 		_wh=$(printf '%s\n' "$_l" |
 			sed -n 's/.*, \([0-9]\{2,\}\)x\([0-9]\{2,\}\).*/\1 \2/p')
+		if [ -z "$_wh" ]; then
+			# 文本行写残了（/tmp 满）就换 ffprobe 直读
+			_wh_d=$(probe_wh_direct | tr 'x' ' ')
+			[ -n "$_wh_d" ] && _wh=$_wh_d
+		fi
 		if [ -n "$_wh" ]; then
 			printf '%s,%s\n' "$_c" "$(echo $_wh | tr ' ' ',')"
 		else
@@ -1399,11 +1434,22 @@ do_play() {
 	if [ "${VOUT_FOLLOW:-1}" != 0 ]; then
 		case "${VOUT_MODE:-}" in
 		preferred|auto|"")
+			# 宽高探测不到（VW/VH 空）时不能就此跳过：跳过 = 屏保持原生
+			# 2560x1440，片子交给 DPU 做 1.33x 非整数缩放，就是
+			# 「分辨率不对/花屏/晃动」。这里按 1920x1080 保守兜底走 1:1，
+			# 与「片源 ≤1080 统一切 1920x1080」是同一条安全路径。
+			_vw=${VW:-0}; _vh=${VH:-0}
+			case "$_vw" in ''|*[!0-9]*) _vw=0 ;; esac
+			case "$_vh" in ''|*[!0-9]*) _vh=0 ;; esac
+			if [ "$_vw" -le 0 ] || [ "$_vh" -le 0 ]; then
+				_vw=1920; _vh=1080
+				say "宽高探测不到，按 1920x1080 保守 1:1 上屏（不做 DPU 缩放）"
+			fi
 			# 只有"屏上确实有这个尺寸的模式"才切：-M 是纯协商（只读，不抢
 			# master），拿它问一句最准，别自己猜 EDID 里有啥。
 			if [ "$SCREEN_W" -gt 0 ] && [ "$SCREEN_H" -gt 0 ] &&
-			   [ "${VW:-0}" -gt 0 ] && [ "${VH:-0}" -gt 0 ] &&
-			   [ "$((VW * VH))" -lt "$((SCREEN_W * SCREEN_H))" ]; then
+			   [ "$_vw" -gt 0 ] && [ "$_vh" -gt 0 ] &&
+			   [ "$((_vw * _vh))" -lt "$((SCREEN_W * SCREEN_H))" ]; then
 				# 跟随目标不一定是片源尺寸：DE33 的 plane 不能缩放
 				# （scaler_mask=0，src≠dst 一律 -ERANGE），所以只有「屏
 				# 尺寸 == 渲染尺寸」才有 1:1 可言。片源 ≤1920x1080 时统一
@@ -1411,8 +1457,8 @@ do_play() {
 				# 720p 源这样能放（GL 只填 1920x1080 ≈22.8fps），按片源
 				# 尺寸切屏反而会 -ENOMEM 黑屏（见下）。
 				_fwm=1920x1080
-				if [ "${VW:-0}" -gt 1920 ] || [ "${VH:-0}" -gt 1080 ]; then
-					_fwm="${VW}x${VH}"
+				if [ "$_vw" -gt 1920 ] || [ "$_vh" -gt 1080 ]; then
+					_fwm="${_vw}x${_vh}"
 				fi
 				# 先查 sysfs（纯读，不需要 DRM master），再退回 -M 协商：
 				# 这段跑在「桌面已暂停」之前，桌面还握着 master，-M 常常
