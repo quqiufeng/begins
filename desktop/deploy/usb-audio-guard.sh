@@ -126,6 +126,37 @@ fi
 
 # ---- 卡不在了 ----
 rm -f "$STAMP" 2>/dev/null
+
+# 退避：声卡真的物理掉了的时候，脚本每 15 秒被 timer 拉起一次，每次都要
+# 断 12 秒电 × N 个端口 —— 结果就是无限期地反复给整条 USB 链断电，接在同
+# 一串上的 2.4G 遥控接收器被反复拔插（2026-12-08 实测：851s 掉、864s 才回，
+# 03:03 起每 23 秒一轮）。而且断电期间声卡就算插着也永远枚举不完。
+# 所以失败一次就把等待时间翻倍：60s → 120s → 240s → 480s，封顶 900s；
+# 声卡一回来立刻清零。
+_ATT=/run/usb-audio-guard.last
+_NF=/run/usb-audio-guard.nfail
+_n=0; [ -f "$_NF" ] && _n=$(cat "$_NF" 2>/dev/null || echo 0)
+_wait=60; _i=0
+while [ "$_i" -lt "$_n" ] && [ "$_wait" -lt 900 ]; do _wait=$((_wait * 2)); _i=$((_i + 1)); done
+[ "$_wait" -gt 900 ] && _wait=900
+_last=0; [ -f "$_ATT" ] && _last=$(cat "$_ATT" 2>/dev/null || echo 0)
+if [ "$_n" -gt 0 ] && [ $(( $(date +%s) - _last )) -lt "$_wait" ]; then
+	say "第 ${_n} 次失败，退避 ${_wait}s 内不碰端口（声卡大概率物理掉了）"
+	exit 0
+fi
+
+# 一个端口能不能断：它下面挂着 HID（遥控接收器/键鼠）就绝不能断，
+# 否则救声卡的代价是把遥控一起拔掉。
+carries_hid() {
+	_hubdev=$(basename "$(dirname "$(dirname "$1")")")   # 1-2-port2 → 1-2
+	_pt=${1##*-port}                                      # 1-2-port2 → 2
+	for _h in /sys/bus/usb/devices/"$_hubdev"."$_pt"/*/bInterfaceClass; do
+		[ -e "$_h" ] || continue
+		[ "$(cat "$_h" 2>/dev/null)" = "03" ] && return 0
+	done
+	return 1
+}
+
 _pd=$(cat "$PORTFILE" 2>/dev/null)
 if [ -n "$_pd" ] && [ -e "$_pd/disable" ]; then
 	replug "$_pd" && { record_port; say "已恢复"; [ -x "$UNMUTE" ] && "$UNMUTE" >/dev/null 2>&1; exit 0; }
@@ -136,8 +167,14 @@ for _pd in /sys/bus/usb/devices/*/*-port*/disable; do
 	[ -e "$_pd" ] || continue
 	_pd=$(dirname "$_pd")
 	[ "$_pd" = "$(cat "$PORTFILE" 2>/dev/null)" ] && continue
-	replug "$_pd" && { record_port; say "在 ${_pd##*/} 上找到声卡"; [ -x "$UNMUTE" ] && "$UNMUTE" >/dev/null 2>&1; exit 0; }
+	if carries_hid "$_pd"; then
+		say "跳过 ${_pd##*/}（挂着 HID/遥控，不能断电）"
+		continue
+	fi
+	replug "$_pd" && { rm -f "$_NF"; record_port; say "在 ${_pd##*/} 上找到声卡"; [ -x "$UNMUTE" ] && "$UNMUTE" >/dev/null 2>&1; exit 0; }
 done
 
-say "所有 hub 端口都试过，声卡仍未出现（可能物理掉了）"
+echo "$((_n + 1))" >"$_NF" 2>/dev/null
+date +%s >"$_ATT" 2>/dev/null
+say "所有安全端口都试过，声卡仍未出现（第 $((_n + 1)) 次；下次退避 $((_wait * 2 > 900 ? 900 : _wait * 2))s）"
 exit 0
