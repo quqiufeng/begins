@@ -862,6 +862,13 @@ static int kms_pick(void)
 
 				if (d < bd) { bd = d; want = cand[j]; }
 			}
+			/* 隔行模式一律不参与 —— 这一条是拿花屏换来的：
+			 * 1080i60 按时序算 mode_fps() = 74176k/(2200*1125)
+			 * = 29.97，跟 29.97fps 片源"完美命中"，比真正的
+			 * 1080p30（30.0，差 0.03）还贴。于是它被选中，
+			 * 而我们画的是整个逐行帧，送进隔行输出就是半行错开：
+			 * 75 上实测整屏晃动 + 16x16 块状错切，日志还打成
+			 * "@29.97" 看不出来。播放器永远不需要隔行输出。 */
 			if (fabs(mode_fps(&g.mode) - want) > 0.6) {
 				for (j = 0; j < conn->count_modes; j++) {
 					drmModeModeInfo *m = &conn->modes[j];
@@ -869,6 +876,8 @@ static int kms_pick(void)
 
 					if (m->hdisplay != g.dw ||
 					    m->vdisplay != g.dh)
+						continue;
+					if (m->flags & DRM_MODE_FLAG_INTERLACE)
 						continue;
 					d = fabs(mf - want);
 					if (d < bestd) { bestd = d; bj = j; }
@@ -878,10 +887,13 @@ static int kms_pick(void)
 
 					g.mode = conn->modes[bj];
 					printf("GLOUT: 刷新率对片源 %.3ffps："
-					       "%ux%u@%u → %ux%u@%.2f"
+					       "%ux%u@%u → %ux%u%s@%.2f"
 					       "（一帧一 vblank）\n",
 					       g.src_fps, g.dw, g.dh, or,
-					       g.dw, g.dh, mode_fps(&g.mode));
+					       g.dw, g.dh,
+					       (g.mode.flags &
+						DRM_MODE_FLAG_INTERLACE) ? "i" : "",
+					       mode_fps(&g.mode));
 				}
 			}
 		}
