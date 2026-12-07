@@ -81,6 +81,7 @@ desktop/deploy/music.sh                         /opt/player/music.sh            
 desktop/deploy/play.sh                          /opt/player/play.sh                               755
 desktop/deploy/audio-dev.sh                      /opt/player/audio-dev.sh                          755
 desktop/deploy/audio-unmute.sh                   /opt/player/audio-unmute.sh                       755
+desktop/deploy/audio-ensure.sh                   /opt/player/audio-ensure.sh                       755
 desktop/deploy/95-usb-audio-unmute.rules         /etc/udev/rules.d/95-usb-audio-unmute.rules       644
 desktop/deploy/usb-audio-reset.sh                /opt/player/usb-audio-reset.sh                    755
 desktop/deploy/pl-osd.lua                       /opt/player/pl-osd.lua                            644

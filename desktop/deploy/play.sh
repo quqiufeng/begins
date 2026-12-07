@@ -126,6 +126,10 @@ PTXT_PID=""; PTXT_TMP=""	# 预取中的探测进程
 # 探测结果，所以挪到探测之前，跟后台的 ffmpeg -i 并行干。
 audio_prep() {
 	[ "$AUDIO" = 1 ] || return 0
+		# 先确认本轮开机 USB DAC 真的放过电：LC2100 模拟级静音时软件侧全绿
+		# （stream0 Running / mixer 0dB / usbmon 有字节），唯一判据是"做过真放电"。
+		# 标记对得上就秒过；对不上（开机复位没跑成）就地补一次 12s 复位。
+		[ -x /opt/player/audio-ensure.sh ] && /opt/player/audio-ensure.sh
 		_i=0
 		while [ -z "$(ls /proc/asound/card*/id 2>/dev/null)" ] && [ "$_i" -lt 15 ]; do
 			[ "$_i" = 0 ] && modprobe snd_soc_meson_axg_sound_card 2>/dev/null
