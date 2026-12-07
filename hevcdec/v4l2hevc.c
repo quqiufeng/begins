@@ -81,6 +81,12 @@ static size_t rbsp_un(unsigned char *dst, size_t cap,
 
 #define DEV "/dev/video0"
 #define NBUF_CAP_MAX 32
+/* 默认仍是 20，**不要**照抄 CoreELEC 的 POOL_SIZE=32：那是 amvdec_ports
+ * 的私有帧池，不是 v4l2 capture buffer，两者不可类比。实测 e01head.h264
+ * 第 0 帧（片头静态暗场，软解 Y 均值 16.0）：
+ *     CAPBUF=20 → Y 均值 102.8（灰）
+ *     CAPBUF=32 → 驱动把 count 压回 24，Y 均值 136.9（更灰）
+ * 加深池子只会让首帧更偏，方向反了。CAPBUF 留着做单点收窄用。 */
 #define NBUF_CAP() (getenv("CAPBUF") ? atoi(getenv("CAPBUF")) : 20)
 #define NBUF_OUT 32
 #define OUT_DEPTH() (getenv("NBUF_OUT") ? atoi(getenv("NBUF_OUT")) : 8)
@@ -1458,13 +1464,20 @@ static void rec_drain(void)
 }
 static int g_seed_drop;		/* 预热多出来的那一帧（垃圾）不上屏 */
 
-/* SEEDDUP=1 打开预热对照；默认关（根因已修，见上） */
+/* 默认开，SEEDDUP=0 关。
+ * 2026-12-07 20:25 实测（e01head.h264，逐帧 Y 均值，软解应为 16）：
+ *   不开：f0..f25 全是 108.7 —— 首帧灰被后面所有 P 帧当参考级联下去，
+ *         屏上就是「片头灰几秒」，只有等下一个 IDR 才恢复。
+ *   开着：f0=76（垃圾，配 g_seed_drop 不上屏）、f1..f7=16.0（与软解一致）。
+ * 所以那句「容量修好就不需要预热」只对换镜头花屏成立，首个 AU 不成立：
+ * 固件对会话第一帧的第一次解码仍然是垃圾，必须喂第二遍并把第一帧丢掉。
+ */
 static int SEEDDUP(void)
 {
 	static int v = -1;
 
 	if (v < 0)
-		v = getenv("SEEDDUP") && atoi(getenv("SEEDDUP")) != 0 ? 1 : 0;
+		v = getenv("SEEDDUP") && atoi(getenv("SEEDDUP")) == 0 ? 0 : 1;
 	return v;
 }
 
