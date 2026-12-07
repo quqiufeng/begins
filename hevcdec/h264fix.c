@@ -324,41 +324,46 @@ static int fx_slice_find(const unsigned char *d, size_t n, unsigned nri,
 			}
 	}
 	if ((p->wp && (st == 0 || st == 3)) || (p->wb == 1 && st == 1)) {
-		unsigned l0f, l1f, i;
+		unsigned i;
 
 		fx_se(&b);		/* luma_log2_weight_denom */
 		if (s->chroma)
 			fx_se(&b);	/* 色度的 log2_weight_denom */
-		l0f = fx_u(&b, 1);
-		for (i = 0; i < ln0 && !b.over; i++)
-			if (l0f) {
+		/* 每个参考帧各自一组 luma/chroma 标志，交错出现：
+		 *   for i: luma_weight_l0_flag[i] (+2 se)
+		 *          chroma_weight_l0_flag[i] (+4 se)
+		 * 曾经按「一个 luma 标志管全部参考 + 之后再扫一遍 chroma 标志」
+		 * 解析，多参考帧（num_ref_idx_l0_active_minus1>0）时会多读/少读
+		 * 若干 bit，导致 disable_deblocking_filter_idc 位置算错、把 3 bit
+		 * 改到别处 —— 码流被改坏，固件报 H.264 decoder fatal error，
+		 * 屏上是每帧横条 + 会话反复 abort/REINIT（画面晃动）。
+		 * 2026-12-07 复现：av/新妻优香 1080p Main（ln0=4）240 个 slice
+		 * 本来全是 idc=0，旧代码却改了 15 字节。 */
+		for (i = 0; i < ln0 && !b.over; i++) {
+			if (fx_u(&b, 1)) {
 				fx_se(&b);
 				fx_se(&b);
 			}
-		if (s->chroma)
-			for (i = 0; i < ln0 && !b.over; i++)
+			if (s->chroma && fx_u(&b, 1)) {
+				fx_se(&b);
+				fx_se(&b);
+				fx_se(&b);
+				fx_se(&b);
+			}
+		}
+		if (st == 1)
+			for (i = 0; i < ln1 && !b.over; i++) {
 				if (fx_u(&b, 1)) {
 					fx_se(&b);
 					fx_se(&b);
+				}
+				if (s->chroma && fx_u(&b, 1)) {
+					fx_se(&b);
+					fx_se(&b);
 					fx_se(&b);
 					fx_se(&b);
 				}
-		if (st == 1) {
-			l1f = fx_u(&b, 1);
-			for (i = 0; i < ln1 && !b.over; i++)
-				if (l1f) {
-					fx_se(&b);
-					fx_se(&b);
-				}
-			if (s->chroma)
-				for (i = 0; i < ln1 && !b.over; i++)
-					if (fx_u(&b, 1)) {
-						fx_se(&b);
-						fx_se(&b);
-						fx_se(&b);
-						fx_se(&b);
-					}
-		}
+			}
 	}
 	if (nri) {			/* dec_ref_pic_marking */
 		if (ntype == 5) {
