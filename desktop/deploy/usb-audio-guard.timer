@@ -1,0 +1,14 @@
+[Unit]
+Description=Run USB audio watchdog every 15s
+# 15s 是「掉线到恢复」的用户可忍上限：太密会跟正在枚举的设备抢端口，
+# 太疏用户已经发现没声了才动。guard 在卡正常时只做两件事（记端口 + 钉电源），
+# 空转成本就是几次 sysfs 读。
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=15s
+AccuracySec=1s
+Unit=usb-audio-guard.service
+
+[Install]
+WantedBy=timers.target

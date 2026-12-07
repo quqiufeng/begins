@@ -1,0 +1,12 @@
+# LC2100（262a:0001）USB 声卡一旦枚举，就把整条链路钉成不休眠：
+# 设备自己不 autosuspend 也不让 hub/root hub 为它挂起。
+#
+# 现场（125，2026-12-07）：power/control=auto + autosuspend_delay_ms=2000，
+# 开机 30 分钟后 LC2100 静默掉下总线（dmesg 无 over-current / Cannot enable），
+# /proc/asound/cards 变 --- no soundcards ---，音乐和电影一起没声。
+# 掉线时设备号一路 4→6→7→9→11 反复重连，就是醒不过来的那种。
+#
+# usb-audio-guard.sh 每 15s 也会兜一次，这里是第一道（枚举当下就生效）。
+ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="262a", ATTR{idProduct}=="0001", TEST=="power/control", ATTR{power/control}="on"
+# hub 和 root hub 也要 on，否则上层一睡，下面全掉
+ACTION=="add", SUBSYSTEM=="usb", DRIVERS=="hub", TEST=="power/control", ATTR{power/control}="on"

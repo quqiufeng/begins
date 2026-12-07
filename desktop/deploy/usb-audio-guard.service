@@ -1,0 +1,13 @@
+[Unit]
+Description=USB audio watchdog (re-enumerate DAC when it silently falls off the bus)
+# 现场（125，2026-12-07）：开机 1833s 后 LC2100 静默掉线，dmesg 连 over-current
+# 都没有，/proc/asound/cards 变「--- no soundcards ---」，音乐电影一起哑。
+# 冷启动的 usb-audio-reset.service 只跑一次，管不到运行期。这里补上。
+# 详见 desktop/deploy/usb-audio-guard.sh 头部。
+
+[Service]
+Type=oneshot
+ExecStart=/opt/player/usb-audio-guard.sh
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=45
