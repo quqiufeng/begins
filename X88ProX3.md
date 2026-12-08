@@ -431,8 +431,8 @@ tar -I zstd -xf mod.tar.zst -C /
 | 项 | 值 |
 |---|---|
 | 源码树 | `/x96-build/7.2.12-trim`（clean 树，用 121 那条流程，**不是** 11-16 老快照） |
-| config | **现行真本 = `/x96-build/out125/.config`**，已归档到仓库 `configs/config-7.2.12-x88-sm1-X88-Pro-X3-20261208`（248640 B，md5 `8c806df4…`），与盒上 `/boot/config-7.2.12-x88-sm1` 逐字节一致。（`/x96-build/config-out125-before-1205` 是 12-05 那次的旧基线，只差 `LOCALVERSION`，别再拿它编） |
-| 编译命令 | `make O=/x96-build/out125c ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j6 Image modules` |
+| config 参考 | 仓库内 `configs/config-7.2.12-x88-sm1-X88-Pro-X3-20261208`（248640 B，md5 `8c806df4…`）——**编内核只认这一份**，它就是盒上 `/boot/config-7.2.12-x88-sm1` 的逐字节副本 |
+| 编译命令 | 先把参考 config **拷成 build 目录的 `.config`**，再编：<br>`cp configs/config-7.2.12-x88-sm1-X88-Pro-X3-20261208 /x96-build/out125/.config`<br>`cd /x96-build/125-kernel && make O=/x96-build/out125 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig`<br>`make O=/x96-build/out125 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j6 Image modules`<br>源码树里**没有** `arch/arm64/configs/`，所以没有 `make defconfig` 这条路，一切从拷 `.config` 开始 |
 | 结果 | **0 报错**，无"没有规则可制作目标"，无 modpost 未定义符号 |
 | `Image` | `arch/arm64/boot/Image` 32,981,504 B，md5 `41f136f11ad99dffc169a0424a77fbf7` |
 | 模块 | 155 个 `.ko`（config 167 个 `=m`，日志 205 次 `LD [M]`），暂存 `/x96-build/modstage125c` 16M |
