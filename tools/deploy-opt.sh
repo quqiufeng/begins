@@ -310,20 +310,30 @@ deploy() {
 }
 
 # grabplane —— shot.sh 的第 2 档（没人出图时抓主平面）。它是 aarch64 ELF，仓库
-# 里不放二进制（.gitignore 也不许），现场交叉编译再推：同样的源 + 同样的
-# `-static -O2` 编出来与盒上原有那份逐字节一致（md5 6ba8d52c…），所以产物泄了
-# 也不会引入漂移。源或编译器比产物新才重编，日常跑一遍是 0 变更。
+# 里不放二进制（.gitignore 也不许），现场交叉编译再推。源或编译器比产物新才重编，
+# 日常跑一遍是 0 变更（比 md5 决定推不推）。
 GRAB_SRC=tools/chrome3/grabplane.c
 GRAB_BIN=build/grabplane-aarch64
+# grabplane 现在自己把 BGRA 编成 PNG，zlib 用树内 vendored 源码静态链 —— 盒上只有
+# libz.so.1，没有 .so/.a 可供静态链。源码跟着 mupdf 一起进来，白拿不用装包。
+GRAB_ZDIR=mupdf-build/mupdf-1.24.10-source/thirdparty/zlib
+GRAB_ZSRC="adler32.c crc32.c deflate.c trees.c zutil.c compress.c"
 ensure_grabplane() {
 	[ -f "$ROOT/$GRAB_SRC" ] || return 0
 	if ! command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
 		echo "  跳过 grabplane（本机没有 aarch64-linux-gnu-gcc，盒上那份不动）"
 		return 0
 	fi
+	if [ ! -f "$ROOT/$GRAB_ZDIR/zlib.h" ]; then
+		echo "  跳过 grabplane（缺 $GRAB_ZDIR/zlib.h，PNG 编码要它）"
+		return 0
+	fi
 	if [ ! -x "$ROOT/$GRAB_BIN" ] || [ "$ROOT/$GRAB_SRC" -nt "$ROOT/$GRAB_BIN" ]; then
 		mkdir -p "$ROOT/build"
-		if ! aarch64-linux-gnu-gcc -static -O2 -o "$ROOT/$GRAB_BIN" "$ROOT/$GRAB_SRC"; then
+		zsrc=""
+		for f in $GRAB_ZSRC; do zsrc="$zsrc $ROOT/$GRAB_ZDIR/$f"; done
+		if ! aarch64-linux-gnu-gcc -static -O2 -I"$ROOT/$GRAB_ZDIR" \
+			-o "$ROOT/$GRAB_BIN" "$ROOT/$GRAB_SRC" $zsrc; then
 			echo "  失败 grabplane 交叉编译"
 			return 1
 		fi

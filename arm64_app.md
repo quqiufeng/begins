@@ -218,7 +218,7 @@ ssh x98h 'python3 -c "…connect socket, 发一行 JSON, 读一行…"'
 | 上屏的是谁 | 抓法 | 命令 |
 |---|---|---|
 | 桌面（A） | socket `app.capture` 落 PNG | `tools/x96-shot.sh`（默认路径） |
-| cage / cog / 微信（B） | **`grabplane`** 全量导出 DRM framebuffer | `/opt/drm/grabplane-aarch64 /dev/dri/card0 /tmp/shot.raw` |
+| cage / cog / 微信（B） | **`grabplane`** 全量导出 DRM framebuffer | `/opt/drm/grabplane-aarch64 /dev/dri/card0 /tmp/shot.png` |
 | 兜底（app 卡死） | `drmcap` 直读 card0 | `tools/x96-shot.sh -d` |
 
 三条硬事实：
@@ -226,8 +226,12 @@ ssh x98h 'python3 -c "…connect socket, 发一行 JSON, 读一行…"'
 - `/dev/fb0` 里**没有**桌面像素（A 走 DRM planes），fb 路径只配 dd tty 壁纸终端。
 - `/opt/desktop/bin/grabscreen-aarch64` 写死 2560×1440，在 4K 上只抓 1302 行、右下半截撕裂 —— 看图会误判成"页面崩了"。
   `grabplane` 走 `GETRESOURCES → GETCRTC → GETFB → PRIME_HANDLE_TO_FD → mmap`，按 fb 自己的 pitch/height 导出，分辨率无关。
-- raw 是 BGRA：`ffmpeg -f rawvideo -pix_fmt bgr0 -s 2560x1440 -i shot.raw shot.png`。
-  写成 `bgra` 因 alpha=0 得到**全白图**。
+- 现役 `grabplane` 自己出 PNG（静态链 vendored zlib，见 `tools/chrome3/grabplane.c`），
+  给 `.png` 就直接是可看的图，不用再转。**老二进制（`6ba8d52c…`，容器里只有它）** 给
+  `.raw` 吐 BGRA 裸数据，那时候才要手工转：
+  `ffmpeg -f rawvideo -pix_fmt bgr0 -s 2560x1440 -i shot.raw shot.png`
+  —— 写成 `bgra` 因 alpha=0 得到**全白图**。`tools/shot.sh` 会按 PNG 魔数验产物，
+  拿到老的 raw 会直接报「盒上那份是旧的」。
 
 `tools/x96-shot.sh` 的主机来自 `X96_HOST`（默认 `x96`）。121 现在不可达，抓 123 要
 `X96_HOST=x98h tools/x96-shot.sh`。
