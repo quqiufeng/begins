@@ -294,6 +294,7 @@ deploy() {
 	fi
 	ensure_grabplane
 	ensure_player
+	ensure_ffmpeg
 	# 下面这些是「清单推不到」的东西：仓库外的交叉产物 / sysroot 里的依赖链 /
 	# 37M 字体 / vim 的空目录。以前它们谁都不管，于是盒子上阅读器、播放器控制面、
 	# KMS 补丁全靠手 scp —— 换一台盒子就全丢，而桌面看上去正常。
@@ -396,6 +397,87 @@ ensure_player() {
 	if [ "$MODE" != check ]; then
 		ssh -n "$HOST" "if [ -e /root/v4l2hevc-aarch64 ] && [ ! -L /root/v4l2hevc-aarch64 ] && [ \"\$(md5sum /root/v4l2hevc-aarch64 | cut -d' ' -f1)\" != '$lmd5' ]; then echo '  保留 /root/v4l2hevc-aarch64（与真身不同，未收编）'; else ln -sfn $PLAY_DST /root/v4l2hevc-aarch64; fi"
 	fi
+}
+
+# ffmpeg —— /opt/ffmpeg-hw 下那份自编 8.0（chewitt `85a9aeb`）。play.sh 起播前要问
+# 五遍 codec/帧率/码率/时长，系统 Debian 5.1 每遍 582ms、这份静态版 14ms，白等 3s；
+# 4K 供流也靠它。**但它一直是纯手工 scp 的**：既不在 MANIFEST 里也没有 md5 记录，
+# 换一台盒子就丢，而桌面看上去一切正常 —— 只有起播慢 3s、probe 失败时才发现。
+#
+# 为什么不入库：24M 二进制，仓库里不放（同 grabplane）。
+# 为什么不现场编：源码在仓库外 `~/ffbuild/chew`，编一次 5 分钟，还要套
+# fmod/fmodf shim 把 GLIBC_2.38 降到 2.35（主机 2.39 / 盒上 2.36），流程见
+# `S905X3.md` §16.3–16.4。所以本函数只做三件事：本地有就比对、缺就补、**不一致不动**。
+#
+# 「不一致不动」是硬规则：123 那份是另一个货（jernejsk `v4l2-request-n7.1`，20M，
+# 带 v4l2request 硬解，md5 df8af37a…），125 这份 hwaccels 是空的（只解封装）。
+# 拿 125 的盖掉 123 就直接把 4K 硬解废了。所以只有「远端根本没有」才推。
+FFMPEG_LOCAL=$HOME/ffbuild/chew/ffmpeg
+FFMPEG_LOCAL_P=$HOME/ffbuild/chew/ffprobe
+FFMPEG_DST=/opt/ffmpeg-hw/ffmpeg
+FFMPEG_DST_P=/opt/ffmpeg-hw/ffprobe
+FFMPEG_MD5=4161aea2353430551b3ac1c1b4aafd78
+# ffprobe 同构建的姊妹二进制。**必须单独过 fmod shim**：它是独立链接单元，
+# 不 shim 出来就要 GLIBC_2.38（盒上 2.36）—— `ffprobe: version 'GLIBC_2.38' not
+# found`，一跑就死，而 play.sh 的兜底探测正调它。shim 步骤见 S905X3.md §16.4 末行
+# （`rm -f ffprobe && make V=1 ffprobe`，注意那条链接行输出的是 `ffprobe_g`，
+# 再 `aarch64-linux-gnu-strip -o ffprobe ffprobe_g`）。验：`objdump -T ffprobe |
+# grep -c GLIBC_2.38` 必须为 0。
+# 99cccd4d 是不带 shim 的旧坏副本（跑不起来），列进已知列表让 123 上那份能被换掉。
+FFPROBE_MD5=31ff359493f70840ee594843a797fdd0
+FFPROBE_OLD=99cccd4d1a4f01c1815b922854931753
+
+# 单文件同步，ffmpeg/ffprobe 共用。四种情况：
+#   远端没有            → 推（--check 只报）
+#   逐字节相同          → 跳过
+#   远端 md5 在 $3 里      → 是本产线的老副本，按本地新版推
+#   远端是别的构建        → **保留不动**，只打印，返回 1（调用方记一条警告）
+# $3 是「本产线认得的历史 md5」，空格分隔；改了本地产物就把旧 md5 加到这儿。
+#   _ff_sync <本地> <远端> <已知 md5 列表> <显示名>
+_ff_sync() {
+	_lo=$1; _dst=$2; _known=$3; _name=$4
+	if [ ! -f "$_lo" ]; then
+		echo "  跳过 $_name（本地 $_lo 不在）"
+		return 0
+	fi
+	_lmd5=$(md5sum "$_lo" | cut -d' ' -f1)
+	_rmd5=$(ssh -n "$HOST" "md5sum $_dst 2>/dev/null" | cut -d' ' -f1)
+	if [ "$_lmd5" = "$_rmd5" ]; then
+		echo "  一致  $_dst"
+		return 0
+	fi
+	_up=0
+	case " $_known " in *" $_rmd5 "*) _up=1 ;; esac
+	if [ -n "$_rmd5" ] && [ "$_up" = 0 ]; then
+		echo "  保留  $_dst（盒上是另一份构建 $_rmd5，非本产线，不覆盖）"
+		return 1
+	fi
+	_from=${_rmd5:-无}
+	if [ "$MODE" = check ]; then
+		echo "  待推  $_dst  ($_from -> $_lmd5)"
+		return 0
+	fi
+	if ssh -n "$HOST" "mkdir -p \$(dirname $_dst)" &&
+		scp -q "$_lo" "$HOST:$_dst.tmp" &&
+		ssh -n "$HOST" "chmod 755 $_dst.tmp && mv -f $_dst.tmp $_dst"; then
+		echo "  更新  $_dst  ($_from -> $_lmd5)"
+		CHANGED=$((CHANGED + 1))
+		return 0
+	fi
+	echo "  失败  $_dst"
+	FAILED=$((FAILED + 1))
+	return 1
+}
+
+ensure_ffmpeg() {
+	_ff_sync "$FFMPEG_LOCAL" "$FFMPEG_DST" "$FFMPEG_MD5" ffmpeg
+	if [ ! -f "$FFMPEG_LOCAL" ] && ! ssh -n "$HOST" "[ -x $FFMPEG_DST ]"; then
+		echo "        现场编法见 S905X3.md §16.3（5 分钟 + fmod shim 降 glibc）"
+	fi
+	# ffprobe 独立判：以前只在「顺带推 ffmpeg」时跟着走，于是 ffmpeg 一致而
+	# ffprobe 缺（或被手删）就永远补不上 —— play.sh 的兜底探测直接调它。
+	_ff_sync "$FFMPEG_LOCAL_P" "$FFMPEG_DST_P" "$FFPROBE_MD5 $FFPROBE_OLD" ffprobe
+	return 0
 }
 
 # 通用单文件推送：md5 相同就跳过，--check 只报。给「仓库外来源」的二进制/字体用
@@ -776,6 +858,19 @@ verify() {
 		echo "  失败 play.sh  /opt/player/play.sh 缺失或不可执行（pctl 的 seek/退出会静默失效）"
 		bad=$((bad + 1))
 	fi
+	# 4b) /opt/ffmpeg-hw/{ffmpeg,ffprobe}：play.sh 起播探测的快路径。缺了不会坏
+	#     （退回系统 5.1），只是每次起播白等 3s，所以缺了算异常、是别的构建只提示。
+	for _b in "ffmpeg:$FFMPEG_DST:$FFMPEG_MD5" "ffprobe:$FFMPEG_DST_P:$FFPROBE_MD5"; do
+		_n=${_b%%:*}; _r=${_b#*:}; _d=${_r%:*}; _want=${_r##*:}
+		ffr=$(ssh -n "$HOST" "if [ -x $_d ]; then
+				echo \"\$(md5sum $_d | cut -d' ' -f1) \$($_d -version 2>/dev/null | head -1 | awk '{print \$3}')\"
+			fi")
+		case "$ffr" in
+		"") echo "  警告 $_n  $_d 缺失（起播探测退回系统 5.1，慢 ~3s）" ;;
+		"$_want "*) echo "  $(printf '%-9s' "$_n") $_d 本产线（${ffr#* }）" ;;
+		*) echo "  $(printf '%-9s' "$_n") $_d 另一份构建（${ffr}）" ;;
+		esac
+	done
 	lnk=$(ssh -n "$HOST" 'ls -l /opt/drm/play.sh /opt/desktop/bin/play.sh 2>/dev/null')
 	if [ -n "$lnk" ]; then
 		echo "  警告 play.sh 存在手工符号链接，应删掉并靠清单发布："
