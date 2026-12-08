@@ -29,6 +29,10 @@ systemd 的一次性脚本把 eMMC 里的 `zImage.bak-6.18.37-ophub` 写回 `/bo
 2026-12-06 01:18 按此路把 `7.2.12-x88-sm1` 跑起来，08:00 自编已占 `/boot/zImage`（`8922e8a6…`），
 原厂 `b7744b10…` 删干净了 —— **`/boot` 上现在没有可回落的内核**，起不来只剩 U 盘救砖（§12.4）。
 
+> ⚠️ **本文所有 `/x96-build/...`、`~/x88Prox3/...` 路径都是历史记录**：那些目录 2026-12-08 16:26–16:29
+> 已从本机删除/搬空，全部产物现存于 NAS 一处（`dav://192.168.1.53:5005/sata11-18072858035/x88Prox3`），
+> 取回与重编命令见 **§23**。照旧路径敲命令会一律 `No such file`。
+
 ## 1 机器
 
 | 项 | 值 |
@@ -175,6 +179,9 @@ timeout 10 ssh root@192.168.1.125
 ```sh
 # 1) 取镜像（和盒子同板同 SoC：s905x3-x88-pro-x3）
 #    Armbian_26.11.0_amlogic_s905x3-x88-pro-x3_noble_6.18.66.img.gz
+#    原件已留档在 NAS（1,215,875,952 B，2026-12-06 07:20，§23.2），别再到处找：
+#    curl -u "$WEBDAV_USER:$WEBDAV_PASS" -O \
+#      "$WEBDAV_URL/sata11-18072858035/x88Prox3/Armbian_s905x3-x88-pro-x3_6.18.66.img.gz"
 
 # 2) 灌盘（务必先确认 sdX 是那块 U 盘，写错就换你自己机器砖）
 sudo sh -c "gzip -dc ~/Armbian_s905x3-x88-pro-x3_6.18.66.img.gz | dd of=/dev/sdX bs=4M conv=fsync"
@@ -430,13 +437,13 @@ tar -I zstd -xf mod.tar.zst -C /
 
 | 项 | 值 |
 |---|---|
-| 源码树 | `/x96-build/7.2.12-trim`（clean 树，用 121 那条流程，**不是** 11-16 老快照） |
+| 源码树 | 曾经是 **`/x96-build/125-kernel`**（build 目录 `O=/x96-build/out125`；判定依据：`out125/source` 软链、`out125/Makefile` 里的绝对路径、编译日志 `make: 进入目录"/x96-build/125-kernel"` 三处一致）。<br>**不是** `7.2.12-trim`——那是 121 的树（`7.2.12-x96-trim`，11-16 快照），早先这行写错已改。<br>⚠️ **2026-12-08 16:26 `/x96-build` 整个删了**，源码现在唯一副本 = NAS `x88Prox3/linux-7.2.12-x88-sm1-src.tar.zst`（§23），重编先解包 |
 | config 参考 | 仓库内 `configs/config-7.2.12-x88-sm1-X88-Pro-X3-20261208`（248640 B，md5 `8c806df4…`）——**编内核只认这一份**，它就是盒上 `/boot/config-7.2.12-x88-sm1` 的逐字节副本 |
-| 编译命令 | 先把参考 config **拷成 build 目录的 `.config`**，再编：<br>`cp configs/config-7.2.12-x88-sm1-X88-Pro-X3-20261208 /x96-build/out125/.config`<br>`cd /x96-build/125-kernel && make O=/x96-build/out125 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig`<br>`make O=/x96-build/out125 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j6 Image modules`<br>源码树里**没有** `arch/arm64/configs/`，所以没有 `make defconfig` 这条路，一切从拷 `.config` 开始 |
+| 编译命令 | 先把源码解回来、参考 config **拷成 build 目录的 `.config`**，再编（路径已随 `/x96-build` 一起改成新位置，旧命令见 §23 末尾「本轮之前的老路径」）：<br>`mkdir -p ~/b125/out125 && cd ~/b125 && tar --zstd -xf linux-7.2.12-x88-sm1-src.tar.zst`（包从 NAS 取，§23）<br>`cp configs/config-7.2.12-x88-sm1-X88-Pro-X3-20261208 ~/b125/out125/.config`<br>`cd ~/b125/linux-7.2.12-x88-sm1 && make O=../out125 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig`<br>`make O=../out125 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j6 Image modules`<br>树里 `arch/arm64/configs/` **只有通用三件**（`defconfig` 107 KB、`hardening.config`、`virt.config`；2026-12-08 从源码包实查，此前这行写「没有这个目录」是错的），**没有** 125 专用 defconfig，所以仍然一切从拷 `.config` 开始，不走 `make defconfig` |
 | 结果 | **0 报错**，无"没有规则可制作目标"，无 modpost 未定义符号 |
 | **现行已装内核** | `7.2.12-x88-sm1`（盒上 `uname -r`，2026-12-08 复核）<br>`Image` **40,606,208 B**，md5 **`75ef4b208ebdc693445df69989b1676f`**，`COPY arch/arm64/boot/Image` 于 12-06 12:34（`/x96-build/build125-c.log`）<br>已装为 `/boot/zImage`，同为 40,606,208 B、md5 一致（`/boot` 单槽，无槽 2 文件）<br>`text_offset` 实测 `0x11000000`（`od -An -tx8 -j8 -N8 /boot/zImage`），不是变砖时的全 0 |
 | 配套文件 | `/boot/config-7.2.12-x88-sm1` 248640 B、`/boot/System.map-7.2.12-x88-sm1` 7,879,811 B（均 12-06 12:03）、`/boot/initrd.img-7.2.12-x88-sm1` 18,774,332 B / `uInitrd` 18,774,396 B（12-06 01:23 那批，未随本次重出） |
-| 模块 | 现行暂存 = **`/x96-build/mod125`（112M，2632 个文件，12-06 12:00）**，与盒上 `/lib/modules/7.2.12-x88-sm1` 逐字节一致（抽查 `zram.ko` md5 `514eb794e672c4901fe869407327f767` 两边相同）。`O=/x96-build/out125` 的 build 目录里不落 `.ko`（`find out125 -name '*.ko'` = 0），模块只能从这个暂存目录取 |
+| 模块 | 原暂存 = `/x96-build/mod125`（112M，2632 个文件，12-06 12:00），与盒上 `/lib/modules/7.2.12-x88-sm1` 逐字节一致（抽查 `zram.ko` md5 `514eb794e672c4901fe869407327f767` 两边相同）。`O=/x96-build/out125` 的 build 目录里不落 `.ko`（`find out125 -name '*.ko'` = 0），模块只能从这个暂存目录取。<br>⚠️ **本机这份已随 `/x96-build` 删除**，现存唯一副本 = NAS `x88Prox3/mod125/`（2632 个 `.ko` + `modules.order`/`modules.builtin`/`modules.builtin.modinfo`，共 **2635 个文件 / 109,222,547 B**，清单 `MODULES-MD5SUMS` 2632 行，§23） |
 | 已清理 | 12-05 的 `out125c`（`Image` 32,981,504 B md5 `41f136f1…`，从未装过）、`modstage125c` / `modstage` / `modstage-fix`、`config-out125-before-1205`、11-16 源码快照 tar —— 2026-12-08 全部删除，不再保留 |
 
 关键项核对过：`DRM_PANFROST=m`、`VIDEO_MESON_VDEC=y`、`SND_MESON_GX_SOUND_CARD=m`、
@@ -742,11 +749,30 @@ scp Image 125:/tmp/zImage-new && ssh 125 'mv /tmp/zImage-new /boot/zImage && syn
 **别再手工 `dd` 覆盖 `/boot/zImage` 而不留 `zImage-prev-*`。** 这个盒子只有一条启动槽、
 没有回落、u-boot 不跑 `boot.scr`，坏一次就得插 U 盘 + 键盘烧一晚上。
 
-上面这五步已经脚本化：**`~/x88Prox3/install.sh`**（691 行，POSIX sh；脚本就在包目录里，
+上面这五步已经脚本化：**`x88Prox3/install.sh`**（43085 B / 691 行，POSIX sh；脚本就在包目录里，
 因为它的"包目录 = 脚本所在目录"这条约定，`Image`/`config-<ver>`/`mod125` 都在同一层）。
+⚠️ 本机 `~/x88Prox3` 已搬空（只剩空 `mod125/` 骨架），先在 NAS 目录里取回整套再跑：
 
 ```sh
-# 本机，cd ~/x88Prox3（Image / config-<ver> / System.map-<ver> / mod125 / MD5SUMS* 都在这里）
+# 1) 本机：把整套包拉回本地（约 160 MB，见 §23 的一键取回）
+mkdir -p ~/x88Prox3 && cd ~/x88Prox3
+B="$WEBDAV_URL/sata11-18072858035/x88Prox3"
+for f in Image config-7.2.12-x88-sm1 System.map-7.2.12-x88-sm1 install.sh MD5SUMS MODULES-MD5SUMS; do
+  curl -s -u "$WEBDAV_USER:$WEBDAV_PASS" -O "$B/$f"
+done
+# 模块没有 tar 包，只能按清单逐条取（清单本身就是完整文件列表，§23 的坑）
+curl -s -u "$WEBDAV_USER:$WEBDAV_PASS" "$B/MODULES-MD5SUMS" -o MODULES-MD5SUMS
+awk '{print $2}' MODULES-MD5SUMS | while read -r p; do
+  mkdir -p "$(dirname "$p")"
+  curl -s -u "$WEBDAV_USER:$WEBDAV_PASS" "$B/$p" -o "$p"
+done
+for m in modules.order modules.builtin modules.builtin.modinfo; do   # 3 个非 .ko 元数据，清单里没有
+  curl -s -u "$WEBDAV_USER:$WEBDAV_PASS" -o "mod125/lib/modules/7.2.12-x88-sm1/$m" \
+    "$B/mod125/lib/modules/7.2.12-x88-sm1/$m"
+done
+md5sum -c MD5SUMS && md5sum -c MODULES-MD5SUMS               # 全套先自证，再碰盒子
+
+# 2) 装
 cd ~/x88Prox3
 ./install.sh -H root@192.168.1.125 --dry-run     # 只检查：md5、text_offset、/boot 空间、dtb/SoC/root=、initrd 源
 ./install.sh -H root@192.168.1.125               # 真装：模块 → depmod → config/System.map → initrd → zImage-<ver> → uInitrd-<ver> → 切槽
@@ -1760,3 +1786,113 @@ term_wake : kill -CONT + kill -WINCH（解冻并要求整屏重绘，否则是�
 
 验收（125 实测）：点视频 → 1080p 原样起播、无 lite 残影；点 lite → TUI 正常
 上屏（不是冻结帧）；两处按 BACK 回桌面都干净；`lite-serve` 全程在线。
+
+## 23 备份唯一权威位置 = NAS `x88Prox3/`（2026-12-08 16:29 归档，本机产物已删空）
+
+**结论先说：本机已经没有任何内核产物了。** `/x96-build`（源码树 `125-kernel` + `out125` + `mod125`）
+2026-12-08 16:26 整个删除；`~/x88Prox3`（160M 那套）16:29 搬到 NAS 后清空，现在只剩 5 个空目录、
+**0 个文件**。所以本文档里凡是 `/x96-build/...`、`~/x88Prox3/Image` 这类路径，都是**历史描述**，
+要东西只去下面这一个地方取。
+
+### 23.1 地址与凭据
+
+| 项 | 值 |
+|---|---|
+| 目录 | **`dav://192.168.1.53:5005/sata11-18072858035/x88Prox3`**<br>（curl 用 `http://192.168.1.53:5005/sata11-18072858035/x88Prox3`，同一路径） |
+| 凭据 | 本机 `~/.env` 的 `WEBDAV_USER` / `WEBDAV_PASS`、`WEBDAV_URL`（盒上同款在 `/root/.env`，§20） |
+| 归档时间 | 2026-12-08 16:29:17（服务器 `getlastmodified`） |
+| 总量 | 约 **1.47 GB**（其中出厂救援镜像 1.16 GB，其余 313 MB） |
+
+### 23.2 清单（`Depth:1` 实列，2026-12-08 16:31）
+
+| 文件 | 大小 (B) | md5 / 保护 | 说明 |
+|---|---|---|---|
+| `Image` | 40,606,208 | `75ef4b208ebdc693445df69989b1676f` | 现役内核，= 盒上 `/boot/zImage`（§9.4） |
+| `System.map-7.2.12-x88-sm1` | 7,879,886 | `e68480f632ccea563a89f76742b204ff` | 配 Image |
+| `config-7.2.12-x88-sm1` | 248,640 | `8c806df44c59f93d0d9b97512518dbac` | 与仓库 `configs/config-7.2.12-x88-sm1-X88-Pro-X3-20261208` 同 |
+| `MD5SUMS` | 156 | — | 上面三行的清单 |
+| `linux-7.2.12-x88-sm1-src.tar.zst` | 110,265,731 | `bfca9d8bc74160701b296765df5839d6` | 源码树快照，见 23.4 |
+| `SRC-MD5SUMS` | 67 | — | 源码包的清单 |
+| `install.sh` | 43,085 | **清单外，无 md5** | §12.7 那个装机脚本 |
+| `MODULES-MD5SUMS` | 286,051 | — | **2632 行**，模块清单，同时是取文件的完整列表 |
+| `mod125/` | 109,222,547 | 逐条见 `MODULES-MD5SUMS` | **2635 个文件**（2632 `.ko` + `modules.order` / `modules.builtin` / `modules.builtin.modinfo`） |
+| `usbrescue/` | 1,160 | **清单外，无 md5** | `aml_autoscript` 580 B + `boot.scr` 580 B，救砖盘引导脚本（§4.3） |
+| `Armbian_s905x3-x88-pro-x3_6.18.66.img.gz` | 1,215,875,952 | **清单外，无 md5** | 出厂救援镜像，12-06 07:20，做 U 盘救援盘用（§4.2） |
+
+### 23.3 归档完整性校验（2026-12-08 16:31 实测，全过）
+
+```
+md5sum -c  ← Image / System.map / config / src.tar.zst     4/4 成功
+zstd -t    ← src.tar.zst                                   OK（解出 699,750,400 B，50651 条目）
+随机 60 个 .ko 按清单 GET 重算 md5                            60/60 一致（下载 2.3 MB）
+按清单逐条取目录 + md5sum -c（取前 15 条实测）                  15/15 通过
+出厂镜像 head/tail 各 1 MB 取样 + 头字节                       1f 8b 08 08（gzip 魔数正常）
+```
+
+**三个坑（下次别重踩）：**
+
+1. **服务器禁 `Depth: infinity`**，`PROPFIND` 直接 `403`。列深目录只能逐层 `Depth: 1` 递归。
+2. **`PROPFIND` 会少报条目。** 递归列 `kernel/net/netfilter/` 只回来 160 个 `.ko`，清单是 164 个；
+   少报的 `xt_dscp` / `xt_hl` / `xt_rateest` / `xt_tcpmss` 我直接 `GET` 全在、md5 全对。
+   → **判完整性只认 md5 清单 + 直接 GET，不认列目录计数**（列目录的差 1~4 条是假警）。
+3. **清单外还有三个大件没保护**：`install.sh`、`usbrescue/`、1.16 GB 的出厂镜像。
+   它们没有 md5 记录，将来要是坏了没法凭清单发现，改动前先自己补一条 `sha256sum`。
+
+### 23.4 源码包长什么样（决定了怎么解）
+
+```
+顶层只有一个目录：linux-7.2.12-x88-sm1/
+条目 50651；VERSION/PATCHLEVEL/SUBLEVEL = 7 / 2 / 12，EXTRAVERSION 空
+树内没有 .config（出树构建，构建配置只在 out125/.config，已随之删除）
+arch/arm64/configs/ 里只有通用三件：defconfig / hardening.config / virt.config
+  ⚠️ §9.4 曾写「源码树里没有 arch/arm64/configs/」，实查是错的，已改
+drivers/staging/media/meson/vdec/ 有 30 个条目（vdec 内建前的树内原版，§19）
+```
+
+解包与重编（路径换成新的 `~/b125`，旧的 `/x96-build/*` 不再存在）：
+
+```sh
+set -a; . ~/.env; set +a
+B="$WEBDAV_URL/sata11-18072858035/x88Prox3"
+mkdir -p ~/b125/out125 && cd ~/b125
+curl -s -u "$WEBDAV_USER:$WEBDAV_PASS" -O "$B/linux-7.2.12-x88-sm1-src.tar.zst"
+echo "bfca9d8bc74160701b296765df5839d6  linux-7.2.12-x88-sm1-src.tar.zst" | md5sum -c
+tar --zstd -xf linux-7.2.12-x88-sm1-src.tar.zst          # → ./linux-7.2.12-x88-sm1/
+cp ~/kernel/configs/config-7.2.12-x88-sm1-X88-Pro-X3-20261208 out125/.config
+cd linux-7.2.12-x88-sm1
+make O=../out125 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+make O=../out125 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j6 Image modules
+```
+
+### 23.5 只装内核、不重编：从 NAS 一键取回整套
+
+```sh
+set -a; . ~/.env; set +a
+B="$WEBDAV_URL/sata11-18072858035/x88Prox3"
+mkdir -p ~/x88Prox3 && cd ~/x88Prox3
+for f in Image config-7.2.12-x88-sm1 System.map-7.2.12-x88-sm1 install.sh MD5SUMS MODULES-MD5SUMS; do
+  curl -s -u "$WEBDAV_USER:$WEBDAV_PASS" -O "$B/$f"
+done
+# 模块没有 tar 包 → 按清单逐条取（清单就是完整文件列表，坑 2）
+awk '{print $2}' MODULES-MD5SUMS | while read -r p; do
+  mkdir -p "$(dirname "$p")"
+  curl -s -u "$WEBDAV_USER:$WEBDAV_PASS" "$B/$p" -o "$p"
+done
+for m in modules.order modules.builtin modules.builtin.modinfo; do   # 3 个元数据，清单里没有
+  curl -s -u "$WEBDAV_USER:$WEBDAV_PASS" -o "mod125/lib/modules/7.2.12-x88-sm1/$m" \
+    "$B/mod125/lib/modules/7.2.12-x88-sm1/$m"
+done
+md5sum -c MD5SUMS && md5sum -c MODULES-MD5SUMS        # 先自证，再碰盒子
+chmod +x install.sh
+./install.sh -H root@192.168.1.125 --dry-run          # 见 §12.7
+```
+
+### 23.6 老路径对照（看到这些就当历史，别再去找）
+
+| 老路径 | 状态 | 现在在哪 |
+|---|---|---|
+| `/x96-build/125-kernel`（源码树） | 2026-12-08 16:26 删除 | NAS `linux-7.2.12-x88-sm1-src.tar.zst` |
+| `/x96-build/out125`（`O=` 构建目录 + `.config`） | 同上删除 | 需按 23.4 重建（config 从仓库 `configs/` 拷） |
+| `/x96-build/mod125`（模块暂存，112M） | 同上删除 | NAS `mod125/` |
+| `/x96-build/build125-c.log`（0 报错编译日志） | 同上删除 | 无副本，结论保留在 §9.4 |
+| `~/x88Prox3/{Image,System.map,config,MD5SUMS,MODULES-MD5SUMS,install.sh,mod125}` | 16:29 搬到 NAS 后清空，只剩空 `mod125/` 骨架（0 文件） | NAS `x88Prox3/`（23.1） |
