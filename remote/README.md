@@ -543,9 +543,22 @@ curl -s -XPOST 127.0.0.1:8081/api/send -d '{"text":"/status","enter":false}'
   `EPERM`。它也是这个站点唯一的「写」能力：能敲字就能敲命令，所以 8081 只该在内网。
 - keybd 焦点靠 400ms 内的探测缓存，偶尔回空；页面侧在 mpv 有曲目时兜底显示 `music`。
 - 端口 8081 是写死的（`listen 8081 default_server`），和 8080（配置页）/ 8765（lite serve）错开。
-- 只监听全地址、无鉴权，仅限内网。要外网必须自己套 TLS + 认证。
-- `/api/` 的鉴权只有一个可选的 `bridge.token`（回环免 token）。手机 / 跨网段访问
-  建议只在 8081 页面上玩，别把 8080 暴露出去。
+- **两个站点都只放局域网**（`site-remote.conf` / `site-setup.conf` 的 server 块里
+  `allow 127.0.0.1; allow ::1; allow 192.168.1.0/24; deny all;`）。理由：8081 的
+  `/api/send` 能把任意文本注入 lite 的 tty，等于 root shell 入口，而 `remote.lua`
+  的 `dispatch()` **没有任何身份闸**（只有 `bridge.policy` 的 capability 闸，那个闸
+  管的是「哪个 backend 能干什么」，不是「你是谁」）。所以「谁能连进来」就是唯一边界。
+  换网段（比如改成 10.0.0.0/8）只改这两行，`nginx -s reload` 即可。
+- `listen 8081` 不写地址 = 只听 IPv4 全地址（`0.0.0.0`）；**没有** `listen [::]:8081`，
+  所以 IPv6 连不上（实测 exit 7），不会从 IPv6 侧绕过 allow/deny。
+- 坑：`location = /healthz` 原来用 `return 200`，而 `return` 在 **rewrite 阶段**就结束请求，
+  跑不到 access 阶段 → server 级 `allow/deny` 被整条绕过（白名单外的源地址仍拿到 200）。
+  现已改成 `content_by_lua_block { ngx.print("ok\n") }`，走 content 阶段，边界一致。
+- 鉴权现状（别被 README 旧话骗）：8080 的 `api.lua` **有** token 逻辑，但读的是
+  `/opt/remote/conf/bridge.token`，**该文件不存在 = 不校验**（当前就是不存在，回环还额外豁免）；
+  8081 的 `remote.lua` 里 `token` 出现 0 次。要真做身份认证，两个站都得补。
+- 下面这条是历史说法，保留作参照：`/api/` 的鉴权只有一个可选的 `bridge.token`（回环免 token）。
+  手机 / 跨网段访问建议只在 8081 页面上玩，别把 8080 暴露出去。
 - 控制面只做「转发 + 闸」，不替 app 状态兜底：桌面睡着时 `app.capture` 会超时，
   该后端记 `online:false`，不会假报成功。
 - `/api/feed` 只读 `$LITE_SESSIONS`（默认 `/root/.local/share/lite/sessions`），
