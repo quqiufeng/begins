@@ -3,7 +3,7 @@
 > 这份**从 `x98h-AGENTS.md` 拆出来**（原件 §16，2026-12-08）。原因：lite 每轮注入项目说明有上限
 > `LITE_INSTRUCTIONS_CHARS=20000`（`lite-serve.service.d/10-instructions.conf`），塞在 26KB 文件
 > 末尾会被**静默切掉**——agent 读不到就等于「不会自己创建 app」。
-> **要用就 `read /root/AGENTS-newapp.md` 读全 155 行，别只 grep 关键词。**
+> **要用就 `read /root/AGENTS-newapp.md` 读全全文，别只 grep 关键词。**
 
 「加个 app」在这台机器上**不是**写个二进制塞进 `/opt` 就完事。开机后它要能被三拨人叫醒：
 遥控（keybd）、桌面书架（desktop）、HTTP/手机（openresty → bridge）。三层都登记了，才算**进了系统**。
@@ -134,7 +134,9 @@ curl -s localhost:8080/api/backends | grep -o '"photo"[^}]*'
 curl -s -X POST localhost:8080/api/keybd/apps
 curl -s -X POST localhost:8080/api/keybd/key -d '{"name":"OK"}'
 # 5 桌面格子点得开、屏被它占了
-curl -s -X POST localhost:8080/api/desktop -d '{"cmd":"click","id":"select.相册"}'
+# 注意：select.<名字> 只是把光标移过去（main.lua:663），不会起进程！
+# 要真拉起必须 open.<名字>（走 defer(open_current)）或点 nav.ok。
+curl -s -X POST localhost:8080/api/desktop -d '{"cmd":"click","id":"open.相册"}'   # 应答里应有 "deferred":true
 curl -s localhost:8080/api/desktop | grep -o '"screen":{[^}]*}'
 # 6 退出后桌面真回来了（Restart=always）
 sleep 2; curl -s localhost:8080/api/box | head -c 300
@@ -153,3 +155,10 @@ sleep 2; curl -s localhost:8080/api/box | head -c 300
 | `/api/<name>` 502 | socket 名字对不上（`sock_path()` 支持 `%d` 模板，别写死 pid）、或回的不是一行 JSON |
 | 手势/键能到但动作错 | `keys/<name>.lua` 的键码表覆盖了 `M.map`（keys 优先级更高），改 keys 不改 app |
 | 重启后消失 | 没进 `MANIFEST` / 没 `enable` unit → 只在当前会话现推的那份 |
+| 直出 app 起来了、进程在、`driver=KMSDRM`、CRTC 上也是它的 fb，但屏全黑 | ①主循环里没有 `SDL_PumpEvents()` → KMSDRM 的页翻永远不推进，画的那帧到不了扫描输出；②全屏用了 `FULLSCREEN_DESKTOP`（不 modeset）而桌面 yield 后没留下可用 CRTC 状态 → 必须 `real_mode=true`，且请求尺寸取 `SDL_GetCurrentDisplayMode(0)` |
+| 抓图判"全黑"但其实有字 | 判据别只看 PNG 头部：`clear` 成黑底后顶部几十行本来全是 0。要整帧统计（`raw[::3]` 的 nonzero / distinct / max），文字色会作为 `max` 露出来 |
+
+直出 app 的最小可用骨架（上面两个坑都已修好、整链验收过）：
+`desktop/sample/hello.lua`（盒上跑的是 `/opt/hello/hello.lua`）。抄它时只要改 `TEXT`/`draw()`
+和 socket 名，别自己重写 SDL 初始化那段。它自带 `HELLO_ONCE=/tmp/x.png SDL_VIDEODRIVER=dummy`
+离屏自检（不需要屏也能验"我画出来了"）。
