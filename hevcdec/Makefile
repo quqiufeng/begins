@@ -39,16 +39,18 @@ GL_CFLAGS := -O2 -Wall -Wformat
 
 # 播放器 = 主循环 + Renderer 分发 + 两个后端 + vout
 PLAY_SRC := v4l2hevc.c h264fix.c spscolor.c render.c render_drm.c render_gl.c vout.c vout_mode.c aout.c pctl.c osd.c sub.c
+# 二进制入口只有 player_cli.c 的 main()（库模式 -DPLAYER_LIB 会把它编掉）
+BIN_SRC  := $(PLAY_SRC) player_cli.c
 PLAY_HDR := h264fix.h render.h vout.h vout_mode.h hdrcolor.inc csig.h spscolor.h aout.h pctl.h rcmap.h osd.h sub.h
 
-.PHONY: all clean modetest probe pctlffi drm gl vout voutprobe glselftest aout aoutprobe hdrselftest mpvctl rcd
+.PHONY: all clean lib modetest probe pctlffi drm gl vout voutprobe glselftest aout aoutprobe hdrselftest mpvctl rcd
 
 all: $(BIN)
 
 # 本机：只有 drm 后端（没有 EGL/GBM 开发包），render_gl.c 编成 stub
 ifeq ($(CROSS),0)
-$(BIN): $(PLAY_SRC) $(PLAY_HDR)
-	$(CC) $(CFLAGS) -DUSE_DRM -DAOUT_EMBED -pthread -o $@ $(PLAY_SRC) $(LDLIBS) \
+$(BIN): $(BIN_SRC) $(PLAY_HDR)
+	$(CC) $(CFLAGS) -DUSE_DRM -DAOUT_EMBED -pthread -o $@ $(BIN_SRC) $(LDLIBS) \
 	  -lass -lfontconfig -lfreetype
 else
 # aarch64：两个后端都在同一个二进制里，运行期 RENDER= 选
@@ -63,10 +65,10 @@ AV_LIBS := $(FFSRC)/libavformat/libavformat.a $(FFSRC)/libavcodec/libavcodec.a \
 AV_DEPS := $(wildcard $(FFBUILD)/chew/libav*/libav*.a) avdec.c avdec.h
 AV_CFLAGS := -DHAVE_AVDEC -I$(FFSRC)
 
-$(BIN): $(PLAY_SRC) glout.c avdec.c compat_glibc.c $(PLAY_HDR) avdec.h $(GL_LIBS) $(SUB_LIB) $(AV_DEPS)
+$(BIN): $(BIN_SRC) glout.c avdec.c compat_glibc.c $(PLAY_HDR) avdec.h $(GL_LIBS) $(SUB_LIB) $(AV_DEPS)
 	$(CC) $(GL_CFLAGS) -rdynamic -DUSE_DRM -DAOUT_EMBED -DHAVE_GLOUT -DGLOUT_NO_MAIN \
 	  -pthread $(AV_CFLAGS) -o $@ \
-	  $(PLAY_SRC) glout.c avdec.c compat_glibc.c \
+	  $(BIN_SRC) glout.c avdec.c compat_glibc.c \
 	  -idirafter /usr/include -idirafter /usr/include/libdrm -lm $(GL_LIBS) \
 	  -L$(CROSSLIB) -l:libass.so.9 -l:libfontconfig.so.1 -Wl,--allow-shlib-undefined \
 	  $(AV_LIBS) $(FFBUILD)/sysroot/lib/libz.a $(FFBUILD)/sysroot/lib/libdrm.a -lpthread -lm
@@ -75,6 +77,32 @@ endif
 # 老命令的别名：drm/gl 不再是两个二进制，只是同一个二进制的两个后端
 drm: $(BIN)
 gl: $(BIN)
+
+# ── libplayer.so：同一份引擎的库形态（LuaJIT FFI 用） ────────────────────
+# 二进制和 .so 的差别只有 -DPLAYER_LIB 与入口：库模式没有 main()
+# （player_cli.c 的 main 被条件编译掉），引擎由 player_api.c 起线程调
+# player_engine_main()。解码/上屏/音频/字幕/pctl 全是同一份目标文件，
+# 不存在"库和二进制行为不一样"。
+LIB     := libplayer$(if $(filter 1,$(CROSS)),-aarch64,).so
+LIB_SRC := $(PLAY_SRC) player_api.c
+LIB_HDR := $(PLAY_HDR) player_api.h player_lib.h
+LIB_CFLAGS := $(GL_CFLAGS) -fPIC -shared -DPLAYER_LIB -Wl,-Bsymbolic
+
+lib: $(LIB)
+
+ifeq ($(CROSS),0)
+$(LIB): $(LIB_SRC) $(LIB_HDR)
+	$(CC) $(LIB_CFLAGS) -Wl,-soname,$(LIB) -DUSE_DRM -DAOUT_EMBED -pthread -o $@ \
+	  $(LIB_SRC) $(LDLIBS) -lass -lfontconfig -lfreetype
+else
+$(LIB): $(LIB_SRC) glout.c avdec.c compat_glibc.c $(LIB_HDR) avdec.h $(GL_LIBS) $(SUB_LIB) $(AV_DEPS)
+	$(CC) $(LIB_CFLAGS) -DUSE_DRM -DAOUT_EMBED -DHAVE_GLOUT -DGLOUT_NO_MAIN \
+	  -pthread $(AV_CFLAGS) -Wl,-soname,$(LIB) -o $@ \
+	  $(LIB_SRC) glout.c avdec.c compat_glibc.c \
+	  -idirafter /usr/include -idirafter /usr/include/libdrm -lm $(GL_LIBS) \
+	  -L$(CROSSLIB) -l:libass.so.9 -l:libfontconfig.so.1 -Wl,--allow-shlib-undefined \
+	  $(AV_LIBS) $(FFBUILD)/sysroot/lib/libz.a $(FFBUILD)/sysroot/lib/libdrm.a -lpthread -lm
+endif
 
 # GL 路径自检（EGL/GBM/panfrost/dmabuf 导入 + vblank 量化），不动 glout.c 的 API
 GLSELF := glselftest-aarch64
@@ -214,7 +242,7 @@ clean:
 	      aout aout-aarch64 aoutctl aoutctl-aarch64 aoutprobe-aarch64 \
 	      mpvctl mpvctl-aarch64 rcinputd rcinputd-aarch64 \
 	      vout.o vout-aarch64.o voutprobe voutprobe-aarch64 modetest raptest autest hdr-selftest hcvisual osdtest osd.ppm \
-	      libpctl.so libpctl-aarch64.so
+	      libpctl.so libpctl-aarch64.so libplayer.so libplayer-aarch64.so
 
 # 字幕离线自检：把 sub.c 渲的一帧烘成 PPM（黑底+字），验缺字体替换/SUB_FONT
 SUBST_BIN := subselftest$(if $(filter 1,$(CROSS)),-aarch64,)

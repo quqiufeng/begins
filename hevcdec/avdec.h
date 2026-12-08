@@ -6,6 +6,7 @@
 #ifndef AVDEC_H
 #define AVDEC_H
 
+#ifdef HAVE_AVDEC
 /* 打开 + seek 到 ss 秒（ss<=0 从 0 开始）。返回 0 成功。 */
 int avdec_open(const char *path, double ss);
 /* 取下一帧：fd/off_y/off_c 指向解码器 dmabuf（NV12，Y/UV 同一 fd 两段）。
@@ -20,7 +21,7 @@ unsigned avdec_height(void);
 double avdec_fps(void);
 void avdec_close(void);
 
-#ifndef HAVE_AVDEC
+#else
 /* 没链 ffmpeg（本机 x86 构建）时的空实现：AVDEC= 这条路直接不可用，
  * 其余播放路径一行都不受影响。 */
 static inline int avdec_open(const char *p, double s)
