@@ -850,6 +850,7 @@ GL 在 2560x1440 上缩放 + shader tone mapping → DRM 主平面 1:1（DPU 0x�
 | 12-07 22:19 | `49f5fc9` | 运行期看护 USB 声卡：掉了自己断电重枚举（service + timer + 96 rules）。 |
 | 12-07 22:40 | `9ebd2f1` | 复位改**断根口** —— 外接 hub 上 `disable` 不断 VBUS，得动根口。 |
 | 12-08 07:39 | `8ee5e9c` | 声卡不在时**退避重试**，且绝不掐掉挂 HID 的端口。 |
+| 12-08 14:55 | （未提交，见 §18） | **`*-port*/disable` 在本内核不存在，原来两条断电路径全是空转**；改为根 hub 解绑/回绑，并修 `cards()` 认错卡、`carries_hid()` 目录反推两个真 bug。 |
 
 ### 15.4 键鼠 / 桌面（1 个）
 
@@ -1163,3 +1164,111 @@ ffmpeg -y -f rawvideo -pix_fmt bgra -s 2560x1440 -i /tmp/a.raw \
      本来就看不见。收益不抵复杂度，判定不做。
 - §13.5 的对照总表、§16.4 的「唯一还站得住的嫌疑（要编内核的那条）」都应视为
   **已被 §17 覆盖**，不要再照着编内核。
+
+## 18. USB 声卡静音：根因与修复（2026-12-08 14:55，已验证出声）
+
+**一句话：不是「重启不彻底」，是断电扳手在这台机器上根本不存在。** 两个脚本
+（开机 `usb-audio-reset.sh`、运行期 `usb-audio-guard.sh`）都靠
+`/sys/bus/usb/devices/<hub>/<hub>-port<n>/disable` 断 VBUS，而 125 跑的
+`7.2.12-x88-sm1` 下 `/sys/devices` 里**一个 `*-port*` 目录都没有**。于是 guard
+装了三天一次都没真正动过端口，reset 每次都静默落进「不断电」的 `authorized`
+兜底，还照样打印「复位完成」。**唯一能救的扳手是人手拔插** —— 这就是为什么每次
+开机都哑、一拔就好。
+
+### 18.1 现象（改之前）
+
+- 起播日志固定一行：`aout: 起播时没有可用的声卡 /dev/snd/pcmC0D0p —— 先静默，插上自动续`，
+  于是 `PACE: 配速转兜底（声音停走）` 一路按视频帧配速（见 §8）。
+- **每次重启必哑**，必须物理拔插一次 USB 声卡才出声。
+- 拉 mixer 无效：`amixer -c 0 sget PCM` 本来就是 `63 [100%] [0.00dB] [on]`，没静音、
+  没被压低 —— 所以「音量没拉满」这条假设一开始就该排除。
+
+### 18.2 现场证据（先量，再改）
+
+```sh
+# 1) 设备枚举是好的：不是没插、不是认不出
+cat /proc/asound/cards            #  0 [LC2100]: USB-Audio - LC2100  (usbid 262a:0001)
+cat /proc/asound/card0/usbid      #  262a:0001
+# 2) 端口电与连接都在：connect enable power highspeed
+cat /sys/bus/usb/devices/1-2.1/port/...    # → 0x0503（125 实测口径）
+# 3) 关键否定证据：断电扳手不存在
+ls -d /sys/bus/usb/devices/*/*-port*/   # → 无匹配（一个都没有）
+```
+
+把 1)+2) 和 3) 并起来读，结论只有一个：**设备挂得好好的，只是 DAC 的模拟级没有
+重新初始化**（analog 部分靠 VBUS 掉电才归位），而软件手里没有任何能断 VBUS 的节点。
+
+### 18.3 根因链（四环，缺一不哑）
+
+| 环 | 代码位置 | 实际发生的事 |
+|---|---|---|
+| ① 内核没有端口节点 | `7.2.12-x88-sm1` 未导 `*-port*`（`wHubCharacteristic` 有 PPPS，但 sysfs 口子没建） | `echo 1 > .../disable` 这条路从根上不存在 |
+| ② guard 的主循环空转 | `usb-audio-guard.sh` `for _pd in /sys/bus/usb/devices/*/*-port*/disable` | glob 不匹配 → **循环体一次都不进** → 直接落到「所有安全端口都试过」→ 退避计数器 60→900s 无限翻倍 |
+| ③ reset 静默降级 | `usb-audio-reset.sh` `hubport_of_usbdev()` 返回空 → `else` 分支 | 走 `authorized 0→1`。**authorized 只做端口 reset + 重新枚举，不断 VBUS**，DAC 模拟级不动 → 仍无声，但日志照打「复位完成」 |
+| ④ 只有拔插能救 | 物理断 VBUS | 只有这一条路能让模拟级归位，所以「拔一下就好」 |
+
+另外两个**真 bug**（不是设计取舍，是写错了，顺手一起修）：
+
+1. **`cards()` 只认 VIDPID**。125 上同一时刻还挂着 `4c4a:4155`（Jieli，只带采集端点）。
+   认错的后果是：对着采集卡复位、对采集卡拉 mixer，**播放卡反而没人管**。
+   正确判据 = 有 `usbid`（真 USB 卡）**且**有 `/dev/snd/pcmC<n>D0p`（真能出声）。
+2. **`carries_hid()` 的目录反推写错**：
+   `basename $(dirname $(dirname "1-2-port2"))` 推出的是 `devices`（因为
+   `dirname` 只削一层，`…/devices/1-2` 的 `dirname` 是 `…/devices`），于是去
+   `/sys/bus/usb/devices/devices.2/*/bInterfaceClass` 找 HID —— 永远找不到 →
+   **永远返回「无 HID」**，HID 保护形同虚设。正确写法是只削一层：
+   `basename $(dirname "…/1-2/1-2-port2")` = `1-2`。
+
+### 18.4 修复原理：唯一有效扳手 = 根 hub 解绑 / 回绑
+
+```sh
+echo usb1 > /sys/bus/usb/drivers/usb/unbind   # 拆掉整条根 hub
+sleep 12
+echo usb1 > /sys/bus/usb/drivers/usb/bind     # 重新枚举
+```
+
+- 为什么等于拔插：`usb1` 是**根 hub**，它下行口的供电由主控 PPPS 直控。整条
+  hub 解绑 = 所有根口 VBUS 一起断，比「断某个下游口」覆盖更彻底。
+- `usb1` 从哪来：`readlink -f /sys/class/sound/card0/device` 里含 `usbN` 的那一段
+  （`root_hub_of()` / `root_hub_of_dev()`）。卡本身枚举正常时先记进
+  `/run/usb-audio-roothub`，掉了以后**端口目录已经不存在，只能靠这根记录**找扳手
+  —— 这是本次最关键的改动。
+- **必须**的风险控制（三条，缺一条就可能把机器搞成没键鼠）：
+  1. **回绑无条件执行**：解绑前先挂一个 detached 看门狗
+     `setsid sh -c "sleep $((POWEROFF_SECS+15)); [ -e /sys/bus/usb/devices/usb1 ] || echo usb1 > .../bind"`。
+     主脚本被 kill / OOM / 超时都不会让 `usb1` 永久消失（2.4G 遥控与键鼠也在这条
+     总线上，回绑失败=再没人能救）。
+  2. **`/run/usb-audio-busy` 锁**：reset 故意断电 12s 期间 guard 不插手，否则两边
+     抢同一根总线会把重新枚举打断；超过 90s 的锁当陈货忽略。
+  3. **退避保留**（60→900s，成功即清零）：声卡真的物理掉了时，不能每 30s 给整条
+     USB 链断一次电（12-08 之前实测 03:03 起每 23 秒一轮，遥控被反复拔插）。
+
+### 18.5 落到哪两处
+
+| 文件（仓库源） | 改动 |
+|---|---|
+| `desktop/deploy/usb-audio-guard.sh` | 新增 `root_hub_of()` / `record_root()` / `cycle_root()`；卡在时也 `record_root`；`cards()` 改为 `usbid + pcmC<n>D0p`（`VIDPID` 变可选过滤）；修 `carries_hid()` 的 `dirname` 层级；端口循环试完仍没卡 → 走 `cycle_root` 真放电 |
+| `desktop/deploy/usb-audio-reset.sh` | 新增 `root_hub_of_dev()`；`hubport_of_usbdev()` 返回空时不再退 `authorized`，改走根 hub 解绑/放电/回绑（同样带看门狗）；`$LOCK` 与 guard 共用 |
+
+部署：`scp` 到 `125:/opt/player/`，`sh -n` 过、`md5` 与仓库一致。
+`usb-audio-guard.timer` 已 `enable --now`（每 30s 一轮）。
+
+### 18.6 验证（不用听，看日志）
+
+```sh
+ssh root@192.168.1.125 'systemctl list-timers usb-audio-guard.timer --no-pager'
+ssh root@192.168.1.125 'journalctl -t usb-audio-guard -n 20 --no-pager'
+#   card0 在，已跑 unmute                     ← 正常守护
+#   根 hub usb1 放电后声卡回来了              ← 守护自己救回来了（本次新增路径）
+#   没有根 hub 记录（/run/usb-audio-roothub 空）← /run 被清过，手动跑一次 guard 即补上
+ssh root@192.168.1.125 'amixer -c 0 sget PCM | tail -2'   # 63/63 0.00dB on
+```
+
+注意 125 上**没有 pulse/pipewire**，播放器直写 ALSA 节点 `/dev/snd/pcmC0D0p`，
+`play.sh:210` 起播时自动把 USB 卡选成 `AOUT_DEV` —— 所以在「软件层」看起来一切
+正常的同时，硬件层可以整条链全哑，这正是本次现象容易被误判成「播放器 bug」的原因。
+
+### 18.7 一句话
+
+**`authorized` 不是拔插，端口 `disable` 在这台内核上根本不存在；要复位 USB 声卡
+只有「根 hub 解绑→等待→回绑」一条路，而回绑必须由一个独立进程兜底。**

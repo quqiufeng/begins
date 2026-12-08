@@ -94,6 +94,22 @@ top_usbdev() {
 # 从 usb device 目录（…/1-2/1-2.1）推出它所在 hub 端口的 sysfs 目录
 # （…/1-2/1-2:1.0/1-2-port1）。端口号 = devpath 最后一段的点后数字，
 # 上级 = 承载它的 hub 设备，hub 的 interface 目录里才有 port 子目录。
+# 从一个 USB 设备目录反推它挂在哪条根 hub 下（usb1 / usb2 …）。
+# 端口 disable 节点不存在时的唯一扳手。
+root_hub_of_dev() {
+	_p=$(readlink -f "$1" 2>/dev/null) || return 1
+	[ -n "$_p" ] || return 1
+	_oifs=$IFS; IFS=/
+	for _seg in $_p; do
+		case "$_seg" in
+			usb[0-9]*) _hub=$_seg ;;
+		esac
+	done
+	IFS=$_oifs
+	[ -n "${_hub:-}" ] && { printf '%s' "$_hub"; return 0; }
+	return 1
+}
+
 hubport_of_usbdev() {
 	_dp=$(basename "$1")     # 1-2.1 / 1-2
 	case "$_dp" in
@@ -161,12 +177,34 @@ for _c in /proc/asound/card[0-9]*; do
 			say "card$_card 12s 内没回来，仍按原卡号继续"
 		fi
 	else
-		# 没有 hub 端口 disable（挂在 root hub 上 / 内核没开 PPPS）：
-		# 只能退回 authorized，聊胜于无，但别指望它救 DAC 的模拟级。
-		say "card$_card 没有端口 disable 节点，退回 authorized 复位（不断电，可能无声）"
-		echo 0 >"$_d/authorized" 2>/dev/null || { say "写 $_d/authorized 失败，跳过"; continue; }
-		sleep 1
-		echo 1 >"$_d/authorized" 2>/dev/null || { say "重新授权失败，跳过"; continue; }
+		# 没有 hub 端口 disable 节点：本内核（7.2.12-x88-sm1）实测 /sys/devices 下
+		# 一个 *-port* 目录都没有 —— 原来这里退回 authorized，authorized 不断 VBUS，
+		# DAC 模拟级不会重新初始化，所以每次开机都无声，必须手拔一次。
+		# 真扳手 = 整条根 hub 解绑再回绑（根口 PPPS 断电）。
+		_rh=$(root_hub_of_dev "$_d") || _rh=""
+		if [ -n "$_rh" ] && [ -w /sys/bus/usb/drivers/usb/unbind ]; then
+			say "card$_card 无端口节点，改走根 hub $_rh 解绑/${POWEROFF_SECS}s/回绑（真断电）"
+			: >"$LOCK" 2>/dev/null || true
+			setsid sh -c "sleep $((POWEROFF_SECS + 20)); [ -e /sys/bus/usb/devices/$_rh ] || echo $_rh > /sys/bus/usb/drivers/usb/bind" >/dev/null 2>&1 &
+			echo "$_rh" >/sys/bus/usb/drivers/usb/unbind 2>/dev/null || { say "unbind $_rh 失败"; rm -f "$LOCK"; continue; }
+			sleep "$POWEROFF_SECS"
+			echo "$_rh" >/sys/bus/usb/drivers/usb/bind 2>/dev/null || say "bind $_rh 失败"
+			_w=0
+			while [ "$_w" -lt 40 ]; do
+				sleep 0.5
+				_w=$((_w + 1))
+				[ -e "/proc/asound/card$_card/usbid" ] && break
+			done
+			rm -f "$LOCK"
+			[ -e "/proc/asound/card$_card/usbid" ] && say "card$_card 已重新枚举（根 hub 放电复位）" \
+				|| say "card$_card 放电后没回来"
+		else
+			# 拿不到根 hub（理论上不该发生）：退回 authorized，聊胜于无。
+			say "card$_card 拿不到根 hub，退回 authorized 复位（不断电，大概率无声）"
+			echo 0 >"$_d/authorized" 2>/dev/null || { say "写 $_d/authorized 失败，跳过"; continue; }
+			sleep 1
+			echo 1 >"$_d/authorized" 2>/dev/null || { say "重新授权失败，跳过"; continue; }
+		fi
 	fi
 	_n=$((_n + 1))
 done

@@ -34,15 +34,75 @@ POWEROFF_SECS=${POWEROFF_SECS:-12}
 
 say() { logger -t usb-audio-guard "$*" 2>/dev/null; echo "usb-audio-guard: $*" >&2; }
 
-# 当前这颗卡的卡号列表（LC2100 的 usbid 是 262a:0001）
+# 当前"能出声"的 USB 卡卡号列表。
+# 判据 = 有 usbid（真 USB 卡）+ 有 playback 节点 /dev/snd/pcmC<n>D0p。
+# 不能只认 VIDPID：125 上同一时刻可能挂着只带采集端点的卡（4c4a:4155 Jieli），
+# 认错就会对着采集卡复位/拉 mixer，播放卡反而没人管。LC2100 = 262a:0001。
 cards() {
 	_found=""
 	for _c in /proc/asound/card[0-9]*; do
+		_n=${_c##*/card}
 		[ -e "$_c/usbid" ] || continue
-		[ "$(cat "$_c/usbid" 2>/dev/null)" = "$VIDPID" ] || continue
-		_found="$_found ${_c##*/card}"
+		[ -e "/dev/snd/pcmC${_n}D0p" ] || continue
+		if [ -n "${VIDPID:-}" ] && [ "$(cat "$_c/usbid" 2>/dev/null)" != "$VIDPID" ]; then
+			continue
+		fi
+		_found="$_found $_n"
 	done
 	printf '%s' "${_found# }"
+}
+
+# 声卡挂在哪条根 hub 下（usb1 / usb2 …）。端口 disable 节点不存在时的唯一扳手：
+# 整条根 hub 解绑再回绑 = 真断 VBUS（PPPS 根 hub 才有这个效果）。
+# 本内核（7.2.12-x88-sm1）实测 /sys/devices 下没有任何 *-port* 目录。
+root_hub_of() {
+	_p=$(readlink -f "/sys/class/sound/card$1/device" 2>/dev/null) || return 1
+	[ -n "$_p" ] || return 1
+	_oifs=$IFS; IFS=/
+	for _seg in $_p; do
+		case "$_seg" in
+			usb[0-9]*) _hub=$_seg ;;
+		esac
+	done
+	IFS=$_oifs
+	[ -n "${_hub:-}" ] && { printf '%s' "$_hub"; return 0; }
+	return 1
+}
+
+record_root() {
+	for _c in $(cards); do
+		_h=$(root_hub_of "$_c" 2>/dev/null) || continue
+		printf '%s\n' "$_h" >"${ROOTFILE:-/run/usb-audio-roothub}" 2>/dev/null
+		return 0
+	done
+}
+
+# 根 hub 解绑→等 POWEROFF_SECS→回绑。回绑必须无条件执行，否则整条 bus 永久死掉
+# （键鼠也在这条总线上，掉了就再没人能救）。所以先挂一个 detached 看门狗。
+cycle_root() {
+	_hub=$1
+	[ -w /sys/bus/usb/drivers/usb/unbind ] || { say "unbind 不可写，放弃"; return 1; }
+	: >"$_busy" 2>/dev/null || true
+	setsid sh -c "sleep $((POWEROFF_SECS + 15)); [ -e /sys/bus/usb/devices/$_hub ] || echo $_hub > /sys/bus/usb/drivers/usb/bind" >/dev/null 2>&1 &
+	say "根 hub $_hub 解绑，放电 ${POWEROFF_SECS}s"
+	echo "$_hub" >/sys/bus/usb/drivers/usb/unbind 2>/dev/null || { say "unbind $_hub 失败"; rm -f "$_busy"; return 1; }
+	sleep "$POWEROFF_SECS"
+	echo "$_hub" >/sys/bus/usb/drivers/usb/bind 2>/dev/null || say "bind $_hub 失败"
+	_i=0
+	while [ "$_i" -lt 30 ]; do
+		sleep 1
+		_i=$((_i + 1))
+		if [ -n "$(cards)" ]; then
+			_c=$(cards); _c=${_c%% *}
+			printf '%s:%s\n' "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" \
+				"$(cat "/proc/asound/card$_c/id" 2>/dev/null)" \
+				>"${RESET_STAMP:-/run/usb-audio-reset.stamp}" 2>/dev/null
+			rm -f "$_busy"
+			return 0
+		fi
+	done
+	rm -f "$_busy"
+	return 1
 }
 
 # 卡在时把所在 hub 端口路径记下来（掉线后靠它找断电扳手）
@@ -115,6 +175,7 @@ _cur=$(cards)
 
 if [ -n "$_cur" ]; then
 	record_port
+	record_root
 	# 卡是这一轮"从无到有"回来的 → mixer 一定是出厂值（47/63），拉满
 	if [ "$(cat "$STAMP" 2>/dev/null)" != "$_cur" ]; then
 		[ -x "$UNMUTE" ] && "$UNMUTE" >/dev/null 2>&1
@@ -148,8 +209,8 @@ fi
 # 一个端口能不能断：它下面挂着 HID（遥控接收器/键鼠）就绝不能断，
 # 否则救声卡的代价是把遥控一起拔掉。
 carries_hid() {
-	_hubdev=$(basename "$(dirname "$(dirname "$1")")")   # 1-2-port2 → 1-2
-	_pt=${1##*-port}                                      # 1-2-port2 → 2
+	_hubdev=$(basename "$(dirname "$1")")   # …/1-2/1-2-port2 → 1-2
+	_pt=${1##*-port}                        # 1-2-port2 → 2
 	for _h in /sys/bus/usb/devices/"$_hubdev"."$_pt"/*/bInterfaceClass; do
 		[ -e "$_h" ] || continue
 		[ "$(cat "$_h" 2>/dev/null)" = "03" ] && return 0
@@ -173,6 +234,18 @@ for _pd in /sys/bus/usb/devices/*/*-port*/disable; do
 	fi
 	replug "$_pd" && { rm -f "$_NF"; record_port; say "在 ${_pd##*/} 上找到声卡"; [ -x "$UNMUTE" ] && "$UNMUTE" >/dev/null 2>&1; exit 0; }
 done
+
+# ---- 端口扳手全部无效时：根 hub 解绑/回绑 ----
+# 本内核（7.2.12-x88-sm1）没有 *-port* 节点，上面的循环一次都不会进，
+# 也正因为如此 guard 装了三天从没真正救回过声卡。根 hub 解绑 = 真断 VBUS。
+_rh=$(cat "${ROOTFILE:-/run/usb-audio-roothub}" 2>/dev/null)
+if [ -n "$_rh" ] && [ -e "/sys/bus/usb/devices/$_rh" ]; then
+	cycle_root "$_rh" && { rm -f "$_NF" "$_ATT"; record_port; record_root;
+		say "根 hub $_rh 放电后声卡回来了"; [ -x "$UNMUTE" ] && "$UNMUTE" >/dev/null 2>&1; exit 0; }
+	say "根 hub $_rh 放电后卡仍未出现（大概率物理没插）"
+else
+	say "没有根 hub 记录（/run/usb-audio-roothub 空），跳过放电"
+fi
 
 echo "$((_n + 1))" >"$_NF" 2>/dev/null
 date +%s >"$_ATT" 2>/dev/null
