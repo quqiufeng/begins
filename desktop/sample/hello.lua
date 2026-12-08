@@ -210,10 +210,11 @@ local function main()
 		-- 表现是「进程活着、状态正常、屏上全黑」。桌面每帧 sdl.poll(ev) 所以看不出来。
 		sdl.lib.SDL_PumpEvents()
 		auto:poll()
-		if frames < 2 then
-			draw()
-			frames = frames + 1
-		end
+		-- 每帧都重画，不要「只补两轮就停」：实测补 2 帧仍黑，而 game.lua 每帧画
+		-- 就稳上屏。静态画面重画一次只是几个 quad，代价可以忽略；停手则一旦
+		-- 这段空窗期落在前两帧，屏上就永远停在空白帧。
+		draw()
+		frames = frames + 1
 		sdl.lib.SDL_Delay(20)
 	end
 	auto:close()

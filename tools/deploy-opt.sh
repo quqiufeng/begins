@@ -139,6 +139,11 @@ desktop/deploy/cma-guard.sh                     /opt/desktop/cma-guard.sh       
 desktop/wechat.conf                             /opt/desktop/wechat.conf                          644
 
 desktop/config.lua                              /opt/desktop/config.lua                           644
+# 小游戏（SDL 直出样板）：源码 desktop/sample/game.lua，盒子落 /opt/game。
+# 桌面的「游戏」格子靠 /opt/game/game.sh 是否存在决定出不出（config.lua），
+# keybd 的按键转发靠 /opt/keybord/apps/game.lua（随 keybord/ 目录一起推）。
+desktop/sample/game.lua                         /opt/game/game.lua                                644
+desktop/sample/game.sh                          /opt/game/game.sh                                 755
 desktop/main.lua                                /opt/desktop/main.lua                             644
 desktop/bin/vmoused.lua                         /opt/desktop/bin/vmoused.lua                      755
 desktop/bin/vmouse.lua                          /opt/desktop/bin/vmouse.lua                       755
