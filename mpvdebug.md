@@ -1167,13 +1167,24 @@ ffmpeg -y -f rawvideo -pix_fmt bgra -s 2560x1440 -i /tmp/a.raw \
 
 ## 18. USB 声卡静音：根因与修复（2026-12-08 14:55，已验证出声）
 
-**一句话：不是「重启不彻底」，是断电扳手在这台机器上根本不存在。** 两个脚本
-（开机 `usb-audio-reset.sh`、运行期 `usb-audio-guard.sh`）都靠
-`/sys/bus/usb/devices/<hub>/<hub>-port<n>/disable` 断 VBUS，而 125 跑的
-`7.2.12-x88-sm1` 下 `/sys/devices` 里**一个 `*-port*` 目录都没有**。于是 guard
-装了三天一次都没真正动过端口，reset 每次都静默落进「不断电」的 `authorized`
-兜底，还照样打印「复位完成」。**唯一能救的扳手是人手拔插** —— 这就是为什么每次
-开机都哑、一拔就好。
+**一句话：软件复位只能复位「数据链路 + 枚举」，复位不了 DAC 的模拟级；能让它
+活过来的只有 VBUS 真掉电，而这只 DAC 挂在总线供电的外接 hub 后面，盒子手里
+没有能断它电的扳手 —— 所以「一拔就好」。**
+
+> **2026-12-08 17:2x 复测修正（实测 > 本文旧结论）**：本节初版说「125 的
+> `7.2.12-x88-sm1` 下 `/sys/devices` 里一个 `*-port*` 目录都没有」，**这条是错的**。
+> 实测存在 9 个 `disable` 节点：
+> `1-0:1.0/usb1-port1..2`、`1-2:1.0/1-2-port1..4`、`2-0:1.0/usb2-port1`、
+> `1-2.1/port/disable`、`1-2.2/port/disable`。所以 §18.2 第 3 条判据、§18.3 表格
+> 第 ①/② 环、§18.4「解绑根 hub = 拔插」的推论都要按 **§18.8** 读。guard 的 glob
+> 今天能匹配上，`hubport_of_usbdev()` 也确实返回了节点（`1-2:1.0/1-2-port1`），
+> 脚本打「复位完成」不是兜底，是**真跑了端口 disable** —— 只不过端口 disable
+> 断的是数据链路，不是 VBUS。下面的历史记录保留，供对照「当时是怎么误判的」。
+
+两个脚本（开机 `usb-audio-reset.sh`、运行期 `usb-audio-guard.sh`）都靠
+`/sys/bus/usb/devices/<hub>/<hub>-port<n>/disable` 这条口子。**它只是
+`SetPortFeature(PORT_DISABLE)`，不改供电**；把机器救活靠的是人手拔插（VBUS 掉电 →
+DAC 芯片 POR），这就是为什么每次开机都哑、一拔就好。
 
 ### 18.1 现象（改之前）
 
@@ -1191,21 +1202,28 @@ cat /proc/asound/cards            #  0 [LC2100]: USB-Audio - LC2100  (usbid 262a
 cat /proc/asound/card0/usbid      #  262a:0001
 # 2) 端口电与连接都在：connect enable power highspeed
 cat /sys/bus/usb/devices/1-2.1/port/...    # → 0x0503（125 实测口径）
-# 3) 关键否定证据：断电扳手不存在
-ls -d /sys/bus/usb/devices/*/*-port*/   # → 无匹配（一个都没有）
+# 3) 复测（2026-12-08 17:2x，取代初版「无匹配」的错误结论）：节点其实在，9 个
+for p in /sys/bus/usb/devices/*/*-port*/disable /sys/bus/usb/devices/1-2.*/port/disable; do
+	[ -e "$p" ] && echo "有 $p"; done
+#   1-0:1.0/usb1-port1,/usb1-port2  ← 根口（才可能真断电）
+#   1-2:1.0/1-2-port1..4            ← 外接 hub 口（只发 PORT_DISABLE，VBUS 不动）
+# 4) 这只 DAC 挂在外接总线供电 hub 后面（不是直插盒子）
+readlink -f /sys/class/sound/card0/device
+#   …/usb1/1-2/1-2.1/1-2.1:1.1    ← 1-2 = "USB2.1 Hub"，bMaxPower=100mA
 ```
 
-把 1)+2) 和 3) 并起来读，结论只有一个：**设备挂得好好的，只是 DAC 的模拟级没有
-重新初始化**（analog 部分靠 VBUS 掉电才归位），而软件手里没有任何能断 VBUS 的节点。
+把 1)+2)+4) 并起来读：**设备挂得好好的、数据能进、mixer 全绿，只是 DAC 的模拟级
+没有重新初始化**（analog 部分靠 VBUS 掉电才归位）。3) 那条初版判据是错的，但
+**结论不变**：能匹配上的 9 个节点里，DAC 那条路径上没有一个会真断电（见 §18.8）。
 
 ### 18.3 根因链（四环，缺一不哑）
 
 | 环 | 代码位置 | 实际发生的事 |
 |---|---|---|
-| ① 内核没有端口节点 | `7.2.12-x88-sm1` 未导 `*-port*`（`wHubCharacteristic` 有 PPPS，但 sysfs 口子没建） | `echo 1 > .../disable` 这条路从根上不存在 |
-| ② guard 的主循环空转 | `usb-audio-guard.sh` `for _pd in /sys/bus/usb/devices/*/*-port*/disable` | glob 不匹配 → **循环体一次都不进** → 直接落到「所有安全端口都试过」→ 退避计数器 60→900s 无限翻倍 |
-| ③ reset 静默降级 | `usb-audio-reset.sh` `hubport_of_usbdev()` 返回空 → `else` 分支 | 走 `authorized 0→1`。**authorized 只做端口 reset + 重新枚举，不断 VBUS**，DAC 模拟级不动 → 仍无声，但日志照打「复位完成」 |
-| ④ 只有拔插能救 | 物理断 VBUS | 只有这一条路能让模拟级归位，所以「拔一下就好」 |
+| ① ~~内核没有端口节点~~ **（初版误判）** | `7.2.12-x88-sm1` **有** `*-port*/disable`，实测 9 个 | 节点在，`echo 1 > .../disable` 这条路是通的；但它只发 `PORT_DISABLE`，**不断 VBUS** → 见 §18.8 |
+| ② ~~guard 的主循环空转~~ **（初版误判）** | `for _pd in /sys/bus/usb/devices/*/*-port*/disable` | glob 今天能匹配 → 循环进得去、端口也真被 disable 过；**无效的原因不是空转，是断不了电** |
+| ③ reset 降级路径 | `hubport_of_usbdev()` 拿不到节点 → `authorized 0→1` | **authorized 只做端口 reset + 重新枚举，不断 VBUS**，DAC 模拟级不动 → 仍无声，但日志照打「复位完成」（挂外接 hub 时这条仍会走到） |
+| ④ 只有拔插能救 | 物理断 VBUS → 芯片 POR | 只有这一条路能让模拟级归位，所以「拔一下就好」（§18.8 有第三扳手的候选，未验证） |
 
 另外两个**真 bug**（不是设计取舍，是写错了，顺手一起修）：
 
@@ -1219,7 +1237,7 @@ ls -d /sys/bus/usb/devices/*/*-port*/   # → 无匹配（一个都没有）
    **永远返回「无 HID」**，HID 保护形同虚设。正确写法是只削一层：
    `basename $(dirname "…/1-2/1-2-port2")` = `1-2`。
 
-### 18.4 修复原理：唯一有效扳手 = 根 hub 解绑 / 回绑
+### 18.4 复位扳手：根 hub 解绑 / 回绑（复位链路，不是拔插）
 
 ```sh
 echo usb1 > /sys/bus/usb/drivers/usb/unbind   # 拆掉整条根 hub
@@ -1227,8 +1245,10 @@ sleep 12
 echo usb1 > /sys/bus/usb/drivers/usb/bind     # 重新枚举
 ```
 
-- 为什么等于拔插：`usb1` 是**根 hub**，它下行口的供电由主控 PPPS 直控。整条
-  hub 解绑 = 所有根口 VBUS 一起断，比「断某个下游口」覆盖更彻底。
+- ~~为什么等于拔插~~：初版写「整条 hub 解绑 = 所有根口 VBUS 一起断」——**这条是推论，
+  没有实测支撑**。实测解绑/回绑 `usb1` 之后：设备全部重枚举（DAC devnum 9→10、键鼠
+  `0957:0007` 一起回来，devnum 11），但**模拟级仍旧哑**。所以 unbind/bind 与端口
+  `disable` 是同一类扳手：**复位数据链路 + 枚举，不动 VBUS**。真正的差别见 §18.8。
 - `usb1` 从哪来：`readlink -f /sys/class/sound/card0/device` 里含 `usbN` 的那一段
   （`root_hub_of()` / `root_hub_of_dev()`）。卡本身枚举正常时先记进
   `/run/usb-audio-roothub`，掉了以后**端口目录已经不存在，只能靠这根记录**找扳手
@@ -1270,8 +1290,112 @@ ssh root@192.168.1.125 'amixer -c 0 sget PCM | tail -2'   # 63/63 0.00dB on
 
 ### 18.7 一句话
 
-**`authorized` 不是拔插，端口 `disable` 在这台内核上根本不存在；要复位 USB 声卡
-只有「根 hub 解绑→等待→回绑」一条路，而回绑必须由一个独立进程兜底。**
+**端口 `disable` 和根 hub 解绑/回绑是同一类扳手 —— 复位数据链路 + 枚举，不动
+VBUS；DAC 的模拟级锁死只能靠 VBUS 掉电（拔插）清掉，而这只 DAC 挂在总线供电的
+外接 hub 后面，所以每次开机必哑、一拔就好。**
+
+### 18.8 复测定论：为什么「拔插好、软件无效」（2026-12-08 17:2x，125 现场）
+
+用户重启后试新架构仍无声，按 §18 全套跑完**还是哑**，最后一句话是「拔掉 插入 就好了」。
+这说明前后两件事断的不是同一样东西：
+
+| 手段 | 断的层 | VBUS 掉没掉 | 实测结果 |
+|---|---|---|---|
+| 端口 `disable`（`1-2:1.0/1-2-port1`） | USB 数据链路 + 枚举状态 | **没掉** | 设备重枚举，仍哑 |
+| `unbind`/`bind usb1` | 同上，范围更大 | **没掉** | DAC devnum 9→10、键鼠 devnum 11 全回来，**仍哑** |
+| 人手拔插 | 上面两层 **+ 芯片供电** | **掉 → POR** | 出声 |
+
+**这只 DAC 不在盒子直连口上**（这是初版漏掉的关键事实）：
+
+```sh
+readlink -f /sys/class/sound/card0/device
+#   …/xhci-hcd.2.auto/usb1/1-2/1-2.1/1-2.1:1.1
+cat /sys/bus/usb/devices/1-2/product     # USB2.1 Hub
+cat /sys/bus/usb/devices/1-2/bMaxPower   # 100mA  → 总线供电 hub
+```
+
+拓扑是 `usb1`（根，只有 `usb1-port1/2`）→ `usb1-port2` → **外接 hub `1-2`** →
+`1-2-port1` 上是 DAC(`262a:0001`)、`1-2-port2` 上是键鼠(`0957:0007`)。于是：
+
+- `hubport_of_usbdev()` 给 DAC 算出的是 **`1-2:1.0/1-2-port1`** —— 外接 hub 的口。
+  对外接 hub 写 `disable` 只有 `SetPortFeature(PORT_DISABLE)`，**PWR 是 ganged 的、
+  根本没开关**，电仍然是盒子根口 `usb1-port2` 灌下来的。所以这条路**永远不会掉电**。
+- 盒子侧也没有第二条路：`/sys/class/regulator/` 只有 `dummy/DC_IN/AO_5V/VDDIO_AO1V8/
+  VDDCPU/EMMC_1V8`，**没有可控的 USB VBUS regulator**；系统里也没装 `uhubctl`。
+
+**为什么数字侧全绿还哑** —— 能读到的全是 USB Feature Unit 寄存器：
+
+| 层 | 证据 | 结论 |
+|---|---|---|
+| USB 枚举/带宽 | `stream0` → `Status: Running`、`48000 Hz (0x6.0000)`、`S16_LE 2ch`、`Packet Size 36` | 通 |
+| 数字音量/静音 | `PCM Playback Switch=on`、`PCM Playback Volume=63,63 (0dB)`、`Clock Source 1 Validity=on` | 通 |
+| 真样本写到 DAC | `aplay -D hw:0,0 /tmp/t8.wav`（8s 440Hz）`rc=0`，播完 `Status: Stop` | 通 |
+| **DAC 内部模拟级**（时钟选择/PLL 锁定、去加重、功放使能、喇叭保护延时） | **`usbmixer` 里只有上面 4 个控件，这一层没有任何 USB 口子** | **锁死 = 哑，只能掉电清** |
+
+顺手修两个测量坑（都曾把我带到错方向）：
+
+1. `amixer -c 0 sget PCM` 返回的是 **`Mono: 63`** —— 它匹配到 `PCM Playback Switch`
+   （`INV_BOOLEAN`，1 声道），**不是** 2 声道的音量控件。看真值一律用
+   `amixer -c 0 contents`（`numid=2 Switch on` / `numid=3 63,63`）。
+2. `speaker-test -D hw:0,0` / `aplay` 的 `rc=0` **只证明样本进了 DAC，不证明出声**。
+   「出声」这一步只能靠耳朵或 §18.6 之外的外部录音；别再拿 rc=0 当结论。
+
+**软件能不能断 VBUS？能改寄存器，但断不了电 —— PP 是假开关（2026-12-08 18:00 实测）**
+
+根口 `usb1-port2/disable` 确实会把 `PORTSC` 的 PP 位清掉：
+
+```sh
+mount -t debugfs none /sys/kernel/debug
+cat /sys/kernel/debug/usb/xhci/xhci-hcd.2.auto/ports/port02/portsc
+#  正常：      0x00000e03 Speed=3 Link=U0 CCS PP PED     ← PP=1
+#  disable=1： 0x00000080 Speed=0 Link=Disabled          ← PP=0
+#  disable=0： 0x00000e03 ... CCS PP PED                 ← PP=1
+```
+
+机械上也完全成功：整棵子树消失（`--- no soundcards ---`），上电后 hub/DAC/键鼠
+全部自动回来，devnum 15/16 → 18/19（`xhci-hcd.2.auto` 端口 02 喂的就是 `1-2`）。
+**但声音没救回来** —— 而开机脚本本来就在做这件事，三次都是真的：
+
+```
+17:09:48 断电复位 card0（1-2.1 262a:0001，根口(经 1-2) 端口 usb1-port2，12s）→ devnum 6
+17:13:02 同上 → devnum 9      17:23:40 同上 → devnum 15
+```
+
+每次都是 12 秒 PP=0、真重枚举，之后仍无输出；**拔一次 hub 就出声**。所以
+`PORTSC.PP=0` 在这块板子上**没有真断 5V**（Amlogic 盒子常见：端口的 5V 由常供
+rail 直给，控制器只翻自己的状态位）。这也解释了为什么**热重启无效**：`HCRST` 清
+PP 后内核毫秒级就重新置位，电容根本没放电，DAC/hub 永远等不到真正的 POR。
+
+**真凶是 hub，不是 DAC** —— 三条事实把它逼出来：
+
+| 动作 | 断了谁的电 | 结果 |
+|---|---|---|
+| 只拔 DAC 那根线 | DAC（VBUS 断 → 自身 POR） | **仍无声** |
+| 拔 hub 上行线 | hub **+** DAC | 出声 |
+| 整机断电 | hub + DAC + xhci 控制器 | 出声 |
+
+「只拔 DAC 无效、拔 hub 有效」说明需要 POR 的是 **hub 自己**（`05e3:0610`，
+`bMaxPower=100mA` 总线供电，还一并喂着键鼠 `0957:0007`）。排除项：根口与 hub
+四个端口的 `over_current_count` 全是 **0**，dmesg 里 `over-current` / `Cannot
+enable` / `descriptor read` 类错误**一条都没有** —— 不是限流保护跳了，是 hub 内部
+状态锁死，只有它自己掉电才能清。
+
+**处置结论（已定）**：
+- **软件无解**：PP 是假开关、外接 hub 的端口 `disable` 只发 `PORT_DISABLE`（ganged，
+  不改供电）、板上无可控 USB VBUS regulator、无 `uhubctl`。开机脚本那 12s「断电
+  复位」只能复位数据链路，**不要再指望它治静音**（它对链路抽风仍有效，保留）。
+- **物理两条路**：① **DAC 直插盒子 USB 口**，把 hub 从链路里去掉（首选，链路最短，
+  也少一个 100mA 的负载）；② 换**自供电 hub**，让 hub 自己的供电不受盒子端口影响。
+- 取舍：想保留 hub 的话，救急动作从「整机断电」缩短为「拔 hub 上行线再插」，3 秒
+  完事，不必关机。
+
+**顺手修掉 guard 的一个空转 bug（2026-12-08 18:05）**：`usb-audio-guard.sh` 兜底
+循环 `/sys/bus/usb/devices/*/*-port*/disable` 在本机一次扫出 **7 个**端口，其中
+`usb1-port1`、`1-2-port3`、`1-2-port4`、`usb2-port1`（`state=not attached`）都空着，
+旧版照样每个断 12 秒、还把退避计数往上顶（18:00:39 日志那条 `断电重枚举 usb1-port1`
+就是空转）。现在 `replug()` 先读 `<port>/state`，只跳过明确的 `not attached` /
+`not enabled`；读不到 `state` 的文件当未知、照旧试（别的内核头上别退化）。同时把两
+个脚本里「`disable` = 真断电 / PPPS 保证 VBUS 真断」的旧注释全部校正成「链路复位」。
 
 ## 19. 解码协议适配：问驱动，不猜（2026-12-08 16:55，125 实测通过）
 
