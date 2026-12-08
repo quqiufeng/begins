@@ -8,7 +8,7 @@
 #   tools/deploy-opt.sh --host root@IP  # 换目标（默认 root@192.168.1.123）
 #   tools/deploy-opt.sh --bootstrap --host root@IP
 #                                       # 只推「lite 上岗三件套」：/root/shot.sh、
-#                                       # /opt/drm/grabplane-aarch64、/root/.local/share/lite/ws/AGENTS.md
+#                                       # /opt/drm/grabplane-aarch64、/root/AGENTS.md
 #                                       # 给同款盒子补自举，不碰它的 desktop/player
 #
 # 设计：
@@ -158,11 +158,12 @@ keybord/                                        /opt/keybord/                   
 # lite 上岗自举：盒子自己不会从网上捞这些，光有 /opt 下的桌面还不够。
 #   shot.sh  —— 截图入口（desktop 代拍 / grabplane 抓主平面两档），用户第一句
 #                「截个图看看」就走它，缺了 lite 只能干瞪眼。
-#   AGENTS.md —— lite 的工作区说明书（盒子型号/坑/命令/结论）。推到 /root/.local/share/lite/ws
-#                后 `lite` 一起来就带着上下文，不用人手喂 —— 这就是新盒子「刷完
-#                系统、装好 lite、直接上岗」的那一块。
+#   AGENTS.md —— lite 的工作区说明书（盒子型号/坑/命令/结论）。**唯一实例在 /root/AGENTS.md**，
+#                其余目录（/opt/lite、ws、以及任何会被当成 cwd 起的目录）只能是软链
+#                —— prompt.lua 按 cwd 逐级向上找，哪个目录少了哪一次就静默退回 lite
+#                自己的通用规则，人还看不出来。ensure_units 末尾统一补软链。
 tools/shot.sh                                   /root/shot.sh                                    755
-docs/x98h-AGENTS.md                             /root/.local/share/lite/ws/AGENTS.md                           644
+docs/x98h-AGENTS.md                             /root/AGENTS.md                                  644
 # 盒上终端用的 vim：仓库里叫 vimrc / vim（不带点），落到盒上必须是 .vimrc / .vim。
 # vim/ 走目录项全量（pat=*）：170 个文件 2.4M，插件是 pack/*/start 原生包机制，
 # 没有 .git；盒上多出来的只会是 __pycache__/*.pyc 这类运行时产物，不删也不影响。
@@ -254,7 +255,7 @@ deploy() {
 	# 整份清单拍上去等于覆盖别人的现场，所以给一条只补自举的路。
 	if [ "$BOOT" = 1 ]; then
 		BL=$(mktemp)
-		awk -v p=" /root/shot.sh /root/.local/share/lite/ws/AGENTS.md " 'index(p, " " $2 " ")' "$LIST" > "$BL"
+		awk -v p=" /root/shot.sh /root/AGENTS.md " 'index(p, " " $2 " ")' "$LIST" > "$BL"
 		mv "$BL" "$LIST"
 	fi
 	# 远端 md5 一次取回：一百多个文件逐个 ssh 要几分钟（每次 ~0.4s 建连），
@@ -786,6 +787,20 @@ ensure_units() {
 	# lite 都走它）。现在统一到 /opt/desktop/deploy/lite.sh，软链过去免得两份脚本各自
 	# 漂移；软链不覆盖真文件（万一盒上有人手写过）。
 	ssh -n "$HOST" "if [ -f /opt/desktop/deploy/lite.sh ] && { [ ! -e /root/lite.sh ] || [ -L /root/lite.sh ]; }; then ln -sfn /opt/desktop/deploy/lite.sh /root/lite.sh; fi"
+	# AGENTS.md 是**跟着 cwd 走**的：prompt.lua 从 cwd 逐级向上找 AGENTS.md，找不到才
+	# 兜底 \$LITE_ROOT/AGENTS.md（lite 自己的通用规则，不是这台盒子的说明书）。
+	# 实体唯一实例 = /root/AGENTS.md（清单里 docs/x98h-AGENTS.md），其余只是软链：
+	#   /opt/lite                      —— lite-serve.service 的 WorkingDirectory
+	#   /root/.local/share/lite/ws     —— 桌面「命令行」图标，lite.sh 里 cd 到这里
+	# 软链别覆盖真文件（万一盒上有人单独写过一份）。
+	ssh -n "$HOST" 'src=/root/AGENTS.md
+		if [ -f "$src" ] && [ ! -L "$src" ]; then
+			for d in /opt/lite /root/.local/share/lite/ws; do
+				mkdir -p "$d"
+				l="$d/AGENTS.md"
+				if [ ! -e "$l" ] || [ -L "$l" ]; then ln -sfn "$src" "$l"; fi
+			done
+		fi'
 	ssh -n "$HOST" "systemctl daemon-reload; systemctl enable $units 2>/dev/null >/dev/null
 		for u in $units; do
 			[ \"\$u\" = desktop ] && continue
@@ -927,11 +942,20 @@ verify_bootstrap() {
 		echo "  失败 播放器  /opt/drm/v4l2hevc-aarch64 缺失（play.sh 找不到 BIN，起播即失败）"
 		bad=$((bad + 1))
 	fi
-	if ssh -n "$HOST" '[ -s /root/.local/share/lite/ws/AGENTS.md ]'; then
-		md5=$(ssh -n "$HOST" 'md5sum /root/.local/share/lite/ws/AGENTS.md' | cut -d' ' -f1)
-		echo "  AGENTS.md  /root/.local/share/lite/ws/AGENTS.md  $md5"
+	if ssh -n "$HOST" '[ -s /root/AGENTS.md ]'; then
+		md5=$(ssh -n "$HOST" 'md5sum /root/AGENTS.md' | cut -d' ' -f1)
+		echo "  AGENTS.md  /root/AGENTS.md  $md5"
+		# 唯一实例 + 软链：哪个 cwd 少了，那一次 lite 就静默退回通用规则
+		for d in /opt/lite /root/.local/share/lite/ws; do
+			if ssh -n "$HOST" "[ \"\$(readlink \"$d/AGENTS.md\" 2>/dev/null)\" = /root/AGENTS.md ]"; then
+				echo "  软链  $d/AGENTS.md -> /root/AGENTS.md"
+			else
+				echo "  失败  $d/AGENTS.md 不是指向 /root/AGENTS.md 的软链（从该目录起 lite 读不到本机说明书）"
+				bad=$((bad + 1))
+			fi
+		done
 	else
-		echo "  失败 AGENTS.md  /root/.local/share/lite/ws/AGENTS.md 缺失（lite 起来没有上下文，等于新手）"
+		echo "  失败 AGENTS.md  /root/AGENTS.md 缺失（lite 起来没有上下文，等于新手）"
 		bad=$((bad + 1))
 	fi
 }
