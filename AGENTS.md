@@ -42,14 +42,20 @@
 
 | 想知道 | 看 |
 |---|---|
-| 盒子作战手册（socket/截屏/坑） | `docs/x98h-AGENTS.md`（244 行 / 17.4KB，注入上限 `LITE_INSTRUCTIONS_CHARS=20000`，**刚好整份装下**，再加就可能被切） |
-| 盒上新增一个 app（遥控/书架/socket/HTTP/部署五层） | `docs/x98h-newapp.md`（155 行，盒上 `/root/AGENTS-newapp.md`；**故意拆出** AGENTS.md，否则被 20000 截掉） |
+| 盒子作战手册（socket/截屏/坑） | `docs/x98h-AGENTS.md`（247 行 / 17.4KB，注入上限 `LITE_INSTRUCTIONS_CHARS=20000`，**刚好整份装下**，再加就可能被切） |
+| 盒上新增一个 app（遥控/书架/socket/HTTP/部署五层） | `docs/x98h-newapp.md`（盒上 `/root/AGENTS-newapp.md`；**故意拆出** AGENTS.md，否则被 20000 截掉） |
 | lite 自身怎么改 | `~/.local/share/lite/AGENTS.md` |
 | 内核 7.2.12 从零编/装/回滚 | `x98h.md` §9（9.0 源码从 NAS、9.3 config、9.5 编译、9.6 安装、9.8 回滚） |
 | arm64 缺件/部署/装包 | `arm64fix.md` |
 | 交叉编译与打包 | `arm64_build.md` |
 
-**读手册 = `read docs/x98h-AGENTS.md` 读全 230 行。`grep` 几个关键词不算读过**
+**写 app 是硬规矩**：只要任务沾「在盒子上加/改一个 app」，动手前**必须 `read docs/x98h-newapp.md` 读全全文**
+（盒上是 `/root/AGENTS-newapp.md`），**grep 几个关键词不算读过**。五层接入口、可抄的骨架
+`desktop/sample/hello.lua`、黑屏判据都在里面。不读就会犯两类已经踩过的错：
+把 `click "select.<名字>"` 当成「点开了」（它只移光标，真拉起要 `open.<名字>`），
+以及「五层登记全对、屏全黑」时以为是层没接对，去改本来就正确的地方。
+
+**读手册 = `read docs/x98h-AGENTS.md` 读全全文。`grep` 几个关键词不算读过**
 （2026-12-05 教训：编 kernel 前只 grep 关键词，没读 §1/§9，也没 `git log`，白编一夜）。
 
 ## 4 用户口径（现行）

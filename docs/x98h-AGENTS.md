@@ -9,8 +9,11 @@
 不写教程、不写流水账。**cwd = `/opt/lite`**，所以路径是 `/opt/lite/AGENTS.md`
 （软链 → `/root/.local/share/lite/ws/AGENTS.md`，改内容两边是同一份）。
 
-**要新增一个 app（遥控/书架/socket/HTTP/部署五层怎么接）→ `read /root/AGENTS-newapp.md`**
-（原件 §16，154 行，**故意拆出去**：放这里会被 `LITE_INSTRUCTIONS_CHARS` 截掉，等于没有）。
+**写 app 是硬规矩：任务只要沾「新增/修改一个 app」，动手前必须 `read /root/AGENTS-newapp.md` 读全全文**
+（五层接入口 + 可抄的骨架 `desktop/sample/hello.lua` + 黑屏判据；`read` 被 workspace 拒就 `cat`）。
+**grep 几个关键词不算读过**——不读必犯两类已踩过的错：把 `click "select.<名字>"` 当成「点开了」
+（它只移光标，真拉起是 `open.<名字>`），以及「五层登记全对、屏全黑」时当成层没接对去改正确的地方。
+（原件 §16，164 行，**故意拆出去**：放这里会被 `LITE_INSTRUCTIONS_CHARS` 截掉，等于没有）。
 
 ## 0 三条自检（动手前先跑，10 秒）
 
