@@ -436,8 +436,8 @@ tar -I zstd -xf mod.tar.zst -C /
 | 结果 | **0 报错**，无"没有规则可制作目标"，无 modpost 未定义符号 |
 | **现行已装内核** | `7.2.12-x88-sm1`（盒上 `uname -r`，2026-12-08 复核）<br>`Image` **40,606,208 B**，md5 **`75ef4b208ebdc693445df69989b1676f`**，`COPY arch/arm64/boot/Image` 于 12-06 12:34（`/x96-build/build125-c.log`）<br>已装为 `/boot/zImage`，同为 40,606,208 B、md5 一致（`/boot` 单槽，无槽 2 文件）<br>`text_offset` 实测 `0x11000000`（`od -An -tx8 -j8 -N8 /boot/zImage`），不是变砖时的全 0 |
 | 配套文件 | `/boot/config-7.2.12-x88-sm1` 248640 B、`/boot/System.map-7.2.12-x88-sm1` 7,879,811 B（均 12-06 12:03）、`/boot/initrd.img-7.2.12-x88-sm1` 18,774,332 B / `uInitrd` 18,774,396 B（12-06 01:23 那批，未随本次重出） |
-| 模块 | 155 个 `.ko`（config 167 个 `=m`），暂存 `/x96-build/modstage125c` 16M；最后一次 `build125-c.log` 只重链 Image、没重编模块，模块沿用 12-05 那批 |
-| 旧产物（勿用） | `O=/x96-build/out125c` 的 `Image` 32,981,504 B md5 `41f136f1…` 是 12-05 那次编的，**从未装过**，只当体积对照 |
+| 模块 | 现行暂存 = **`/x96-build/mod125`（112M，2632 个文件，12-06 12:00）**，与盒上 `/lib/modules/7.2.12-x88-sm1` 逐字节一致（抽查 `zram.ko` md5 `514eb794e672c4901fe869407327f767` 两边相同）。`O=/x96-build/out125` 的 build 目录里不落 `.ko`（`find out125 -name '*.ko'` = 0），模块只能从这个暂存目录取 |
+| 已清理 | 12-05 的 `out125c`（`Image` 32,981,504 B md5 `41f136f1…`，从未装过）、`modstage125c` / `modstage` / `modstage-fix`、`config-out125-before-1205`、11-16 源码快照 tar —— 2026-12-08 全部删除，不再保留 |
 
 关键项核对过：`DRM_PANFROST=m`、`VIDEO_MESON_VDEC=y`、`SND_MESON_GX_SOUND_CARD=m`、
 `SND_USB_AUDIO=y`、`MMC_MESON_GX=y`、`STMMAC_ETH=y`、`DWMAC_MESON=y`、`EXT4_FS=y`。
