@@ -569,6 +569,12 @@ struct sbuf {
 	GLuint tex, fbo;
 	uint32_t fb;
 	uint32_t handle;
+	/* 这块缓冲上一次上屏的 OUT_FENCE。DPU 扫完它，这个栅栏才 signal。
+	 * 没有它就只能靠"环深够大"赌 DPU 早扫完了 —— 实测赌不中：
+	 * 偶尔扫到一半的 black tile（纯黑 16x16，Mali 按 tile 写，
+	 * 我们 glClear 过、video 还没盖上的那几块正好是黑的）。
+	 */
+	int ofd;
 };
 
 struct sbuf;
@@ -1203,7 +1209,7 @@ static void err_ratelimit(const char *what, int e)
 	       n > 3 ? "（同错持续，之后每 60 次喊一次）" : "");
 }
 
-static int present_atomic(uint32_t fbr, int fence_fd)
+static int present_atomic(uint32_t fbr, int fence_fd, int slot)
 {
 	drmModeAtomicReq *req = drmModeAtomicAlloc();
 	int ofd = -1, ret = -1, tries = 0;
@@ -1295,7 +1301,17 @@ static int present_atomic(uint32_t fbr, int fence_fd)
 		g.drops++;
 		return -1;
 	}
-	if (ofd >= 0) close(ofd);
+	/* ofd 是这块缓冲「扫描完成」的栅栏。别再 close 掉了：重画这块之前
+	 * 要拿它判「DPU 是不是已经扫完」，见 sb_wait_done()。
+	 */
+	if (ofd >= 0) {
+		if (slot >= 0 && slot < g.nsb) {
+			if (g.sb[slot].ofd >= 0) close(g.sb[slot].ofd);
+			g.sb[slot].ofd = ofd;
+		} else {
+			close(ofd);
+		}
+	}
 	if (g.nowait) {
 		record_flip(t_req);	/* 只记请求时刻，不等事件 */
 	} else {
@@ -1590,15 +1606,22 @@ int glout_init(unsigned sw, unsigned sh)
 		 * 把 4K/1080p 源都缩到 1080p 量级，target 跟着源走只会多填像素
 		 * （4K 源尤其明显：以前 target 4K = 1080p 上做 tone map 再放大
 		 * 回 4K，白写 8.3M 片元）。
-		 * 非整数倍也放行：2560x1440 屏 + 1080p 量级的 pass1 是 1.333，
-		 * 老逻辑只认整除就退回整屏 target，等于 GL 多写 1.6M 片元
-		 * （实测 8 ms/帧），而 DPU 那一路是免费的硬件插值。判据和下面的
-		 * 显式 DPUSCALE 一致：target 与屏同比例（0.5% 容差）、倍数 ≤ 4。 */
+		 * **必须整除**（2026-12-08 血，125 实测）：曾经这里写成"同比例
+		 * 就放行"，2560x1440 屏 + 1920x1080 的 pass1 是 1.333x 非整数，
+		 * 结果 meson（SM1）主平面把画面切成一格一格的 16x16 块 —— 花屏
+		 * + 画面晃动，而且**只挑 16:9 片源**：Sicario 3840x1600 是 2.4:1，
+		 * 比例差 >0.5% 被下面的容差挡掉，反而一直干净，这才让 bug 藏了
+		 * 很久（同一台机器、同一份二进制，换个片源就好/坏）。
+		 * 判据改成 target 必须是屏的整数分之一（g.dw 与 g.dh 都能被
+		 * target 整除），否则退回整屏 target 让 GL 自己缩放 —— 4K 源走
+		 * GL 4K→2560x1440 这条路实测满帧（Sicario 一直这么跑）。
+		 * 显式 DPUSCALE=n 不受这条限制（手动旋钮，语义不变）。 */
 		if (!g.up) {
 			unsigned pw, ph;
 
 			p1_size(sw ? sw : g.dw, sh ? sh : g.dh, &pw, &ph);
 			if (pw < g.dw && pw >= 640 && ph >= 360 &&
+			    g.dw % pw == 0 && g.dh % ph == 0 &&
 			    (double)g.dw / pw <= 4.0 &&
 			    fabs((double)pw / ph - (double)g.dw / g.dh) <=
 			    (double)g.dw / g.dh * 0.005) {
@@ -2121,7 +2144,7 @@ void glout_flush_pending(void)
 		glDeleteSync(g.pend_sync);
 		g.pend_sync = NULL;
 	}
-	if (present_atomic(g.sb[g.pend_sbi].fb, -1) == 0)
+	if (present_atomic(g.sb[g.pend_sbi].fb, -1, g.pend_sbi) == 0)
 		g.presented++;
 	else
 		present_fail("dma_heap 环");
@@ -2371,8 +2394,10 @@ static void sb_release(void)
 		if (b->fb) drmModeRmFB(g.dfd, b->fb);
 		if (b->handle) drmCloseBufferHandle(g.dfd, b->handle);
 		if (b->fd >= 0) close(b->fd);
+		if (b->ofd >= 0) close(b->ofd);
 		memset(b, 0, sizeof(*b));
 		b->fd = -1;
+		b->ofd = -1;
 	}
 	g.nsb = 0;
 }
@@ -2442,6 +2467,7 @@ static int sb_init(int n)
 				break;
 			}
 			b->fd = (int)a.fd;
+			b->ofd = -1;
 			b->tex = import_tex(b->fd, w, h, pitch,
 					    DRM_FORMAT_XRGB8888, &b->img, 0);
 			if (!b->tex) {
@@ -2542,10 +2568,47 @@ static void flip_apply(GLuint p)
 	if (l >= 0) glUniform1f(l, (float)g_yflip);
 }
 
+/* 重画第 i 块之前，确认 DPU 已经把它扫完了。
+ *
+ * 之前这里什么都不看，只靠"环深 4，轮到它时早就离屏了"。这条推理在
+ * 稳定 24/25fps 时成立，一旦掉帧/追帧就破：连交两次 flip 都被 EBUSY
+ * 打回、真正上屏的节奏落在渲染后面，轮到的那块可能**正被扫描**。
+ * Mali 按 16x16 tile 写，我们 glClear 过的黑底已经落进显存、video 还没
+ * 盖上，屏上就是一片一片纯黑 tile（实测黑块值精确 (0,0,0)、
+ * 14400 个 16x16 块里只有 7 个全黑、其余按散点分布 —— 不是宏块错，
+ * 是写读撞车）。
+ *
+ * OUT_FENCE 就是"这块扫完了"的官方信号，拿它一问就知道，不必赌。
+ */
+static void sb_wait_done(int i)
+{
+	struct sbuf *b;
+	struct pollfd pf;
+	static long nwait;
+
+	if (!g.nsb || i < 0 || i >= g.nsb)
+		return;
+	b = &g.sb[i];
+	if (b->ofd < 0)
+		return;
+	pf.fd = b->ofd;
+	pf.events = POLLIN;
+	pf.revents = 0;
+	if (poll(&pf, 1, 0) <= 0) {
+		/* 还在扫：等它。正常情况这一下是 0，只有追帧时才会真等。 */
+		nwait++;
+		if (poll(&pf, 1, 100) <= 0)
+			err_ratelimit("上屏缓冲等扫描完成", ETIMEDOUT);
+	}
+	close(b->ofd);
+	b->ofd = -1;
+}
+
 /* 当前该画进哪块：有环就用环，没有就用 gbm 的默认帧缓冲 */
 static void rt_bind(void)
 {
 	if (g.nsb) {
+		sb_wait_done(g.sbi);
 		glBindFramebuffer(GL_FRAMEBUFFER, g.sb[g.sbi].fbo);
 		g_yflip = -1;
 	} else {
@@ -3152,7 +3215,7 @@ swap:
 				}
 				glDeleteSync(g.pend_sync);
 				g.pend_sync = NULL;
-				if (present_atomic(g.sb[g.pend_sbi].fb, -1) == 0)
+				if (present_atomic(g.sb[g.pend_sbi].fb, -1, g.pend_sbi) == 0)
 					g.presented++;
 				else
 					present_fail("dma_heap 环");
@@ -3166,7 +3229,7 @@ swap:
 		}
 		if (g.nfence && !g.glfin) ff = make_fence();
 		else glFinish();
-		if (present_atomic(g.sb[g.sbi].fb, ff) == 0)
+		if (present_atomic(g.sb[g.sbi].fb, ff, g.sbi) == 0)
 			g.presented++;
 		else
 			present_fail("dma_heap 环");
@@ -3226,7 +3289,7 @@ swap:
 		if (g.nfence && !g.glfin) ff = make_fence();
 		else glFinish();	/* 没有 in-fence（或 GLFIN=1），自己等 GPU 画完 */
 		tf = now_s();
-		if (present_atomic(fbr, ff) == 0)
+		if (present_atomic(fbr, ff, -1) == 0)
 			g.presented++;
 		else
 			present_fail("GBM+atomic");
