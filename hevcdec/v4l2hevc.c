@@ -61,11 +61,30 @@ struct dma_heap_allocation_data {
 #include "aout.h"	/* 内嵌音频输出（-DAOUT_EMBED 编进来，不再单独一个二进制） */
 #include "osd.h"	/* 音量/暂停提示条：pctl 写，gl 后端合成到画面 */
 #include "pctl.h"	/* 内置控制口 /tmp/play.sock + evdev 遥控（替代 mpvctl/rcinputd） */
+#include "player_lib.h"	/* 库模式（libplayer.so）下退出/清理/打断的替身 */
 #include "vout_mode.h"	/* `-M`：只问屏不播，几何查询和播放器共用同一份策略 */
 #include "vout.h"	/* RAWOUT=drm：NV12 dma-buf 直挂 overlay plane，零拷贝零运算 */
 #include "sub.h"	/* 字幕：libass 按画面 pts 渲染，glout 贴到视频矩形上 */
-#ifdef HAVE_AVDEC
+/* 无条件包含：没链 ffmpeg（本机构建）时 avdec.h 自己给空实现，
+ * 不能把 include 也关掉——关掉就变成 undefined reference 了。 */
 #include "avdec.h"	/* 进程内硬解：4K 零拷贝唯一可行的路（AVDEC=路径） */
+
+/* 同理：本机没有 EGL/GBM，glout.c 不进链接，这里给空实现。
+ * 只影响 RENDER=gl 这一条路（本机只有 drm 后端），其余路径一行不变。 */
+#ifndef HAVE_GLOUT
+static int glout_init(unsigned sw, unsigned sh)
+{ (void)sw; (void)sh; fprintf(stderr, "FAIL glout: 本机构建无 GL 后端\n"); return -1; }
+static int glout_frame(int fy, int fc, unsigned w, unsigned h, unsigned sy, unsigned sc)
+{ (void)fy; (void)fc; (void)w; (void)h; (void)sy; (void)sc; return -1; }
+static int glout_frame_off(int fy, unsigned oy, int fc, unsigned oc,
+			   unsigned w, unsigned h, unsigned sy, unsigned sc)
+{ (void)fy; (void)oy; (void)fc; (void)oc; (void)w; (void)h; (void)sy; (void)sc;
+  return -1; }
+static void glout_set_fps(double fps) { (void)fps; }
+static double glout_vblank_ms(void) { return 0; }
+static int glout_nowait(void) { return 1; }
+static int glout_repaint(void) { return -1; }
+static void glout_wait_sampling(void) { }
 #endif
 
 /* 内容信号（SEI 里的 maxCLL / mastering display）。这个 TU 出强定义，
@@ -160,7 +179,7 @@ static int xioctl(int fd, unsigned long req, void *arg)
 static void die(const char *m)
 {
 	fprintf(stderr, "FAIL %s: %s\n", m, strerror(errno));
-	exit(1);
+	PL_ABORT(1);	/* 库模式只退引擎线程，宿主（LuaJIT）活着 */
 }
 
 static double now_s(void)
@@ -401,6 +420,129 @@ static unsigned vb_data_off(const struct vbuf *v, int p)
 }
 
 static int fd = -1;
+
+/* ---- 解码协议适配：问驱动，不猜 ------------------------------------
+ * 一份源码跑三种 SoC，各家的"协议表"都摆在 ENUM_FMT 里，直接问就行：
+ *   meson-vdec (121/125, stateful)：OUTPUT 认整帧 HEVC/H264/VP90/MPG1/MPG2
+ *   sunxi-cedrus (123, stateless)：OUTPUT 只认 *_SLICE，靠 request API → avdec.c
+ * 以前靠 CODEC= 环境变量猜协议，猜错就是 S_FMT EINVAL → 黑屏
+ * （2026-11-24 曼达洛人 S02E03 就这么黑的）。
+ * 现在开流前枚举一遍，结论只有三种：stateful 直路 / stateless 交 avdec /
+ * 两样都没有 —— 当场把话说明白，不黑着屏让人猜。
+ */
+#define NVFMT 16
+static char g_devpath[64] = DEV;
+static unsigned g_vfmt[NVFMT];	/* OUTPUT 队列支持的四字符码 */
+static int g_nvfmt;
+static char g_vdrv[32];		/* 驱动名，日志用 */
+static int g_stateless;		/* OUTPUT 只有 *_SLICE = stateless 驱动 */
+static const char *g_avsrc;	/* 自动改走 avdec 时的片源 */
+
+static int vfmt_have(unsigned f)
+{
+	int i;
+
+	for (i = 0; i < g_nvfmt; i++)
+		if (g_vfmt[i] == f)
+			return 1;
+	return 0;
+}
+
+static int vfmt_is_slice(unsigned f)
+{
+	return f == V4L2_PIX_FMT_HEVC_SLICE || f == V4L2_PIX_FMT_H264_SLICE ||
+	       f == V4L2_PIX_FMT_VP8_FRAME || f == V4L2_PIX_FMT_MPEG2_SLICE;
+}
+
+/* 探一个节点：是 M2M 解码器就把 OUTPUT 格式表抄进 g_vfmt，返回 0。 */
+static int vdev_try(const char *p)
+{
+	struct v4l2_capability qc = {0};
+	struct v4l2_fmtdesc fx = {0};
+	unsigned type, mplane;
+	int tfd, n = 0, sl = 0;
+
+	tfd = open(p, O_RDWR | O_NONBLOCK);
+	if (tfd < 0)
+		return -ENODEV;
+	if (xioctl(tfd, VIDIOC_QUERYCAP, &qc) < 0 ||
+	    !(qc.device_caps & (V4L2_CAP_VIDEO_M2M | V4L2_CAP_VIDEO_M2M_MPLANE))) {
+		close(tfd);
+		return -ENODEV;
+	}
+	mplane = (qc.device_caps & V4L2_CAP_VIDEO_M2M_MPLANE) ? 1 : 0;
+	type = mplane ? V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE
+		      : V4L2_BUF_TYPE_VIDEO_OUTPUT;
+	for (fx.index = 0; fx.index < NVFMT; fx.index++) {
+		fx.type = type;
+		if (xioctl(tfd, VIDIOC_ENUM_FMT, &fx) < 0)
+			break;
+		g_vfmt[n++] = fx.pixelformat;
+		if (vfmt_is_slice(fx.pixelformat))
+			sl = 1;
+	}
+	close(tfd);
+	if (!n)
+		return -ENODEV;
+	snprintf(g_devpath, sizeof g_devpath, "%s", p);
+	snprintf(g_vdrv, sizeof g_vdrv, "%s", (const char *)qc.driver);
+	g_nvfmt = n;
+	g_stateless = sl;
+	return 0;
+}
+
+/* 选节点：VDECDEV 给了就只认它；否则扫 /dev/video0..31，第一个
+ * 有 M2M 能力且枚举出格式的就是解码器。节点号在不同 SoC 上并不固定
+ * （123 的 cedrus 不在 video0，旁边还挤着一堆 ISP/CSI 节点）。
+ */
+static void vdev_pick(void)
+{
+	const char *env = getenv("VDECDEV");
+	char p[32];
+	int i;
+
+	if (env && *env) {
+		if (vdev_try(env) < 0)
+			printf("VDEC: %s 不是可用解码器节点，继续扫\n", env);
+		else
+			goto done;
+	}
+	for (i = 0; i < 32; i++) {
+		snprintf(p, sizeof p, "/dev/video%d", i);
+		if (!vdev_try(p))
+			goto done;
+	}
+	return;
+done:
+	printf("VDEC: %s (%s) %s [", g_devpath, g_vdrv,
+	       g_stateless ? "stateless" : "stateful");
+	for (i = 0; i < g_nvfmt; i++)
+		printf("%s%.4s", i ? " " : "", (const char *)&g_vfmt[i]);
+	printf("]\n");
+}
+
+/* 码流协议 × 本机能力 → 走哪条路。
+ * 返回 0 = stateful 直路（本进程喂 AU）；1 = stateless，改交 avdec；-1 = 解不了。
+ */
+static int codec_route(int h264, const char *src)
+{
+	unsigned whole = h264 ? V4L2_PIX_FMT_H264 : V4L2_PIX_FMT_HEVC;
+	unsigned slice = h264 ? V4L2_PIX_FMT_H264_SLICE : V4L2_PIX_FMT_HEVC_SLICE;
+
+	if (vfmt_have(whole)) {
+		printf("CODEC: %s 直解 %s（stateful）\n", g_vdrv,
+		       h264 ? "H.264" : "HEVC");
+		return 0;
+	}
+	if (vfmt_have(slice) || g_stateless) {
+		printf("CODEC: %s 只有 slice（stateless）→ 交 avdec\n", g_vdrv);
+		g_avsrc = src;
+		return 1;
+	}
+	printf("CODEC: %s 既不支持 %s 也没有 slice 变体——这颗 SoC 硬解解不了该码流\n",
+	       g_vdrv[0] ? g_vdrv : g_devpath, h264 ? "H264" : "HEVC");
+	return -1;
+}
 
 /* 一份源码跑两种驱动：cedrus（123，stateless，单平面 NV12）与
  * meson-vdec（121，stateful，MPLANE + NV12M）。平面模式只能运行期问
@@ -1662,7 +1804,7 @@ static int handle_event(void){
 		}
 		if (++resets > 3) {
 			printf("too many resets\n");
-			exit(1);
+			PL_ABORT(1);
 		}
 		/* 同一个会话内换分辨率：缓冲整组重建（定义在下方） */
 		if (vdec_resize(nw, nh) < 0) {
@@ -3994,7 +4136,7 @@ static int player_seek_abs(double t)
 	g_seek_last = g_seek_to;
 	g_seek_ts = now_s();
 	g_seek_pending = 1;
-	kill(getpid(), SIGUSR1);	/* 打断阻塞的 read/poll */
+	PL_KICK();		/* 打断阻塞的 read/poll（库模式打引擎线程，不打宿主） */
 	return 1;
 }
 
@@ -4048,7 +4190,7 @@ static int player_seek(int rel)
 	g_seek_last = g_seek_to;
 	g_seek_ts = now_s();
 	g_seek_pending = 1;
-	kill(getpid(), SIGUSR1);	/* 打断阻塞的 read/poll */
+	PL_KICK();		/* 打断阻塞的 read/poll（库模式打引擎线程，不打宿主） */
 	return 1;
 }
 
@@ -4100,7 +4242,9 @@ static void render_dump_state(const struct render_stats *rs)
  * 4K 触发（一帧 12.5MB，回写追不上）。
  * CAPBLACK=1 可复现原行为（片头纯 skip 帧的灰噪），仅排错用。
  */
+#ifdef HAVE_GLOUT
 extern void glout_wait_sampling(void);
+#endif
 
 static int cap_black_on(void)
 {
@@ -4392,7 +4536,7 @@ static void retire_capture_frames(void)
  */
 static int vdec_open(unsigned w, unsigned h)
 {
-	const char *dev = getenv("VDECDEV") ? getenv("VDECDEV") : DEV;
+	const char *dev = g_devpath;	/* vdev_pick() 按实际驱动能力选的节点 */
 	struct v4l2_event_subscription sub = { .type = V4L2_EVENT_SOURCE_CHANGE };
 	struct v4l2_control ctl = { .id = V4L2_CID_MIN_BUFFERS_FOR_CAPTURE };
 	int r;
@@ -5057,7 +5201,7 @@ static void audio_boot(void)
 		return;
 	}
 	printf("AUDIO: 内建 aout 48000 Hz 2ch s16le（%s）\n", fifo);
-	atexit(aout_stop);
+	PL_ATEXIT(aout_stop);
 	/* 闸门放下：等视频首帧上屏才开闸，免得 ffmpeg 早早把声音灌到画面前头 */
 	audio_gate(1);
 }
@@ -5070,6 +5214,7 @@ static void audio_boot(void)
  * 播放器只负责上屏；音频仍旧走 $AUDIO_FIFO，遥控仍旧走 pctl。
  * 实测 1080p 硬解+下载 NV12 = 40fps（片源 23.976），1.67x 实时。
  */
+#ifdef HAVE_GLOUT
 extern int glout_init(unsigned sw, unsigned sh);
 extern int glout_frame(int fd_y, int fd_c, unsigned w, unsigned h,
 		       unsigned sy, unsigned sc);
@@ -5081,7 +5226,7 @@ extern double glout_vblank_ms(void);	/* 配速要用：swap 自带一个 vblank 
 extern int glout_nowait(void);		/* 默认不等 flip：swap 立刻返回 */
 extern int glout_repaint(void);	/* 重画最后一帧（暂停时补 OSD 用） */
 /* 回收 capbuf 前等 GPU 采样完（只等不 present，不动上屏流水） */
-extern void glout_wait_sampling(void);
+#endif
 
 static volatile sig_atomic_t g_raw_stop;
 static unsigned long g_raw_frames;
@@ -5148,7 +5293,8 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 	 * CPU scale 到 1080p 更慢（5.3fps）；这颗 SoC 也没有硬件 scaler。
 	 * 这条路 stdin 不用了（ffmpeg 只负责往 $AUDIO_FIFO 写音频）。
 	 */
-	const char *avsrc = getenv("AVDEC");
+	/* AVDEC= 明给优先；stateful 驱动解不了的码流由 codec_route() 自动填 g_avsrc */
+	const char *avsrc = getenv("AVDEC") ? getenv("AVDEC") : g_avsrc;
 	int use_av = (avsrc && *avsrc) ? 1 : 0;
 	int av_offy = 0, av_offc = 0, av_fd = -1;
 	unsigned av_py = 0, av_pc = 0;
@@ -5539,7 +5685,7 @@ static void crash_bt(int sig)
 	raise(sig);
 }
 
-int main(int argc, char **argv)
+int player_engine_main(int argc, char **argv)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	setvbuf(stderr, NULL, _IONBF, 0);
@@ -5643,7 +5789,7 @@ int main(int argc, char **argv)
 						   NULL) == 0)
 					pthread_detach(th);
 			}
-			atexit(spawn_kill);
+			PL_ATEXIT(spawn_kill);
 		}
 	}
 	if (g_spawn_mode) {
@@ -5687,6 +5833,19 @@ int main(int argc, char **argv)
 			g_h264 = 1;
 			printf("CODEC: 自动识别为 H.264（没有 CODEC=h264）\n");
 		}
+	}
+	/* 协议适配：先问本机解码器能吃什么，再决定这条码流谁解。
+	 * 顺序不能反：vdev_pick() 会把节点号、能力表定下来，后面的
+	 * vdec_open()/out_fmt_setup() 都按它的结论选 fourcc 和平面模式。
+	 */
+	vdev_pick();
+	{
+		int route = codec_route(g_h264, path);
+
+		if (route < 0)
+			die("这颗 SoC 的硬解解不了该码流（见上面 CODEC: 行）");
+		if (route == 1 && !getenv("AVDEC") && !getenv("AVDEC_BENCH"))
+			printf("CODEC: 自动改走 AVDEC（stateless 驱动，不用手给 AVDEC=）\n");
 	}
 
 	{
@@ -5835,7 +5994,7 @@ int main(int argc, char **argv)
 		pctl_set_seek(player_seek);
 		pctl_set_seek_abs(player_seek_abs);
 		pctl_start();
-		atexit(pctl_stop);
+		PL_ATEXIT(pctl_stop);
 
 		/* 声音一般已经在 main 开头 audio_boot() 起好了；这里兜底一次 */
 		audio_boot();

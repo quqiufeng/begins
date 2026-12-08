@@ -36,4 +36,9 @@ void pctl_keymap_dump(void);
 /* 客户端模式：`player -c <命令>`。返回进程退出码。 */
 int  pctl_client(int argc, char **argv);
 
+/* 进程内控制入口（libplayer.so 用）：把一行命令喂给同一个 handle_line()，
+ * 一行 JSON 应答写进 out。不经过 /tmp/play.sock，所以不占 socket 路径、
+ * 也不受"别的播放器占着 socket"影响。返回 0 = 有应答，<0 = 没答上来。 */
+int  pctl_call_line(const char *line, char *out, int cap);
+
 #endif

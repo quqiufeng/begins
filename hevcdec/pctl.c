@@ -403,6 +403,43 @@ static int handle_line(int fd, char *line)
 	return 0;
 }
 
+/* 进程内控制入口：libplayer.so（player_api.c）直接调，绕开 /tmp/play.sock。
+ * 走的是同一份 handle_line()，所以命令集、应答格式、nodelegate 标记
+ * 跟 `player -c <cmd>` 字节级一致 —— 不存在"两套控制面说法不一"。
+ * 用一个 socketpair 当假对端：handle_line 只管往 fd 里 send()，我们读回来。
+ */
+int pctl_call_line(const char *line, char *out, int cap)
+{
+	int sv[2];
+	ssize_t n;
+	char *p = strdup(line);
+
+	if (!p) return -1;
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) {
+		free(p);
+		return -1;
+	}
+	handle_line(sv[1], p);
+	free(p);
+	/* handle_line 里 seek/quit 分支可能回头调 play.sh，会把这条挂住一会儿；
+	 * 应答一定是一行，读够一次就收。 */
+	n = recv(sv[0], out, (size_t)cap - 1, 0);
+	close(sv[0]);
+	close(sv[1]);
+	if (n <= 0) {
+		if (cap > 0) out[0] = 0;
+		return -1;
+	}
+	out[n] = 0;
+	/* 只留第一行（万一将来某个分支回两行） */
+	{
+		char *nl = strchr(out, '\n');
+
+		if (nl) nl[1] = 0;
+	}
+	return 0;
+}
+
 static void *ctl_thread(void *arg)
 {
 	struct sockaddr_un sa;
