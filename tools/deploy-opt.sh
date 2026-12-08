@@ -124,7 +124,7 @@ desktop/deploy/usb-audio-reset.service          /etc/systemd/system/usb-audio-re
 # 它也持 /opt/lite/mem.lock —— desktop/deploy/lite.sh 的 MEMLOCK 必须指同一个路径。
 # ——桌面点 lite 时 TUI 抢不到锁只能 --readonly，靠的就是它。单元以前只在盒上，
 # 换机重装就得凭记忆手写，这里收编：单元 + 放宽说明上限的 drop-in（默认 16000 B
-# 会把 docs/x98h-AGENTS.md 的尾巴切掉）。
+# 连 17.2KB 的 AGENTS.md 都装不下；20000 是刚好够本体的值，所以新增 app 那份另拆）。
 # 注意它跑的是另一棵树 /root/.local/share/lite/tools/serve_up.sh（lite 单独部署，
 # 不在本仓库），缺那个入口时 ensure_units 会跳过，别硬 enable 成 203/EXEC。
 desktop/deploy/lite-serve.service               /etc/systemd/system/lite-serve.service             644
@@ -164,6 +164,11 @@ keybord/                                        /opt/keybord/                   
 #                自己的通用规则，人还看不出来。ensure_units 末尾统一补软链。
 tools/shot.sh                                   /root/shot.sh                                    755
 docs/x98h-AGENTS.md                             /root/AGENTS.md                                  644
+# 新增 app 的接入口（原件 §16）。**必须单独一份**：/root/AGENTS.md 每轮进 system prompt，
+# 上限 LITE_INSTRUCTIONS_CHARS=20000，塞在末尾会被静默切掉 → agent 永远读不到 →
+# 「lite 自己会看懂后创建 app」就成了空话。拆分后 AGENTS.md 17.2KB 全读到，
+# 这份靠 AGENTS.md 开头的 pointers 按需 read。
+docs/x98h-newapp.md                             /root/AGENTS-newapp.md                           644
 # 盒上终端用的 vim：仓库里叫 vimrc / vim（不带点），落到盒上必须是 .vimrc / .vim。
 # vim/ 走目录项全量（pat=*）：170 个文件 2.4M，插件是 pack/*/start 原生包机制，
 # 没有 .git；盒上多出来的只会是 __pycache__/*.pyc 这类运行时产物，不删也不影响。
