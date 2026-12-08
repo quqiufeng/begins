@@ -501,7 +501,217 @@ meson-vdec ff620000.video-decoder: fbc prealloc: 22 x 12032 KiB = 258 MiB before
 
 ---
 
-## 13. 一句话总结
+## 13. 4K H.264 对照实录（`mida-040-4k.mp4`）2026-12-08 13:05
+
+同一台 125、同一份二进制、同一个 `dav://` 起点，只换片源：
+
+```sh
+/opt/player/play.sh -d "/sata11-18072858035/av/新有菜/mida-040-4k.mp4" 0 65
+```
+
+| | Sicario（§12，HEVC HDR） | mida-040（本节，H.264 SDR） |
+|---|---|---|
+| 源 | 3840x**1600** 23.98fps | 3840x**2160** 29.97fps |
+| 容器→裸流 | `-f hevc` | **`-f h264`**（`play.sh:1188-1189`） |
+| 码率 | 0.62 MB/s | 1.44 MB/s（11 Mbps） |
+| capture 池 | 22（fbc prealloc 先吃 258MiB） | **24**（2160 行反而给满） |
+| capbusy | 7/22 直线 | 7/24 直线 |
+| AU | decoded=1682 / 1681，resets=0 | decoded=1931 / **1949**，resets=0 |
+| **上屏** | submit=1681 shown=1681 drop=0 | submit=**648** shown=**648**，落后丢帧 **1282 帧（66.42%）** |
+| 实测吞吐 | e2e 23.94 fps | e2e 29.91 fps，但**实际显示 10.1 fps** |
+| TM | `TM on` PQ 4000→200 | `TM off`（无元数据，peak=1000 兜底） |
+| 画面 | 干净 | **满屏 8~10px 纯黑散点** |
+
+**一条最容易读错的**：`PERF decode=29.95 fps / feed=30.56 / e2e=29.91` 全是正常值，
+`PLAY: submit=648 … -> 10.1 fps` 才是真相。两者不矛盾 —— 解码一直在 30fps 满速跑，
+只是**上屏只接了 10.1fps**，其余按 `drop_late=60ms` 判"落后"丢掉快进。
+所以「fps 数字好看」不等于「画面跟得上」，必须看 `submit/shown` 与「落后丢帧」那行。
+
+### 13.0 H.264 的播放路径与原理（实播 60s 的日志，不是读代码推的）
+
+`/opt/player/play.sh -d "/sata11-18072858035/av/新有菜/mida-040-4k.mp4" 0 60`，2026-12-08 13:14。
+这一节第一版是照源码推的、没跑片，推错了三处（末尾有对账表）；下面每一行都来自 `/tmp/play.log`。
+
+```
+play.sh: 链路：spawn（ffmpeg 是播放器的子进程，seek 就地跳）
+play.sh: 起播参数：SRC=http://…:5005/sata11-18072858035/av/%E6%96%B0%E6%9C%89%E8%8F%9C/mida-040-4k.mp4
+        SS=0 DUR=60 RAWMODE=0 PIPE=0 VOUT_MODE=preferred
+play.sh: 开始：… 0s → 60s（60 秒），后端 gl
+input: - (0.00 GB)                    ← 播放器 stdin 是**管道**，不是文件
+H264: 3840x2160（ffprobe 结论）        ← play.sh 先 ffprobe，拿到 VWH 才拼 spawn 命令
+TX#1 BEGIN why=newstream level=L2 sess=0 budget=3000ms
+QUERYCAP: meson-vdec / Amlogic Video Decoder caps=04204000 → 支持非连续(NV12)
+S_FMT OUT : 3840x2160 sizeimage=6295552 planes=1 (max AU 6291456)
+S_FMT CAP : 3840x2160 pf=32314d4e planes=2 bpl=3840/3840 sizeimage=8323072/4161536
+cap buffers=24 (mmap)   out buffers=8   min_buffers_for_capture(DPB)=1
+TX#1 COMMIT why=newstream sess=0→1 291ms tries=1
+RENDER: gl (caps hdr)
+RENDER: mode=gles tonemap=shader src=3840x2160
+H264FIX: 开（去块被关掉的 H.264 强制启用去块，绕 meson-vdec 每 16 行 4 行的花屏；H264FIX=0 关）
+first pixels: 00 ff 00 5e 00 ff 00 90 ff ff 00 00 ff 00 ff 00
+COLOR: 无色彩标记，回退隐式（影视内容按 1000nits，HDR 开关 HDR=，色彩按 709 近似）
+GLOUT: TM off tf=未标(PQ兜底) curve=1 enc=bt1886 peak=1000(默认) target=200 sat=1.00 knee=0.70
+GLOUT: target 2560x1440 -> 屏 2560x1440（DPU 0x 放大=0，GL 自己放大）
+GLOUT: scanout 4 x 2560x1440 走 dma_heap（非连续页，不吃 CMA）
+GLOUT: atomic 上屏 plane=40 conn=38 in_fence=有 out_fence=有 (不等 flip)
+GLOUT: 上屏流水 开（本帧入队，交上一帧）（环深 4）
+GLOUT: GL OpenGL ES 3.1 Mesa 22.3.6 / 屏 2560x1440 渲染 2560x1440 (GPU 放大)
+GLOUT: 渲染器 Mali-G31 (Panfrost)
+HB t=10 au=335 got=301 out_nfree=8/8 capbusy=7/24 quiet=0.0 qmax=0.11 rec=0
+RESULT decoded=1800 / 1799 AUs, resets=0, 3840x2160
+PLAY: submit=735 shown=735 drop=0 abort=0 pending=0 miss=0 late=0(0.0ms) elapsed=59.92s -> 12.3 fps
+PLAY: 落后丢帧 1064 帧（阈值 60ms），59.14%
+SPLIT read=33.844s qbuf=1.462s dq=0.053s submit=17.212s poll=1.045s pump=0.001s sleep=1.513s(78) frames=1800
+SPLIT2 per-frame: read=18.80ms dq=0.03ms sub=9.56ms poll=0.58ms pump=0.00ms
+PHASE feed=58.837s active=60.007s tail=0.150s eos=0
+PERF decode=29.98 fps (1799 frames / 60.007s) feed=30.59 fps e2e=29.88 fps bitstream=1.37 MB/s
+```
+
+**照着日志走一遍链路**（括号里是日志里能对上的行）：
+
+| # | 发生在哪 | 日志证据 | H.264 vs HEVC |
+|---|---|---|---|
+| ① | `play.sh` 把 `dav://` 拼成 `http://user:pass@ip:port/路径`，`resolve_src()` `:433` / `dav_url()` `:414` | `起播参数：SRC=http://…` | 无差别 |
+| ② | ffprobe 拿编码和分辨率 → `VF`/`VWH`（`:1188-1189`）→ `CODEC=h264` | `H264: 3840x2160（ffprobe 结论）` | **`-f h264` 而不是 `-f hevc`** |
+| ③ | 起 ffmpeg 当**子进程**：`ffmpeg -re -ss {SS} … -i $SRC -map 0:v:0 -c:v copy -f h264 -` | `链路：spawn（ffmpeg 是播放器的子进程…）` | 只差 `-f h264` |
+| ④ | 播放器从 stdin 收裸流，`input: -` | `input: - (0.00 GB)` | 无差别 |
+| ⑤ | 认编码 → `g_h264=1`（`v4l2hevc.c:5652`，没给 `CODEC` 时 `:5663` 自己认首个 NAL） | `RENDER: … src=3840x2160` 之前的 `H264:` | 换实现 1：SPS 解析 |
+| ⑥ | V4L2 会议话：`QUERYCAP`→`S_FMT`→`cap buffers=24`/`out buffers=8`→`TX#1 COMMIT` | 见上方五行 | 无差别（同一套 request API） |
+| ⑦ | 每切出一个 AU 先过 `au_deblock_fix()`（`v4l2hevc.c:6165`）→ `h264fix_au()` | `H264FIX: 开（…）` | **换实现 2：只改 slice 头 3 bit，把「去块关」强制打开**，不解宏块、不动像素 |
+| ⑧ | `qbuf_au()` 喂驱动；首帧 `g_seed_dup` 连喂两遍 | `decoded=1800 / 1799 AUs`（多出来的 1 就是 seed 那份） | 无差别 |
+| ⑨ | meson-vdec 硬解 → 24 张 NV12 dmabuf（`capbusy=7/24` 恒定） | `dmabuf: buf0 fd=6/7（NV12 两组，8323072+4161536）` | 换实现 3：`codec_h264.c` 参考帧槽 |
+| ⑩ | GL 导入 dmabuf → 放大到 2560x1440 → 4 环上屏流水 → DRM atomic PageFlip | `scanout 4 x 2560x1440 走 dma_heap`、`上屏流水 开（环深 4）` | **完全共用**（含 `glout.c:856` 那个 4K 分支） |
+
+**125 上不存在的一环**：`HW_DEC=0`（`play.sh:81` 初值，探到 `MEDIA_DEV` 才置 1）→ `RAWMODE=0`
+→ `AVMODE` 整段不执行，`avdec.c` 根本不参与；日志里也确实没有 AV 相关行。而 `avdec.c:82`
+只支持 `AV_HWDEVICE_TYPE_V4L2REQUEST`，125 强设 AVMODE 只会报错。
+
+**这次日志里最该看的一行不是花屏，是 SPLIT**：
+
+```
+read=18.80ms   sub=9.56ms   dq=0.03ms   poll=0.58ms   →  合计 ≈ 28.97ms
+```
+
+30fps 的预算是 33.3ms，只剩 4ms 余量；`SPLIT read=33.844s` 占了 60s 里的 56%——**读裸流是大头，
+不是解码**（decode=29.98fps 稳稳满速）。所以「花屏」和「只有 12.3fps」是**两件独立的事**：
+掉帧卡在 read（网络+ffmpeg 管道，本片 1.37 MB/s 是 Sicario 的 2.2 倍），花屏卡在 GL/上屏。
+
+**上一版（读代码推的、没播）错在哪**：
+
+| 我写的 | 日志实际 |
+|---|---|
+| `play.sh` 会打「编码：h264（ffmpeg -f h264）3840 2160」 | **没有这行**；实际是播放器打 `H264: 3840x2160（ffprobe 结论）` |
+| tonemap 没说清在哪做 | `RENDER: mode=gles tonemap=shader` —— TM 在 **GL shader** 里；但本片无元数据，`GLOUT: TM off … peak=1000(默认)` 实际没做 |
+| 只写「GL 采样 dmabuf，无 memcpy」 | 漏了上屏侧：`scanout 4 x 2560x1440 走 dma_heap（非连续页，不吃 CMA）` + 4 环流水 |
+
+### 13.1 这次的时间都花在哪
+
+```
+SPLIT read=39.020s qbuf=1.542s dq=0.031s submit=15.825s poll=1.088s pump=0.000s sleep=0.842s(44) frames=1931
+SPLIT2 per-frame: read=20.01ms dq=0.02ms sub=8.20ms poll=0.56ms pump=0.00ms
+PHASE feed=63.812s  active=64.431s  tail=0.057s  write=0.000s  eos=0
+```
+
+- `read=20.01ms/帧` 占掉 39s：**管道读**是最大头（ffmpeg 供流 + NAS 取流），
+  对比 HEVC 那次 `read=0.24ms`，差 80 倍。4K H.264 11Mbps 的裸流给得慢，
+  这就是 29.97fps 片源在本机必须丢帧的上游原因之一。
+- `submit=8.20ms/帧`（HEVC 6.86ms）：多出来的 1.3ms 是 2160 比 1600 多 35% 像素。
+- `sleep=0.842s` 只睡了 44 次 —— 节拍完全没在等，是在**追**（HEVC 那次 sleep=57.5s/1676 次）。
+
+### 13.2 花屏的几何特征（抓真帧量出来的，不是眼睛看）
+
+`grabplane` 抓两帧 BGRA 落盘后逐像素统计（脚本思路记在 §13.4）：
+
+```
+f1: 黑像素 2.148%  连通块 806 个，尺寸 top: (9,9)x68 (8,9)x50 (9,10)x29 (8,8)x25 (10,9)x22
+    起点 x mod 16: 6/11/1/7/2/14…（均匀，无对齐）
+    起点 y mod 16: 9/7/8/3/6/12…（均匀，无对齐）
+f2: 黑像素 0.833%  尺寸 top: (10,10)x1023 (9,x)…   两帧块位置不重叠
+```
+
+判读：
+
+- **尺寸集中在 8~10px 见方**，屏是 2560 宽、源 3840，缩放比正好 2/3 →
+  换算回源坐标 ≈ **12~15px**。既不是 16x16 宏块（屏上该是 10.67px 且落在
+  10.67 的整数倍），也不是 4x4 变换块（屏上 2.67px）。
+- **起点 mod 16 完全均匀** → 不可能是宏块/切片边界的对齐错误。
+- 两帧黑块位置不重叠、数量随画面内容变（2.1% vs 0.8%）→ 跟着**内容**走，
+  不是固定位置的坏 tile / 坏缓冲。
+
+结论：这**不是**解码器写错块（那会跟宏块网格对齐），和 `v4l2hevc.c:4160` 那段
+注释描述的现象是同一个 —— 注释原话「亮块里出现死黑点」，判读也是
+**黑点逐帧位置不重叠、不是整 16x16 块 → 不是缓冲没写完，是 GL 还在采样、
+vdec 已把下一帧写进同一张 dmabuf**。本次实测（8x8 连通块、起点 mod 16 均匀、
+两帧不重叠）与那条注释的定性**完全吻合**，不用再找第三个解释。
+
+### 13.2b 关键：跑的就是"已知最优档"，仍然花
+
+`v4l2hevc.c:4184-4193` 已经量过这片源的三档（口径是「亮块里出现死黑点的 8x8 块占比」，
+比本节的「整屏纯黑像素占比」更严）：
+
+```
+HOLDREC=0 / CAPBUF=20   → 峰值 8.44%，满屏雪花状黑点
+HOLDREC=3 / CAPBUF=20   → 1.5%~3%，用户报的「花屏」
+HOLDREC=6 / CAPBUF=24   → 峰值 0.23%（桌面底噪 0%）
+```
+
+而本次起播日志证明**自动档已经顶到 6/24**：
+
+```
+cap buffers=24 (mmap)              # NBUF_CAP 默认 20，>2048x1200 才加深到 24（:1117）
+HB t=61 … capbusy=7/24             # 7 = 持有 6 + 在飞 1，即 HOLDREC 自动档=6（:4204）
+```
+
+`HOLDREC()` 的自动档就是 `w*h > 2048*1200 ? 6 : 3`。所以：
+
+- **本次画面花 ≠ 配置没调对，而是 6/24 这档对这片源不够。** 之前 0.23% 那次
+  是同一份代码同一片源量出来的，本次整屏口径 2.1%/0.8% —— 口径不能直接比，
+  但「肉眼满屏黑点」这件事说明**在 29.97fps 下 6 张的余量被吃掉了**。
+- 注释里「HOLDREC=8 不能用于 4K」那条结论，实测条件是 **CAPBUF=20**
+  （压 8 张后 capbusy 卡 9/20、画面冻结）。现在池子是 24，8 张持有后仍有
+  `24-8-8(inflight)=8` 张可转 —— **口径变了，那条禁令没在新池子上重测过**，
+  这是下一步唯一该做的实验（`CAPBUF=24 HOLDREC=8`），不是继续找新解释。
+
+### 13.3 与 HEVC 的分叉点（改哪里才可能有用）
+
+同一条 `glout.c` 路径下 HEVC 干净、H.264 花，差异只剩三处：
+
+1. **codec 本身 —— 已可排除**。H.264 只多走一个 `h264fix.c`
+   （`v4l2hevc.c:1580-1630`、`h264fix_au()` `h264fix.c:544`，只改 slice 头 3 bit，
+   不解宏块），当前 `H264FIX: 开`。`v4l2hevc.c:4168` 注释早写过「同一段解码输出
+   dump 出来与软解逐帧一致 → 坏的不是解码，是上屏」，本节的几何特征也对不上宏块网格。
+   `H264_MAX_REF_SLOTS=4`（`meson-vdec/codec_h264.c:43`）这类只在花屏**对齐到宏块**
+   时才该怀疑，本次不满足。
+2. **上屏竞态（真凶方向）**：`HOLDREC=6` 在 23.98fps 的 HEVC 上够用，
+   到 29.97fps 的 2160 行就不够 —— 每帧 GL 采样 + 只接 10.1fps 的节拍畸变，
+   把「GL 采样中 dmabuf 被覆写」的窗口拉长。**唯一该做的实验是
+   `CAPBUF=24 HOLDREC=8`**（理由见 §13.2b 末条：8 的旧禁令是在 20 池下测的）。
+3. **TM 关着**：`TM off` 说明这次连 tone map 分支都没走，`poly gain=0.0000`。
+   所以本片花屏与 §6 的 TM 曲线**无关**，别再往那儿找。
+
+### 13.4 本次用到的抓帧与统计（可复现）
+
+```sh
+# 盒上抓一帧 scanout（不带参数就写 /tmp/plane.raw，带参数写自定义路径；必须在 /tmp 下跑）
+cd /tmp && /opt/drm/grabplane-aarch64          # → /tmp/plane.raw, 2560*1440*4 = 14745600 B
+ffmpeg -f rawvideo -pix_fmt bgra -s 2560x1440 -i plane.raw -frames:v 1 \
+       -vf format=rgb24 -y f.png               # 必须 format=rgb24，alpha=0 否则白屏
+```
+
+统计脚本要求：**纯黑判据 <8（BGRA 三通道都算）**，先做 4 邻域连通域，再按
+`(w,h)` 分组；同时统计起点 `x mod 16` / `y mod 16` 的分布 —— 均匀=不对齐=不是宏块，
+这一步比看截图可靠，也省得反复抓帧。
+
+三条必须遵守的现场纪律（都踩过）：
+
+- **一帧完全不动 = 抓到桌面/播放失败**，该次结果作废（`tools/probe5.sh` 已内置）。
+- `grabplane` 抓不到要 `rc=$?` 显式判：`open: No such file or directory` = 播放器
+  已退出（本片 65s 到点自然结束），不是抓帧工具坏了。
+- `/tmp` 是 1.9G tmpfs，两帧 BGRA 就 29MB；抓帧前先清，否则静默失败或复制到旧图。
+
+---
+
+## 14. 一句话总结
 
 `dav://` = play.sh 私有协议 → 翻译成带认证的 http → 125 上 `HW_DEC=0`，
 4K 也走 `ffmpeg -c copy -f hevc -` 子进程供流 → 播放器 stdin 切 AU →
