@@ -1114,6 +1114,15 @@ static int cap_setup(unsigned w, unsigned h)
 		if (v > 0) want = v > NBUF_CAP_MAX ? NBUF_CAP_MAX : (unsigned)v;
 	} else {
 		want = NBUF_CAP();
+		/* 大帧（>2048x1200）默认加深到 24：HOLDREC 自动档在 4K 上要压
+		 * 6 张，20 张池子扣掉 out 端的 8 张 inflight 就只剩 6 张可转，
+		 * 配速一抖就 STARVE/冻结。24 是 meson 驱动给得动的上限（要 26
+		 * 也只回 24，见上方 CAPBUF=32 那条注释），再大没有意义。
+		 * 池子加深会让**首帧**更灰（20→102.8 / 24→136.9 Y 均值），但
+		 * SEEDDUP 首帧本来就丢，这条不再作数。
+		 */
+		if ((unsigned long)w * h > 2048UL * 1200 && want < 24)
+			want = 24;
 	}
 	cap_memory = getenv("CAPDMABUF") ? V4L2_MEMORY_DMABUF
 					 : V4L2_MEMORY_MMAP;
@@ -4165,18 +4174,37 @@ static void cap_recycle(int idx)
  *   同一段解码输出 dump 出来与软解逐帧一致 → 坏的不是解码，是上屏。
  * 6 会因 capbuf 压太多（20 张里压 6 张）偶发跑不满，3 是够用且稳的最小值。
  * 这就是「GL 还在采样、vdec 已覆写」那个竞态，延迟回收是唯一解。
- */
+ *
+ * 2026-12-08 追加（125，4K H.264 3840x2160 11Mbps，mida-040-4k.mp4）：
+ *   HOLDREC=8 **不能**用于 4K：压 8 张后 capbusy 卡在 9/20、画面彻底冻结
+ *   （解码 au 一直涨、屏幕帧间 diff=0），比 3 更糟。保持 3。 */
 static int g_hold_rec;
 static int rec_q[8];
 
+/* 自动档：回收延迟要跟着「GL 采样一张 dmabuf 要多久」走，那是像素数的
+ * 线性函数。1080p 3 帧压得住，4K 压不住 —— 2026-12-08 实测
+ * mida-040-4k.mp4（3840x2160 H.264，屏 2560x1440 GL 放大），同一片子抓帧
+ * 统计「亮块里出现死黑点」的 8x8 块占比：
+ *     HOLDREC=0 / CAPBUF=20   → 峰值 8.44%，满屏雪花状黑点
+ *     HOLDREC=3 / CAPBUF=20   → 1.5%~3%，用户报的「花屏」
+ *     HOLDREC=6 / CAPBUF=24   → 峰值 0.23%（桌面底噪 0%）
+ * 黑点逐帧位置不重叠、不是整 16x16 块 → 不是「缓冲没写完」，正是本注释开头
+ * 那个竞态：GL 采样没完，vdec 已把下一帧写进同一张 dmabuf。
+ * 8 仍不可取（环上限 8，且要吃掉近半池子），6 是 4K 的最小够用值。
+ */
 static int HOLDREC(void)
 {
-	static int v = -1;
+	static int env = -2;
+	int v, mx = (int)(sizeof(rec_q) / sizeof(rec_q[0]));
 
-	if (v < 0)
-		v = getenv("HOLDREC") ? atoi(getenv("HOLDREC")) : 3;
+	if (env == -2)
+		env = getenv("HOLDREC") ? atoi(getenv("HOLDREC")) : -1;
+	if (env >= 0)
+		v = env;
+	else
+		v = (unsigned long)g_w * g_h > 2048UL * 1200 ? 6 : 3;
 	if (v < 0) v = 0;
-	if (v > (int)(sizeof(rec_q) / sizeof(rec_q[0]))) v = (int)sizeof(rec_q) / sizeof(rec_q[0]);
+	if (v > mx) v = mx;
 	return v;
 }
 
