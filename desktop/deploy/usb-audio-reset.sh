@@ -38,9 +38,24 @@
 #     供电下 VBUS 一秒没断，设备重新枚举（devnum 变、serial 重读），模拟
 #     输出级根本没复位，所以「复位完照样哑」。以前拿 devnum 变化当"断电
 #     成功"的证据是错的。
-#   → 只有根口（PPPS）disable 才是软件能做的真断电。DAC 若挂在外接 hub 上，
-#     就把**承载那个 hub 的根口**断一次：整条链一起吃一次真断电，DAC 模拟
-#     级随之复位（代价是键鼠摄像头也短暂掉一下，重新枚举，约 4 秒）。
+#   → 当时的判断是「只有根口（PPPS）disable 才是软件能做的真断电」。
+#
+# **2026-12-08 18:00 实测把上面这条也推翻了 —— 本板上 PP 是假开关**：
+#   写根口 disable=1，debugfs 的 PORTSC 确实从 0x00000e03（CCS PP PED）变成
+#   0x00000080（PP=0、Link=Disabled），整棵子树消失（--- no soundcards ---），
+#   写回 0 后 devnum 由 15/16 变 18/19、全部设备自行回来；**声音依旧没有**。
+#   而开机脚本本来就在做这件事，记了三次都是真的：
+#     17:09:48 / 17:13:02 / 17:23:40 各 12s 根口断电 → devnum 6 / 9 / 15
+#   所以这块板子端口 5V 是常供 rail 直给，控制器只翻自己的状态位，VBUS 没断。
+#   热重启同理无效：HCRST 清 PP 后内核毫秒级重新置位，电容根本不放电。
+#
+#   真正的分水岭是**哪颗芯片需要 POR**（三条事实）：只拔 DAC 线 → 仍哑；
+#   只拔 hub 上行线 → 有声；整机断电 → 有声。要复位的是 hub 自己
+#   （05e3:0610，总线供电 100mA 还带键鼠），软件断不到它。
+#   限流已排除：根口与 hub 四端口的 over_current_count 全 0，dmesg 无
+#   over-current / Cannot enable / descriptor read —— 是内部状态锁死。
+#   → 本脚本保留（复位数据链路、治掉线有效），但**不要再拿它当治静音的手段**。
+#     详见 mpvdebug.md §18.8。
 #
 # 顺带修掉的真 bug：端口号原来取 `${_dp##*.}`，DAC 直插根口时 devpath 是
 #   「1-2」没有点，取出来变成「1-2」，拼成 usb1/1-0:1.0/usb1-port1-2 找不到，
@@ -50,9 +65,11 @@ set -u
 
 UNMUTE=${UNMUTE:-/opt/player/audio-unmute.sh}
 # reset 打在哪一级端口上：
-#   root（默认）断承载该设备的**根口**，PPPS 保证 VBUS 真断；挂外接 hub 时
-#              连带整条 hub 一起断电（键鼠短暂掉线后自动回来）
-#   local      只断设备所插的那个口，正确但设备在 ganged hub 下时不断电
+#   root（默认）断承载该设备的**根口**，连带整条 hub 一起重枚举（键鼠短暂掉线
+#              后自动回来）。注意：125 实测根口 PP=0 并不断 5V（见上面 2026-12-08
+#              那段），所以这只是"范围更大的链路复位"，不等于真断电。
+#   local      只断设备所插的那个口，范围最小，但 ganged hub 下驱动只发
+#              PORT_DISABLE、完全不动供电
 RESETAT=${RESETAT:-root}
 POWEROFF_SECS=${POWEROFF_SECS:-12}
 say() { logger -t usb-audio-reset "$*" 2>/dev/null; echo "usb-audio-reset: $*" >&2; }
@@ -177,13 +194,13 @@ for _c in /proc/asound/card[0-9]*; do
 			say "card$_card 12s 内没回来，仍按原卡号继续"
 		fi
 	else
-		# 没有 hub 端口 disable 节点：本内核（7.2.12-x88-sm1）实测 /sys/devices 下
-		# 一个 *-port* 目录都没有 —— 原来这里退回 authorized，authorized 不断 VBUS，
-		# DAC 模拟级不会重新初始化，所以每次开机都无声，必须手拔一次。
-		# 真扳手 = 整条根 hub 解绑再回绑（根口 PPPS 断电）。
+		# 没有 hub 端口 disable 节点时退回整条根 hub 解绑/回绑。注意：本内核
+		# （7.2.12-x88-sm1）其实**有** hub 口 disable 节点（1-2:1.0/1-2-portN），
+		# 所以这条路平时进不来。真进来也只是范围更大的链路复位 —— 125 上根口
+		# PP=0 并不断 5V（见文件头 2026-12-08 那段），别写"真断电"。
 		_rh=$(root_hub_of_dev "$_d") || _rh=""
 		if [ -n "$_rh" ] && [ -w /sys/bus/usb/drivers/usb/unbind ]; then
-			say "card$_card 无端口节点，改走根 hub $_rh 解绑/${POWEROFF_SECS}s/回绑（真断电）"
+			say "card$_card 无端口节点，改走根 hub $_rh 解绑/${POWEROFF_SECS}s/回绑（链路复位）"
 			: >"$LOCK" 2>/dev/null || true
 			setsid sh -c "sleep $((POWEROFF_SECS + 20)); [ -e /sys/bus/usb/devices/$_rh ] || echo $_rh > /sys/bus/usb/drivers/usb/bind" >/dev/null 2>&1 &
 			echo "$_rh" >/sys/bus/usb/drivers/usb/unbind 2>/dev/null || { say "unbind $_rh 失败"; rm -f "$LOCK"; continue; }

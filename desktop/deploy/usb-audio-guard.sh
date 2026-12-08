@@ -19,10 +19,15 @@
 # guard 每次把这几层的 control 钉成 on（由 udev 规则 96-usb-audio-power.rules
 # 做第一道，这里做兜底，重启后即便规则没生效也能纠回来）。
 #
-# 恢复手法只有一种：hub 端口 sysfs 的 disable 写 1→0 = 真断电重枚举
-# （authorized 0→1 不断 VBUS，DAC 模拟级不会重新初始化）。端口路径在声卡还在
-# 时记进 /run/usb-audio-port；卡已经消失时没有反推依据，就用这条记录 ——
-# 记录也没有才逐个端口试（同一 hub 的其他口只断自己那一路，键鼠会短暂重连）。
+# 恢复手法只有一种：hub 端口 sysfs 的 disable 写 1→0 = 重枚举整条链路
+# （authorized 0→1 连数据链路都不动，更没用）。端口路径在声卡还在时记进
+# /run/usb-audio-port；卡已经消失时没有反推依据，就用这条记录 —— 记录也
+# 没有才逐个端口试（同一 hub 的其他口只断自己那一路）。
+#
+# 注意本节手法的边界（2026-12-08 实测，别再指望它治静音）：写 disable=1 确实
+# 会把 PORTSC 的 PP 位清成 0，但 125 这块板子上端口的 5V 是常供 rail 直给，
+# PP=0 并不断电 —— 所以它只能复位数据链路，救不了「hub/DAC 模拟级锁死」那种
+# 哑。真哑只能物理拔 hub 上行线。详见 mpvdebug.md §18.8。
 set -u
 
 VIDPID=${VIDPID:-262a:0001}
@@ -136,11 +141,22 @@ pin_power() {
 	done
 }
 
-# 断电重枚举一个端口；等卡回来
+# 断电重枚举一个端口；等卡回来。
+# 空端口（state = not attached）直接跳过：那里没有设备可救，白等 12 秒还会把
+# 退避计数往上顶 —— 2026-12-08 实测 glob 一次扫出 7 个端口，其中 usb1-port1 /
+# usb2-port1 / 1-2-port3/4 全是空的，旧版就这么一个个空转过去。
 replug() {
 	_pd=$1
 	[ -e "$_pd/disable" ] || return 1
-	say "断电重枚举 ${_pd##*/}"
+	_st=$(cat "$_pd/state" 2>/dev/null) || _st=""
+	# 只认明确的空口；读不到 state（别的内核/别的 hub 类型）就当未知，照旧试
+	case "$_st" in
+	"not attached"|"not enabled")
+		say "跳过 ${_pd##*/}（state=$_st，没有设备）"
+		return 1
+		;;
+	esac
+	say "重枚举 ${_pd##*/}（state=${_st:-未知}）"
 	echo 1 >"$_pd/disable" 2>/dev/null || { say "写 $_pd/disable=1 失败"; return 1; }
 	sleep "$POWEROFF_SECS"
 	echo 0 >"$_pd/disable" 2>/dev/null || { say "写 $_pd/disable=0 失败"; return 1; }
