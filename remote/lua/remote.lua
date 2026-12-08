@@ -317,9 +317,12 @@ local function launch_lite()
     end
     local r = line_req(DESKTOP, { cmd = "click", id = "open.lite" }, 2000)
     if r and r.ok then return "open.lite" end
-    -- 桌面停在某个目录/预览里，列表里就没有 lite 这一项：先回首页再点
+    -- 桌面停在某个目录/预览里，列表里就没有 lite 这一项：先回首页再点。
+    -- 必须显式 goto "home:"（虚拟首页，lite 图标就在这），不能 args={}：
+    -- 空参数走 cfg.start_dir，而它可能是 /run/desktop-start 记下的 NAS 目录
+    -- （实测停在 dav:.../S11），回首页后仍然没有 lite → 永远「没有 lite」。
     local why = (r and r.error) or "no reply"
-    line_req(DESKTOP, { cmd = "call", fn = "app.goto", args = {} }, 3000)
+    line_req(DESKTOP, { cmd = "call", fn = "app.goto", args = { dir = "home:" } }, 3000)
     nap(400)
     r = line_req(DESKTOP, { cmd = "click", id = "open.lite" }, 2000)
     if r and r.ok then return "open.lite(home)" end
