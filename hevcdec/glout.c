@@ -1539,17 +1539,15 @@ int glout_init(unsigned sw, unsigned sh)
 			printf("GLOUT: atomic 初始化失败，退回 legacy 上屏（不缩 target）\n");
 	g.gbm = gbm_create_device(g.dfd);
 	if (!g.gbm) gdie("gbm_create_device");
-	/* 渲染目标取「源尺寸」，由 DPU 硬件放大到屏幕（§4.1 形态 A）：
-	 * 片元数从 dw*dh 降到 vw*vh，放大是 DPU 的免费能力。
-	 * 上限 4x：再往上 DPU 的单次放大插值会明显发虚，且 720p 以下源
-	 * 本来就是少数情况，退回屏幕尺寸做 GPU 放大更稳。
-	 */
-	/* 渲染目标取「源尺寸」，由 DPU 硬件放大到屏幕（§4.1 形态 A）：
-	 * 片元数从 dw*dh 降到 vw*vh，放大是 DPU 的免费能力。
+	/* 渲染目标由 DPU 硬件放大到屏幕（§4.1 形态 A）：片元数从 dw*dh 降到
+	 * vw*vh，放大是 DPU 的免费能力。target 不一定等于源尺寸 —— 自动模式下
+	 * 它取屏幕的整数分之一（auto_up），只有恰好等于源时才走直出跳 pass2。
 	 *
 	 * 两个死结都是实测的，别绕：
 	 *  1. legacy SetCrtc 不收「fb 比 mode 小」（ENOSPC）→ 只有 atomic 平面
-	 *     提交下这条路才成立，所以默认值跟着 atomic 走（ATOMIC=1 → 4x）。
+	 *     提交下这条路才成立。atomic 默认就试（见上面那段 init），所以这
+	 *     条路在 play.sh 真实链路里默认成立；显式 ATOMIC=0 时下面会把 up
+	 *     清零并打日志，退回整屏 target 让 GL 放大。
 	 *  2. plane 的 dst 只能是整屏：给子矩形照样进 commit，但 atomic 回
 	 *     EINVAL —— 实测 192 帧帧帧失败、全靠 legacy 兜底才上屏
 	 *     （`DSTFIT` 那个实验就是这么否掉的）。所以黑边不能靠 dst 偏移，
@@ -1559,14 +1557,17 @@ int glout_init(unsigned sw, unsigned sh)
 	 * 所以比例差超过 0.5% 就退回整屏 target，让 GL 自己画黑边。
 	 * 上限 4x：再往上 DPU 的单次放大插值明显发虚。
 	 */
-	/* 默认 0（不放大）。曾经默认跟着 atomic 走 4x，实测站不住：
-	 * target 就是源尺寸，所以 DPU 放大只会发生在「源比屏小」的场合，
-	 * 而那正是填充最便宜的时候 —— 720p 源 target 1280x720 的 draw 只有
-	 * 0.01ms，1080p 源 target 1920x1080 是 0.02ms（开不开 tonemap 都一样），
-	 * Mali-G31 在这个量级上根本不是瓶颈。反过来 DPU 路径要 atomic 提交，
-	 * 720p 源上实测 55.5 fps，整屏 target 是 58.9 fps —— 放大不赚还略亏，
-	 * 却要多一层插值。留着当手动旋钮（DPUSCALE=2/4 + ATOMIC=1 能跑通、
-	 * 300/300 上屏），但不该是默认行为。 */
+	/* 默认 auto_up()（按源+屏现算），不是固定倍数、也不是关。
+	 * 曾经默认「跟着 atomic 走 4x」，那个固定倍数的语义是 target 恒等于
+	 * 源尺寸；实测站不住 —— 那时 DPU 放大只在「源比屏小」的场合发生，
+	 * 而那正是填充最便宜的时候（720p 源 target 1280x720 的 draw 只有
+	 * 0.01ms，1080p 源 target 1920x1080 是 0.02ms，开不开 tonemap 都一样），
+	 * Mali-G31 在这个量级上根本不是瓶颈；反过来 720p 源上 DPU 路径
+	 * 55.5 fps，整屏 target 是 58.9 fps，放大不赚还略亏一层插值。
+	 * 但那是 target 恒等于源尺寸时代的数据 —— 4K 屏上 1080p/4K 源都是
+	 * 整屏 target，「pass1 在 1080p 上 tone map → pass2 整屏放大到 4K」
+	 * 那次 4K fill 是白写的（4K 源 e2e 21.1 fps vs 25.8 fps）。
+	 * 所以现在 target 由屏整除得到（auto_up），常命中直出直接跳过 pass2。 */
 	/* 自动模式（默认）：倍数由「源 + 屏」现算，DPUAUTO=0 退回整屏 target。
 	 * 手动 DPUSCALE=n 仍然优先，语义不变（target = 源尺寸，n 是上限）。 */
 	g.up_ok = 1;	/* 探针结论，下面 target 定下来之后才可能改 */
