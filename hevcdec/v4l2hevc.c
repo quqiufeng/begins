@@ -4090,16 +4090,31 @@ static void render_dump_state(const struct render_stats *rs)
 
 /* 交回 vdec 之前先把整块填成"黑"：SM1 固件对纯 skip（10~12 字节）的 P 帧
  * 只回写一部分宏块，剩下的就是上一帧残留 —— 片头几秒黑场实际显示成灰噪。
- * 填黑之后没写到的区域就是黑，和片源一致。3MB memset 实测 0.9ms，可以每帧做。
- * CAPBLACK=0 关掉。
+ *
+ * 默认**关闭**（CAPBLACK=1 才开）。原因：这块内存是 vdec 的产出 dmabuf，
+ * 下一帧解码会整帧覆盖它，CPU 这次 memset 本来就是多余的写；而 125（S905X3
+ * + Mali-G31，4K 全尺寸片源）上它显示的恰恰是相反的副作用 ——
+ * mida-040-4k.mp4（3840x2160 H.264）满屏 16px 灰/黑噪点，CAPBLACK=0 一跑
+ * 立刻全净。填进去的 16(Y)/128(UV) 就是屏上那些暗点：CPU 脏行回写与 GPU
+ * 采样/vdec 写入同一块 dma-buf 的时序对不上。1080p 不触发（写窗口短），
+ * 4K 触发（一帧 12.5MB，回写追不上）。
+ * CAPBLACK=1 可复现原行为（片头纯 skip 帧的灰噪），仅排错用。
  */
-static void cap_fill_black(int idx)
+extern void glout_wait_sampling(void);
+
+static int cap_black_on(void)
 {
 	static int on = -1;
 
 	if (on < 0)
-		on = !(getenv("CAPBLACK") && atoi(getenv("CAPBLACK")) == 0);
-	if (!on || idx < 0 || idx >= NBUF_CAP_MAX || !capbuf[idx].mem[0])
+		on = getenv("CAPBLACK") && atoi(getenv("CAPBLACK")) != 0;
+	return on;
+}
+
+static void cap_fill_black(int idx)
+{
+	if (!cap_black_on() || idx < 0 || idx >= NBUF_CAP_MAX ||
+	    !capbuf[idx].mem[0])
 		return;
 	if (g_mp) {
 		int p;
@@ -4134,7 +4149,12 @@ static void cap_recycle(int idx)
 	cap_busy[idx] = 0;
 	if (g_drop_owners || fd < 0)
 		return;
-	cap_fill_black(idx);
+	/* 刷黑默认关（见 cap_fill_black 注释）。开着的时候才需要先等 GPU
+	 * 把这张 dmabuf 采样完 —— 否则就是 CPU 写、GPU 读同一块内存。 */
+	if (cap_black_on()) {
+		glout_wait_sampling();
+		cap_fill_black(idx);
+	}
 	vb_prep(&vb, CAP_T, cap_memory, (unsigned)idx);
 	if (cap_memory == V4L2_MEMORY_DMABUF) {
 		/* DMABUF 的 QBUF 每次都要重报 fd 与长度：不带的话驱动回
@@ -5060,6 +5080,8 @@ extern void glout_set_fps(double fps);
 extern double glout_vblank_ms(void);	/* 配速要用：swap 自带一个 vblank 的等待 */
 extern int glout_nowait(void);		/* 默认不等 flip：swap 立刻返回 */
 extern int glout_repaint(void);	/* 重画最后一帧（暂停时补 OSD 用） */
+/* 回收 capbuf 前等 GPU 采样完（只等不 present，不动上屏流水） */
+extern void glout_wait_sampling(void);
 
 static volatile sig_atomic_t g_raw_stop;
 static unsigned long g_raw_frames;

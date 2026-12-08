@@ -2151,6 +2151,31 @@ void glout_flush_pending(void)
 	g.pend_sbi = -1;
 }
 
+/* 采样栅栏：把「GPU 还在读这张 dmabuf」这件事等掉，而不是拿帧数去赌。
+ *
+ * 用途收窄了：现在只为 cap_fill_black() 服务（CAPBLACK=1 才走），即「CPU 要
+ * 往 GPU 正在采样的那块 capbuf 里写」之前必须先等干净。GPU 的采样指令没有
+ * native fence 可查（EGL_ANDROID_native_fence_sync 在 125 上不可用），
+ * HOLDREC=n 又只是把回收往后拖 n 帧、帧率一抖就漏，所以直接问 GL：
+ * pend_sync 覆盖最近一次绘制，glFinish 兜住其余采样指令。
+ *
+ * 注意别把它当 4K 花屏的解法 —— 花点是 memset 本身填进去的 16/128（默认已
+ * 关掉 cap_fill_black），不是撞车撞出来的。这里只保证开着 CAPBLACK 时不再
+ * 额外制造「CPU 写 / GPU 读」的竞争。见 mpvdebug.md §17。
+ */
+void glout_wait_sampling(void)
+{
+	if (!g.inited)
+		return;
+	if (g.pend_sync) {
+		/* 只等不清：pend_sync 的删除/present 由 glout_flush_pending 或
+		 * 下一次 glout_frame 负责，这里动它会打乱上屏流水。 */
+		glClientWaitSync(g.pend_sync, GL_SYNC_FLUSH_COMMANDS_BIT,
+				 1000000000ULL);
+	}
+	glFinish();
+}
+
 void glout_reset(void)
 {
 	if (!g.inited) return;
