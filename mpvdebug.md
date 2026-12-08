@@ -1272,3 +1272,138 @@ ssh root@192.168.1.125 'amixer -c 0 sget PCM | tail -2'   # 63/63 0.00dB on
 
 **`authorized` 不是拔插，端口 `disable` 在这台内核上根本不存在；要复位 USB 声卡
 只有「根 hub 解绑→等待→回绑」一条路，而回绑必须由一个独立进程兜底。**
+
+## 19. 解码协议适配：问驱动，不猜（2026-12-08 16:55，125 实测通过）
+
+### 19.1 之前错在哪
+
+协议选择靠两样**猜测**：`/dev/video0` 写死 + `CODEC=h264` 环境变量（或首 NAL 自动识别）。
+驱动实际能力从来没问过，猜错的表现就是 `S_FMT OUT 失败: Invalid argument` → 会话开不了 → 黑屏
+（2026-11-24 曼达洛人 S02E03 就栽在这，当时的补丁是"cedrus 填 *_SLICE"，仍是猜）。
+
+换 SoC 时这套更脆：节点号不固定（123 的 cedrus 不在 video0，旁边挤着 ISP/CSI 节点），
+协议表也不同（meson stateful 只认整帧，cedrus stateless 只认 slice）。
+
+### 19.2 现在的判据：ENUM_FMT + device_caps
+
+代码 `hevcdec/v4l2hevc.c` 新增（在 `probe_planes()` 之前）：
+
+| 函数 | 干什么 |
+|---|---|
+| `vdev_pick()` | `VDECDEV` 给了只认它，否则扫 `/dev/video0..31`，第一个「有 M2M 能力且 ENUM_FMT 枚举出格式」的节点就是解码器 |
+| `vdev_try()` | QUERYCAP 拿 `device_caps` → 判单/多平面定 ENUM_FMT 的 type → 抄 OUTPUT 四字符码到 `g_vfmt[]`；出现 `*_SLICE` 即 `g_stateless=1` |
+| `codec_route(h264, src)` | 码流协议 × 本机能力 → 0 直路 / 1 交 avdec / -1 解不了（当场报错，不黑屏） |
+
+`vdec_open()` 的节点从 `getenv("VDECDEV") ?: "/dev/video0"` 改成 `g_devpath`（探测结果）。
+`codec_route()` 返回 1 时自动填 `g_avsrc`，`run_raw_sink()` 的 `avsrc` 改成 `getenv("AVDEC") ?: g_avsrc`
+—— **stateless 驱动上不用再手给 `AVDEC=`**，play.sh 一行不改。
+
+### 19.3 两台盒子的真实能力表（实测，不是推断）
+
+```
+125 X88 Pro X3 / S905X3 SM1:
+  /dev/video0  meson-vdec  device_caps=0x04204000  mplane=1
+  OUTPUT: VP90 HEVC H264 MPG1 MPG2      → stateful，HEVC/H.264 直解
+  CAPTURE 枚举为空（要先 S_FMT OUTPUT 才列格式，属 meson 正常行为）
+123 X98H / H618:
+  sunxi-cedrus，device_caps=0x04208000 单平面
+  OUTPUT 只注册 *_SLICE（S265/S264/VP8F/MG2S）→ stateless → avdec.c
+```
+
+125 实录（新二进制，喂 9.7KB HEVC 裸流）：
+
+```
+VDEC: /dev/video0 (meson-vdec) stateful [VP90 HEVC H264 MPG1 MPG2]
+CODEC: meson-vdec 直解 HEVC（stateful）
+QUERYCAP: meson-vdec / Amlogic Video Decoder caps=04204000 → 多平面(NV12M)
+RESULT decoded=27 / 26 AUs, resets=0, 3840x1600
+```
+
+### 19.4 三种结论都说话，不留黑屏
+
+- `vfmt_have(整帧 HEVC/H264)` → 直路，打印 `CODEC: <driver> 直解 <协议>（stateful）`
+- 只有 slice（或 `g_stateless`）→ 打印 `CODEC: ... 只有 slice（stateless）→ 交 avdec`，并置 `g_avsrc`
+- 两样都没有 → 打印 `CODEC: ... 硬解解不了该码流`，然后 `die()` 退出。**不再 S_FMT EINVAL 黑屏**
+
+### 19.5 配套
+
+- `tools/vdevprobe.py`：同样的探测逻辑的独立探针（python3 + ioctl，不依赖 v4l2-ctl。
+  125 的 v4l2-ctl 太老，`--list-formats-out` 静默返回空）。排查"这颗 SoC 能解什么"直接跑它。
+- `hevcdec/Makefile`：补回 `BIN_SRC := $(PLAY_SRC) player_cli.c` —— 引擎 main 改成
+  `player_engine_main()` 后二进制少了入口，`make CROSS=1` 链接报 `undefined reference to 'main'`。
+
+## 20. 同一份引擎两种形态：二进制 + libplayer.so（2026-12-08 17:06）
+
+### 20.1 为什么拆
+
+盒子上的播放器一直是「整进程」：`play.sh` 起 `/opt/drm/v4l2hevc-aarch64`，配置走环境变量，
+控制走 `/tmp/play.sock`。桌面/Call/阅读器想复用播放能力就只能 fork + 拼命令行 + 连 socket。
+拆成 `.so` 之后，宿主（LuaJIT）`ffi.load` 进来，引擎跑在宿主的一个线程里，控制面直接函数调用。
+
+**不重写引擎**：`v4l2hevc.c` 那套解码 + DRM/GL 上屏 + 音频 + 字幕 + pctl 一行没动，两个形态编的是
+同一批目标文件，不存在「库和二进制行为不一样」。
+
+### 20.2 缝子只有三类调用（`hevcdec/player_lib.h`）
+
+引擎里只有三类调用在库模式下是**错的**：
+
+| 原调用 | 二进制模式（照旧） | 库模式（`-DPLAYER_LIB`） | 为什么 |
+|---|---|---|---|
+| `atexit(fn)` | `atexit(fn)` | `pl_atexit(fn)` | 库模式的 atexit 在**宿主**退出时才跑，那时引擎早收工了 → 清理表在引擎线程收工时 LIFO 跑 |
+| `exit(code)` | `exit(code)` | `pl_engine_abort(code)` | `exit()` 会把宿主（LuaJIT 脚本）一起带走 |
+| `kill(getpid(),SIGUSR1)` | 同左 | `pl_kick()` | 发给整进程会随机打中宿主里的其它线程 → `pthread_kill(g_engine_tid)` |
+
+改后的落点（`grep PL_` 可核对）：`PL_ABORT` 在 `:182`（die）与 `:1807`；`PL_KICK` 在 `:4139`/`:4193`（seek 打断阻塞 read/poll）；
+`PL_ATEXIT` 在 `:5204`（aout_stop）/`:5792`（spawn_kill）/`:5997`（pctl_stop）。二进制模式展开成原调用，一行行为不变。
+
+### 20.3 编不过的两个真因（不是环境问题，是顺序问题）
+
+1. **`avdec.h`**：函数原型和 `static inline` 空实现写在同一个头里，靠 `#ifdef HAVE_AVDEC` 在头内部切换。
+   之前只在 `v4l2hevc.c` 的 `#include "avdec.h"` 外面包 `#ifdef HAVE_AVDEC`，本机构建（无 avdec）时头文件根本进不来，
+   于是所有 `avdec_*` 全成 undefined。现在无条件包含头文件，空实现由头自己给。
+2. **`glout_*`**：本机没有 `glout.c` 可链接（GL 后端只有 aarch64 有），`#ifndef HAVE_GLOUT` 给 `static` 空实现，
+   `glout_init()` 打印 `FAIL glout: 本机构建无 GL 后端` 后返回，不假装能跑；后面两处 `extern` 声明块用 `#ifdef HAVE_GLOUT` 包住。
+
+结论：**能编过 ≠ 能用**。本机 `libplayer.so` 只是语法/ABI 闸门，真能上屏的只有 `make CROSS=1 lib` 出的 `libplayer-aarch64.so`。
+
+### 20.4 C ABI（`player_api.h`，10 个符号）
+
+```
+pl_abi_version()                       ABI 号，Lua 载入先比对，头改了没重编当场报错
+pl_play(cfg, err, len)                 起线程立刻返回；单例，跑着再调 → PL_EBUSY
+pl_wait(ms)                            ms<0 一直等；1 结束 / 0 还在
+pl_state() / pl_state_name(st)         idle/running/done/error
+pl_stop(only_request)                  走 pctl 的 quit（同一套命令）；首字节 0x01 = 别再转回 play.sh
+pl_ctl(cmd)                            status/pos/pause/resume/toggle/mute/vol/seek/seekto/quit/keys → 一行 JSON（库内静态缓冲）
+pl_last_error()                        "done"/"stopped"/"FAIL xxx"/"source change…"
+pl_query_mode(req, out, len)           = `player -M`，几何只有一个来源
+player_engine_main(argc, argv)         引擎入口（v4l2hevc.c:5688）
+```
+
+单例不是偷懒：引擎有 132 个 `static` 全局、一块 `/dev/video0`、一个 DRM master、一个 `/tmp/play.sock`。
+第二个实例去抢帧缓冲必然是花屏/黑屏，所以 `pl_play` 直接回 `PL_EBUSY`。
+
+### 20.5 配置面仍是环境变量
+
+引擎内部到处 `getenv()`，库不重写那 13k 行，只在起线程**之前**把 `pl_cfg` 归一化成环境变量（`env_apply()`），
+线程收工后 `unsetenv` 收回去（`g_env_key[]`），宿主看到的世界和起播前一样。
+`pl_cfg.extras` 是逃生口：`CAPBLACK=1\nHOLDREC=6\nAVDEC=…` 一行一个 `KEY=VALUE` 原样进环境，
+实验开关不必一个个进结构体。
+
+### 20.6 Lua 侧（`hevcdec/lua/`）
+
+- `player.lua`：`ffi.cdef` + `ffi.load`（找库顺序 `PLAYER_LIB` → 同目录 → `../libplayer{,-aarch64}.so` → `/opt/player/libplayer.so`），
+  ABI 比对，`M.play/wait/state/stop/ctl/pos_ms/last_error/mode`，`M.ctl` 自带平坦 JSON 解析（`M.ctl_raw` 留原文）。
+- `player-cli.lua`：调试形态，`play <src> [ss] [dur] [K=V…] [-d]` / `status|pos|wait|stop|ctl|mode`，
+  play 后默认跟随到引擎收工，每 200ms 一行状态。
+
+### 20.7 构建与清理
+
+```
+make lib              → libplayer.so            （本机，drm only，语法/ABI 闸门）
+make CROSS=1 lib      → libplayer-aarch64.so    （两个后端，能真上屏）
+make clean            → 连带清 libplayer{,-aarch64}.so 与 libpctl{,-aarch64}.so
+```
+
+`LIB_SRC := $(PLAY_SRC) player_api.c`（**不含** `player_cli.c`：库模式没有 main，`main()` 被 `#ifndef PLAYER_LIB` 编掉）。
+`-Wl,-Bsymbolic` 让库内符号绑定到自己，避免宿主已有同名 `glout_*`/`avdec_*` 时被抢占。
