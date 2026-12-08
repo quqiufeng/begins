@@ -648,7 +648,10 @@ local function ctl_handle(cfd)
 	elseif cmd == "apps" then
 		resp = ctl_state()
 	elseif cmd == "key" then
-		local name = msg.name or tostring(msg.code or "")
+		-- name 必须 tostring：{"name":1} 会被 JSON 解成 number，下面 name:match
+		-- 直接 attempt to index a number → 整个 keybd 主循环退出（socket 还在
+		-- 但没人 accept，遥控全灭）。数字键名的 app 都靠这一行活着。
+		local name = tostring(msg.name or msg.code or "")
 		local val = tonumber(msg.value) or 1
 		local code = tonumber(msg.code)
 
