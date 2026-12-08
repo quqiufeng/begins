@@ -742,6 +742,97 @@ scp Image 125:/tmp/zImage-new && ssh 125 'mv /tmp/zImage-new /boot/zImage && syn
 **别再手工 `dd` 覆盖 `/boot/zImage` 而不留 `zImage-prev-*`。** 这个盒子只有一条启动槽、
 没有回落、u-boot 不跑 `boot.scr`，坏一次就得插 U 盘 + 键盘烧一晚上。
 
+上面这五步已经脚本化：**`~/x88Prox3/install.sh`**（691 行，POSIX sh；脚本就在包目录里，
+因为它的"包目录 = 脚本所在目录"这条约定，`Image`/`config-<ver>`/`mod125` 都在同一层）。
+
+```sh
+# 本机，cd ~/x88Prox3（Image / config-<ver> / System.map-<ver> / mod125 / MD5SUMS* 都在这里）
+cd ~/x88Prox3
+./install.sh -H root@192.168.1.125 --dry-run     # 只检查：md5、text_offset、/boot 空间、dtb/SoC/root=、initrd 源
+./install.sh -H root@192.168.1.125               # 真装：模块 → depmod → config/System.map → initrd → zImage-<ver> → uInitrd-<ver> → 切槽
+./install.sh -H root@192.168.1.125 --rollback     # 把 uEnv.txt 的 LINUX=/INITRD= 指回 /zImage + /uInitrd（不用 U 盘）
+```
+
+**这版不写 `/boot/zImage`。** 自编内核一律落在 `/boot/zImage-<ver>`，`/boot/zImage` 一个字节不碰，
+它既是回滚点也是 u-boot 的兜底槽；`--rollback` 只改两行变量，不搬 40MB、不依赖任何备份件完整性。
+
+脚本把本节四条规矩做成硬门槛：`text_offset ≠ 0x11000000` 直接拒装（`--force` 才放行）；
+模块走 `tar -C` 到暂存目录再整目录换名，并剔掉树内悬空 `build`/`source` 软链；`/boot` 上的东西一律
+先写 `.new`、复算 md5 再 `mv`（vfat 无原子写）；`uEnv.txt` 只改 `LINUX=`/`INITRD=` 两行，
+`APPEND`/`FDT` 原样保留。
+
+### 12.8 为什么这脚本必须"一次跑通"（四个已经修掉的二次失败点）
+
+§10 那张表里三次翻车的共同点是"只差一步就成功时省掉的那一步"。`install.sh` 里同样有五处属于这一类，
+前四处是 **2026-12-08 15:4x 补的**，全部围绕同一个判据：**失败必须停在"什么都没发生"，不能停在"改了一半"**。
+
+| # | 旧写法 | 什么时候炸 | 现在 |
+|---|---|---|---|
+| 1 | `/boot` 空间按「新内核 + 50M」算 | **重装同一个版本**时 `.new`(40M) 和旧件并存，峰值多一整套；vfat 写满后 `cp` 不报错，只留半截内核 | 检测到 `zImage-<ver>`/`uInitrd-<ver>` 已存在就再加 `img_kb + 20000`，不够直接 die |
+| 2 | `rm -rf /lib/modules/<ver>` 再解包 | 重装同一版本时这棵树**就是正在跑的内核的模块树**，也是回滚槽唯一那棵；中间崩一次（`set -u` 撞未定义变量就够）＝ 系统活着、下次开机没网卡没 DRM | 解到 `/lib/modules/.stage-<ver>.$$`，`.ko` 数量对上才 `rm -rf` + 同目录 `mv`；数量不符只清暂存 |
+| 3 | `update-initramfs -c -k <ver>` 直接跑 | 它收尾要建 `uInitrd` 软链，vfat 建不了就**把已存在的 `/boot/uInitrd` 顶掉**（§12.3 实测过）——现在那是回滚槽唯一的 initrd | 跑前留底 + md5，跑完比对，不一样就 `mv` 还原并复算 md5；还原失败明确要求"现在不要重启" |
+| 4 | 切槽**写完** `uEnv.txt` 才 `chk_ub` 回读 | 槽名错了（带 `boot/` 前缀、文件不存在）时，`uEnv.txt` 已经指向不存在的文件 —— u-boot `fatload` 失败被 `if` 链吃掉，屏上一个字没有 | 切槽**之前**按 u-boot 视角先验两个槽名 + 回滚点 `/boot/zImage` 非空，验过才写；`chk_ub` 留作事后复核 |
+| 5 | 顶层 `set -eu` 配上一个未定义变量 | 15:28 真炸过（`RESCUE_SKIP: parameter not set`）—— 脚本当场退出，位置可能在"模块已删、内核还没写"之间 | 已删掉死变量；`export` 外部依赖一律带默认值 |
+
+验证方式（本机 `/tmp` 里造假的 `/boot`，把这一段脚本原样抽出来跑，不走盒）：
+
+| 场景 | 结果 |
+|---|---|
+| 槽名齐全 | 切槽成功，`FDT`/`APPEND` 原样 |
+| `uInitrd-<ver>` 缺失 / 为空 | die，`uEnv.txt` 未动 |
+| 槽名带 `boot/` 前缀 | die，`uEnv.txt` 未动 |
+| 回滚点 `/boot/zImage` 没了 | die，`uEnv.txt` 未动 |
+| 同一个版本再跑一遍（幂等） | 识别"槽位已经是这两行"，不重写 |
+| 模块 `.ko` 数量不符 | die，现役 `/lib/modules/<ver>` 完好 |
+
+### 12.9 2026-12-08 15:30 真砖了一次：脚本堵住了，盒子上那份坏文件没改
+
+§12.8 第 4 行是**预防**：切槽前先按 u-boot 视角验槽名，带 `boot/` 前缀直接 die。
+但那一版之前留下的坏值，**一直留在盒子 eMMC 的 `uEnv.txt` 里没人改**。于是断电重启就砖：
+
+```
+LINUX=/boot/zImage-7.2.12-x88-sm1        ← 错
+INITRD=/boot/uInitrd-7.2.12-x88-sm1      ← 错
+```
+
+`emmc_autoscript` 的引导链是 `fatload mmc 1 ${kernel_addr} ${LINUX}` —— **路径的根是 FAT 分区根**，
+而 `/dev/mmcblk2p1`（LABEL=`BOOT_EMMC`，UUID=`9176-9155`）里**根本没有 `boot/` 目录**：
+
+```
+$ ls -ld /mnt/e/boot
+ls: cannot access '/mnt/e/boot': No such file or directory
+```
+
+所以 `fatload` 报 not found，而它被 u-boot `if` 链吃掉 → 屏上一个字都没有 → 黑屏 + ping 死 + 22 关。
+**这就是"盒子挂了"的全部原因，不是内核问题、不是 dtb 问题、不是 text_offset 问题。**
+
+**修法（不用 U 盘、不用键盘，只要系统还能进）**：
+
+```sh
+umount /mnt/e 2>/dev/null || true
+mount -o rw /dev/mmcblk2p1 /mnt/e
+sed -i 's|^LINUX=/boot/|LINUX=/|; s|^INITRD=/boot/|INITRD=/|' /mnt/e/uEnv.txt
+sync
+
+# 验证必须按 u-boot 的视角：FAT 根里真有这个文件吗（不是把字符串再读一遍 —— 那就是自证）
+grep -E '^(LINUX|INITRD|FDT)=' /mnt/e/uEnv.txt
+for f in $(sed -n 's|^LINUX=||p;s|^INITRD=||p' /mnt/e/uEnv.txt); do
+    [ -s "/mnt/e$f" ] && echo "OK   /mnt/e$f $(wc -c < /mnt/e$f) B" || echo "MISS /mnt/e$f"
+done
+sync; umount /mnt/e
+```
+
+本次实测结果（全部通过才断电）：
+
+| 项 | 值 |
+|---|---|
+| `LINUX` | `/zImage-7.2.12-x88-sm1` → `/mnt/e/zImage-7.2.12-x88-sm1` **40606208 B** ✓ |
+| `INITRD` | `/uInitrd-7.2.12-x88-sm1` → `/mnt/e/uInitrd-7.2.12-x88-sm1` **18774396 B** ✓ |
+| `FDT` | `/dtb/amlogic/meson-sm1-x88-pro-x3.dtb` **75728 B** ✓（没动） |
+| `APPEND` 里 `root=` | `UUID=e2918a01-aca7-4abb-8915-dd305a0480aa` ↔ `blkid /dev/mmcblk2p2` **完全一致** ✓ |
+
+改完断电重启，从 eMMC 新槽正常起 —— `uptime -p` = `up 1 minute` 证明是新进程，不是旧会话。
+
 ---
 
 ## 13 分辨率与 EDID（2026-12-06 07:56 定案）
