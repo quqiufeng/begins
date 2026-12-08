@@ -407,7 +407,7 @@ ensure_player() {
 # 为什么不入库：24M 二进制，仓库里不放（同 grabplane）。
 # 为什么不现场编：源码在仓库外 `~/ffbuild/chew`，编一次 5 分钟，还要套
 # fmod/fmodf shim 把 GLIBC_2.38 降到 2.35（主机 2.39 / 盒上 2.36），流程见
-# `S905X3.md` §16.3–16.4。所以本函数只做三件事：本地有就比对、缺就补、**不一致不动**。
+# `X88ProX3.md` §16.3–16.4。所以本函数只做三件事：本地有就比对、缺就补、**不一致不动**。
 #
 # 「不一致不动」是硬规则：123 那份是另一个货（jernejsk `v4l2-request-n7.1`，20M，
 # 带 v4l2request 硬解，md5 df8af37a…），125 这份 hwaccels 是空的（只解封装）。
@@ -419,7 +419,7 @@ FFMPEG_DST_P=/opt/ffmpeg-hw/ffprobe
 FFMPEG_MD5=4161aea2353430551b3ac1c1b4aafd78
 # ffprobe 同构建的姊妹二进制。**必须单独过 fmod shim**：它是独立链接单元，
 # 不 shim 出来就要 GLIBC_2.38（盒上 2.36）—— `ffprobe: version 'GLIBC_2.38' not
-# found`，一跑就死，而 play.sh 的兜底探测正调它。shim 步骤见 S905X3.md §16.4 末行
+# found`，一跑就死，而 play.sh 的兜底探测正调它。shim 步骤见 X88ProX3.md §16.4 末行
 # （`rm -f ffprobe && make V=1 ffprobe`，注意那条链接行输出的是 `ffprobe_g`，
 # 再 `aarch64-linux-gnu-strip -o ffprobe ffprobe_g`）。验：`objdump -T ffprobe |
 # grep -c GLIBC_2.38` 必须为 0。
@@ -472,7 +472,7 @@ _ff_sync() {
 ensure_ffmpeg() {
 	_ff_sync "$FFMPEG_LOCAL" "$FFMPEG_DST" "$FFMPEG_MD5" ffmpeg
 	if [ ! -f "$FFMPEG_LOCAL" ] && ! ssh -n "$HOST" "[ -x $FFMPEG_DST ]"; then
-		echo "        现场编法见 S905X3.md §16.3（5 分钟 + fmod shim 降 glibc）"
+		echo "        现场编法见 X88ProX3.md §16.3（5 分钟 + fmod shim 降 glibc）"
 	fi
 	# ffprobe 独立判：以前只在「顺带推 ffmpeg」时跟着走，于是 ffmpeg 一致而
 	# ffprobe 缺（或被手删）就永远补不上 —— play.sh 的兜底探测直接调它。
