@@ -477,6 +477,34 @@ def("reader", {
     cmds = { "ping", "state", "page", "click", "call", "list" },
 })
 
+def("hello", {
+    sock = "/tmp/hello-automation.sock",
+    env = "HELLO_SOCK",
+    proto = "line",
+    desc = "hello 直出样板：ping list state click key call(app.capture/app.redraw/app.quit)",
+    cmds = { "ping", "list", "state", "click", "key", "call" },
+    caps = {
+        cmds = { ping = true, list = true, state = true, click = true, key = true, call = true },
+        click = { "^hello%.", "^nav%." },
+        keys = { OK = true, ENTER = true, BACK = true, ESC = true, ["1"] = true },
+        calls = { "^app%.capture$", "^app%.redraw$", "^app%.quit$" },
+    },
+})
+
+def("game", {
+    sock = "/tmp/game-automation.sock",
+    env = "GAME_SOCK",
+    proto = "line",
+    desc = "小游戏直出：ping list state click key call(app.capture/app.redraw/app.quit)",
+    cmds = { "ping", "list", "state", "click", "key", "call" },
+    caps = {
+        cmds = { ping = true, list = true, state = true, click = true, key = true, call = true },
+        click = { "^game%.", "^nav%." },
+        keys = { OK = true, ENTER = true, BACK = true, ESC = true, LEFT = true, RIGHT = true, ["1"] = true },
+        calls = { "^app%.capture$", "^app%.redraw$", "^app%.quit$", "^game%." },
+    },
+})
+
 def("player", {
     sock = "/tmp/play.sock",
     env = "PLAY_SOCK",

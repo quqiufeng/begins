@@ -273,6 +273,23 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 		})
 	end
 	add_app({ name = "本机", kind = "host", meta = "本机文件", goto = M.home })
+	-- 小游戏：SDL 直出（/opt/game/game.lua，源码 desktop/sample/game.lua）。
+	-- 和 lite 一样是"空转启动"的外部程序，不在这里判活；启动后自己抢 DRM
+	-- master，返回键由 keybd 的 apps/game.lua 转发（见 /root/AGENTS-newapp.md）。
+	if exists(env("DESKTOP_GAME_APP_CMD", "/opt/game/game.sh")) then
+		add_app({
+			name = "游戏", kind = "game", meta = "落块", app = true,
+			cmd = env("DESKTOP_GAME_APP_CMD", "/opt/game/game.sh"),
+		})
+	end
+	-- hello：lite 自己照文档造的最小样板 app（SDL 直出 + automation socket），
+	-- 源码在仓库 desktop/sample/hello.lua、盒子落 /opt/hello。脚本不在就不出现。
+	if exists(env("DESKTOP_HELLO_APP_CMD", "/opt/hello/hello.sh")) then
+		add_app({
+			name = "hello", kind = "hello", meta = "样板", app = true,
+			cmd = env("DESKTOP_HELLO_APP_CMD", "/opt/hello/hello.sh"),
+		})
+	end
 	-- 命令行：lite 的 TUI 跑在 VT1 上（这是台常显设备，命令行也得能遥控操作，
 	-- 所以不是 exec 一个 shell 了事，见 deploy/lite.sh 里的三条理由）。
 	-- 脚本不在就不出现，开发机上不着痕迹。
