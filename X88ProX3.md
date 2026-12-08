@@ -1,4 +1,7 @@
-# S905X3 救砖记录（125 / X88 Pro X3）
+# X88 Pro X3（125 / S905X3）救砖与换内核记录
+
+> 文件名按**盒子型号**命名。同一颗 SoC 上还有 X99 Max+ / Transpeed X3+ 共用这份 dtb，
+> 本文所有路径与结论只对 **125 这台 X88 Pro X3** 成立。
 
 三次翻车，三次都是我自己造成的；eMMC 数据一个字节没丢，最后一次已把 `7.2.12` 跑起来（§12），
 分辨率（§13/§14）、**HEVC 硬解**（§15）、**4K H.264 播放**（§16，根因在 ffmpeg 供流不在盒子）也都已修通：
@@ -428,7 +431,7 @@ tar -I zstd -xf mod.tar.zst -C /
 | 项 | 值 |
 |---|---|
 | 源码树 | `/x96-build/7.2.12-trim`（clean 树，用 121 那条流程，**不是** 11-16 老快照） |
-| config | `/x96-build/config-out125-before-1205`，与 121 权威 config **只差 `LOCALVERSION` 一行** |
+| config | **现行真本 = `/x96-build/out125/.config`**，已归档到仓库 `configs/config-7.2.12-x88-sm1-X88-Pro-X3-20261208`（248640 B，md5 `8c806df4…`），与盒上 `/boot/config-7.2.12-x88-sm1` 逐字节一致。（`/x96-build/config-out125-before-1205` 是 12-05 那次的旧基线，只差 `LOCALVERSION`，别再拿它编） |
 | 编译命令 | `make O=/x96-build/out125c ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j6 Image modules` |
 | 结果 | **0 报错**，无"没有规则可制作目标"，无 modpost 未定义符号 |
 | `Image` | `arch/arm64/boot/Image` 32,981,504 B，md5 `41f136f11ad99dffc169a0424a77fbf7` |
