@@ -54,7 +54,26 @@ ffi.cdef [[
 int usleep(unsigned int usec);
 ]]
 
-local WAYLAND_ENV = "XDG_RUNTIME_DIR=/run/user/0 WAYLAND_DISPLAY=wayland-1"
+-- wayland socket 不固定：合成器以谁的身份跑就在谁的 /run/user/<uid>/ 下。
+-- root 自己起的 cage/sway 在 /run/user/0，微信（runuser -u box）起的在
+-- /run/user/1000。写死一处，另一处 grim 就直接 "failed to create display"。
+-- 光看 socket 文件存在不够（残留的死 socket 也在），要真抓一帧才算活。
+-- WX_WAYLAND 可以整串覆盖（排错用）。
+local function pick_wayland()
+  local forced = os.getenv("WX_WAYLAND")
+  if forced then return forced end
+  for _, d in ipairs({ "/run/user/1000", "/run/user/0" }) do
+    if io.popen("test -S " .. d .. "/wayland-1 && echo yes"):read("*l") then
+      local env = "XDG_RUNTIME_DIR=" .. d .. " WAYLAND_DISPLAY=wayland-1"
+      local p = io.popen(env .. " timeout 5 grim -g '0,0 8x8' /dev/null 2>/dev/null && echo yes")
+      local ok = p:read("*l")
+      p:close()
+      if ok then return env end
+    end
+  end
+  return "XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1"
+end
+local WAYLAND_ENV = pick_wayland()
 local VM_CMD  = os.getenv("VM_CMD") or "/tmp/vmouse.cmd"
 local TMP     = os.getenv("WX_TMP") or "/tmp/wx-lua.ppm"
 
@@ -218,13 +237,64 @@ local function snap(region, out)
 end
 M.snap = snap
 
+--------------------------------------------------------------------- OCR 认字
+
+-- 盒上跑的就是 lite 本机那套 PP-OCRv4：
+--   源码 ~/.local/share/lite/helper/ocrsrc/ocr_simple.c
+--   交叉编译 aarch64 → /opt/desktop/lib/libocr_simple.so（RUNPATH=$ORIGIN，
+--   同目录放 libonnxruntime.so.1.20.1），模型在 /opt/desktop/models。
+-- 用途：把所有「猜像素」的判据换成「认字」——搜索下拉里的本地会话行、
+-- 最末气泡、右键菜单的 Copy 行。库/模型缺失时各调用点退回原像素判据，
+-- 不是二选一的死路。
+local OCR_MOD
+local function ocr()
+  if OCR_MOD ~= nil then return OCR_MOD or nil end
+  local src = debug.getinfo(1, "S").source
+  if src:sub(1, 1) == "@" then src = src:sub(2) end
+  local dir = src:match("^(.*)/[^/]*$") or "."
+  local ok, m = pcall(dofile, dir .. "/wx-ocr.lua")
+  OCR_MOD = (ok and type(m) == "table" and m.available()) and m or false
+  trace("OCR %s\n", OCR_MOD and "就绪" or ("不可用: " .. tostring(ok and m and m.error or m)))
+  return OCR_MOD or nil
+end
+
+-- 抓一块区域做 OCR，返回的框坐标已换成屏幕坐标（b.sx/b.sy 是左上角）。
+-- 用 grim 直接剪裁：整屏 2560x1440 识别要 6s，一条竖栏 0.3-0.8s。
+local function ocr_boxes(X, Y, W, H, tag)
+  local m = ocr()
+  if not m then return nil end
+  local out = "/tmp/wx-ocr-" .. (tag or "r") .. ".png"
+  if not popen_ok(string.format("%s timeout %d grim -g '%d,%d %dx%d' %s",
+      WAYLAND_ENV, GRAB_TIMEOUT, X, Y, W, H, out)) then return nil end
+  local ok, bs = pcall(m.boxes, out)
+  if not ok or not bs or #bs == 0 then return nil end
+  for _, b in ipairs(bs) do
+    b.sx, b.sy = b.x + X, b.y + Y
+  end
+  return bs
+end
+
 --------------------------------------------------------------------- 写库判据
 
 -- 为什么不拿截图当判据：画面静止时 sway 不提交新帧，grim 的 screencopy 永远等
 -- 不到帧回调，会卡死在 poll 里（连 timeout 都拽不回来），整个脚本就死在那。
 -- 微信的每个真实动作都会写 WAL：进会话会写，发消息一定会写。
 -- 所以确认「事情真的发生了」只看 message_0.db-wal / message_fts.db-wal 变没变。
-local WX_HOME = os.getenv("WX_HOME") or "/root/xwechat_files"
+-- 微信库根目录：微信跑在 box 用户下，库在 /home/box/xwechat_files；
+-- 老版本跑 root 时才是 /root/xwechat_files。早先这里写死 /root/xwechat_files，
+-- 而盒上是 box 用户 → 所有 stat 落空 → wal_state() 恒 nil → wait_wal 永远
+-- 「库没动」，发消息明明成功也报「send 未确认（库没写）」，白白重发。
+local function detect_wx_home()
+  local env = os.getenv("WX_HOME")
+  if env then return env end
+  for _, p in ipairs({ "/home/box/xwechat_files", "/root/xwechat_files" }) do
+    if sh("ls " .. p .. "/*/db_storage/message/message_0.db-wal 2>/dev/null") ~= "" then
+      return p
+    end
+  end
+  return "/home/box/xwechat_files"
+end
+local WX_HOME = detect_wx_home()
 
 local function find_wals()
   local out = sh("ls " .. WX_HOME .. "/*/db_storage/message/message_0.db-wal " ..
@@ -360,7 +430,7 @@ local function is_green(r, g, b)
   return g > 140 and g > r + 55 and g > b + 45
 end
 
-local function find_local_row()
+local function find_local_row_px()
   local out = "/tmp/wx-row.ppm"
   if not grab(ROW_X, ROW_Y, ROW_W, ROW_H, out) then return nil end
   local d = slurp(out)
@@ -416,9 +486,14 @@ local function clip_set(s)
 end
 
 -- 聊天区：避开右侧头像列和底部输入框（输入框 y≈1360 起）
-local CHAT = { 900, 980, 1600, 370 }
+-- 聊天正文整块：x 从左侧会话列表右边（~430）到窗口右边，y 从标题栏下方到输入框上方。
+-- 早先这里写的是 { 900, 980, 1600, 370 }——那是照着「长会话、消息贴底」量出来的，
+-- 短会话（只有两三条）消息贴在顶部 y≈130，整块区域里根本没有气泡，
+-- OCR 和像素双路都返回 nil，copy 永远报「聊天区没找到气泡」。
+-- 取整块再用「最靠下的一条」当最新，长会话/短会话都对。
+local CHAT = { 430, 60, 2120, 1230 }
 
-local function last_bubble()
+local function last_bubble_px()
   local X, Y, W, H = CHAT[1], CHAT[2], CHAT[3], CHAT[4]
   local out = "/tmp/wx-last.ppm"
   if not grab(X, Y, W, H, out) then return nil end
@@ -464,19 +539,32 @@ local function last_bubble()
   return X + math.floor(midx / nrow), Y + math.floor((top + bottom) / 2)
 end
 
--- 右键菜单第一项（Copy）的 y。x 沿用右键点的 x —— 菜单一定盖住它。
-local function menu_first_item(x, y)
-  -- 搜索窗：菜单贴着右键点往上弹，宽度 ~170、高 ~250，留足余量。
-  local W, H = 300, 360
-  local X, Y = x - 160, y - H
+-- 右键菜单搜索窗：必须**围着点击点**截，不能只往上截。
+-- 早先写成「x-160, y-H」只截点击点上方 360px，实测微信的菜单是贴着气泡
+-- **往下**弹的（点 2490,339，菜单第一项「复制」在 y≈404），窗口上沿 y=0、
+-- 下沿 360，正好把整张菜单切在外面：
+--   · OCR 窗口里没有「复制」；
+--   · 像素路只看到聊天背景和一小条阴影（card grp 340..359 就是窗口底边），
+--     「选中卡片」永远选中底边那条，点下去点到聊天背景，菜单直接被关掉。
+-- 于是 copy 恒失败，还误以为是气泡定位的问题。
+-- 现在以点击点为中心上下各留一段，整块贴在屏内。
+local MENU_W, MENU_H, MENU_DX, MENU_DY = 380, 560, 200, 140
+local function menu_win(x, y)
+  local SW, SH = 2560, 1440
+  local X, Y = x - MENU_DX, y - MENU_DY
   -- 抓图区域必须整块落在屏内。越界不会报错，grim 会把超出的一截补成纯黑，
   -- 而纯黑正好满足下面「暗像素」的判据：median x 落进黑边 → card() 恒 false
   -- → 第一项永远找不到，最后在聊天区某行误命中，点下去点到菜单中间。
-  local SW, SH = 2560, 1440
-  if X + W > SW then X = SW - W end
-  if Y + H > SH then Y = SH - H end
+  if X + MENU_W > SW then X = SW - MENU_W end
+  if Y + MENU_H > SH then Y = SH - MENU_H end
   if X < 0 then X = 0 end
   if Y < 0 then Y = 0 end
+  return X, Y, MENU_W, MENU_H
+end
+
+-- 右键菜单第一项（Copy）的 y。x 沿用右键点的 x —— 菜单一定盖住它。
+local function menu_first_item_px(x, y)
+  local X, Y, W, H = menu_win(x, y)
 
   local out = "/tmp/wx-menu.ppm"
   if not grab(X, Y, W, H, out) then return nil end
@@ -572,6 +660,81 @@ local function menu_first_item(x, y)
   return Y + math.floor((first + last) / 2), X + math.floor((clo + chi) / 2)
 end
 
+--------------------------------------------------------------------- OCR 优先版
+
+-- 搜索下拉里「本地会话行」：OCR 认字，认不出再退回绿色像素。
+--
+-- 下拉长这样（2026-12-09 实测，搜 File Transfer）：
+--   y≈ 87  ✗ Internet search results        <- 互联网入口，跳过
+--   y≈121  🔍 File Transfer                 <- 本地会话行，就是它
+--   y≈155  🔍 file transfer文件传输助手      <- 以下全是搜索建议，点了也进不去
+--   y≈189  🔍 file transfer什么意思
+--   ...
+-- 判据 = 「包含查询词的最上面一块」。不能取最下面：建议行一大把，
+-- 取最后一个永远落在建议上。也不能只认 y>=140：会话行就在 121，
+-- 之前正是被这条下界切掉，才误点成 y=360 的「file transfer文件」。
+-- 起点 y=100 只跳过搜索框自己的回显（y≈57）。
+local function find_local_row(q)
+  local bs = ocr_boxes(ROW_X, 100, 430, 400, "row")
+  if bs then
+    local ql = q:lower():gsub("%s+", " ")
+    local best
+    for _, b in ipairs(bs) do
+      local t = b.text:lower():gsub("%s+", " ")
+      local is_internet = t:find("internet", 1, true) or t:find("search results", 1, true)
+      if not is_internet and t:find(ql, 1, true) then
+        if not best or b.sy < best.sy then best = b end
+      end
+    end
+    if best then
+      local y = best.sy + math.floor(best.h / 2)
+      trace("OCR 命中会话行 %q y=%d", best.text, y)
+      return y
+    end
+    trace("OCR 没认到 %q，退回像素判据", q)
+  end
+  return find_local_row_px()
+end
+
+-- 最末气泡：OCR 取聊天区最靠下的一块文字（排除居中时间戳 HH:MM），
+-- 点它的中心。比像素稳 —— 浅色气泡、图片消息、短消息「test」都能认。
+local TIME_ONLY = "^%d?%d:%d%d$"
+local function last_bubble()
+  local bs = ocr_boxes(CHAT[1], CHAT[2], CHAT[3], CHAT[4], "bubble")
+  if bs then
+    local best
+    for _, b in ipairs(bs) do
+      local t = b.text:gsub("%s+", "")
+      if t ~= "" and not t:match(TIME_ONLY) then
+        if not best or (b.sy + b.h) > (best.sy + best.h) then best = b end
+      end
+    end
+    if best then
+      trace("OCR 最末气泡 %q @ %d,%d", best.text, best.sx + math.floor(best.w / 2), best.sy + math.floor(best.h / 2))
+      return best.sx + math.floor(best.w / 2), best.sy + math.floor(best.h / 2)
+    end
+    trace("OCR 聊天区没认出文字，退回像素判据")
+  end
+  return last_bubble_px()
+end
+
+-- 右键菜单第一项：直接认 "Copy"/"复制"，认不到再退回 247 卡片色判据。
+local function menu_first_item(x, y)
+  local X, Y, W, H = menu_win(x, y)
+  local bs = ocr_boxes(X, Y, W, H, "menu")
+  if bs then
+    for _, b in ipairs(bs) do
+      local t = b.text:gsub("%s+", "")
+      if t:lower() == "copy" or t == "复制" then
+        trace("OCR 菜单 Copy 行 %d,%d", b.sx + math.floor(b.w / 2), b.sy + math.floor(b.h / 2))
+        return b.sy + math.floor(b.h / 2), b.sx + math.floor(b.w / 2)
+      end
+    end
+    trace("OCR 菜单里没认到 Copy，退回卡片色判据")
+  end
+  return menu_first_item_px(x, y)
+end
+
 -- 返回正文（失败返回 nil）。多行消息保留原样，不做 trim 之外的改动。
 function M.copy_last()
   local x, y = last_bubble()
@@ -618,8 +781,81 @@ end
 --     点它就是真的进会话，右侧标题跟着变成 File Transfer；
 --   · 不再需要先收起置顶组：搜索下拉盖住整个左栏，置顶组在不在展开都无关；
 --   · 不再需要 DOWN + 点首行：那是「点在一块空白上」的旧路径。
+-- 名字别名：脚本这边惯用英文 "File Transfer"，盒子上会话叫「文件传输助手」。
+-- 不归一的话快速路径永远认不上，白多打一轮字。
+local ALIAS = {
+  ["file transfer"] = "文件传输助手",
+  ["filetransfer"]  = "文件传输助手",
+  ["filehelper"]    = "文件传输助手",
+}
+local function canon(s)
+  s = s:lower():gsub("%s+", " ")
+  return ALIAS[s] or s
+end
+
+-- 会话名对得上：互相包含即可（"这就是大叔" vs "这就是大叔-吃货对接"）。
+local function name_hit(text, name)
+  local t, n = canon(text), canon(name)
+  return t:find(n, 1, true) ~= nil or n:find(t, 1, true) ~= nil
+end
+
+-- 快速路径：会话列表第一行就是目标就直接点。
+-- 文件传输助手已被置顶成第一条（用户 2026-12-09 改的），为它跑整套搜索纯属
+-- 绕远，而且搜索下拉里那条英文 "File Transfer" 点下去，下拉收起来了、会话却
+-- 不切（右侧标题还停在上一个会话）——微信这个下拉的行不吃合成的点击。
+-- 直接点列表第一行没这个坑，还省掉打字 + 等下拉那 1s。
+-- 会话切没切，看右侧标题栏（聊天区顶栏就是会话名），比数像素稳：
+-- 占位图那块浅灰（约 240）和白底（249）差得不多，早先按「非底色像素占比」
+-- 判定恒为 0，怎么写都判成没选中。
+local HEADER = { 430, 30, 500, 60 }
+local function header_is(name)
+  local bs = ocr_boxes(HEADER[1], HEADER[2], HEADER[3], HEADER[4], "hdr")
+  if not bs then return false end
+  for _, b in ipairs(bs) do
+    if name_hit(b.text, name) then return true end
+  end
+  return false
+end
+
+local FIRST = { ROW_X, 84, 420, 104 }        -- 首行卡片的标题带
+
 function M.open(name)
   if not name or name == "" then die("open 需要一个会话名") end
+
+  -- 已经是这个会话就直接回，别再点行。
+  -- 每次点会话行都会让微信把右侧重新载入（转圈、旧气泡全部消失），
+  -- 打字落在没渲染完的空窗上 → 发不出去 → WAL 不动 → send 报「未确认」，
+  -- 而屏幕上看起来什么都没发生。send 每次都调 open，所以这条路径必须廉价。
+  if header_is(name) then
+    trace("已经在 %q 里，不重复点行", name)
+    return true
+  end
+
+  local bs = ocr_boxes(FIRST[1], FIRST[2], FIRST[3], FIRST[4], "first")
+  if bs then
+    for _, b in ipairs(bs) do
+      if name_hit(b.text, name) then
+        local y = b.sy + math.floor(b.h / 2)
+        -- x 取行中段（300）：120 压在头像/标题左边缘上，实测点下去只有行高亮、
+        -- 右侧照旧停在双气泡占位。
+        -- 要「点一次 → 验一次」，不能点一次就 return true：vm 走 /dev/uinput，
+        -- 微信窗口没焦点时首击只把指针/焦点交过去，右边的会话根本没切；
+        -- 早先这里打完一次就报 ok，后面 send 打在空窗上，WAL 不动还看不出原因。
+        -- 也不能靠「连点两下」代替重试：相邻两次会被当成双击。
+        for i = 1, 3 do
+          trace("第一行就是 %q y=%d，点第 %d 次", b.text, y, i)
+          M.click(300, y)
+          for _ = 1, 4 do
+            ffi.C.usleep(400000)
+            if header_is(name) then return true end
+          end
+        end
+        trace("点了第一行三次右侧标题仍是别的，退回搜索")
+        break
+      end
+    end
+    trace("第一行不是 %q，走搜索", name)
+  end
 
   -- 整串搜不到就退化成最后一个词（"File Transfer" -> "Transfer"）
   local tries = { name }
@@ -633,7 +869,7 @@ function M.open(name)
     M.clear()
     M.type(q)
     ffi.C.usleep(900000)                 -- 等下拉刷出来
-    y = find_local_row()
+    y = find_local_row(q)
     if y then
       trace("search %q -> 本地会话行 y=%d", q, y)
       break
@@ -800,6 +1036,24 @@ elseif sub == "shot" then
       WAYLAND_ENV, w, h, x, y, out)) and ("shot " .. out) or "shot 失败")
   else
     print(popen_ok(WAYLAND_ENV .. " grim -o HDMI-A-1 " .. out) and ("shot " .. out) or "shot 失败")
+  end
+elseif sub == "ocr" then
+  -- wx.lua ocr [x y w h] [关键词]  —— 认字（不给区域=整屏）
+  local x, y, w, h = tonumber(argv[2]), tonumber(argv[3]), tonumber(argv[4]), tonumber(argv[5])
+  local kw = argv[6]
+  if not (x and y and w and h) then
+    x, y, w, h = 0, 0, 2560, 1440
+    kw = argv[2]
+  end
+  local bs = ocr_boxes(x, y, w, h, "cli")
+  if not bs then
+    io.stderr:write("wx: OCR 不可用或没认出文字\n")
+    os.exit(1)
+  end
+  for _, b in ipairs(bs) do
+    if not kw or b.text:lower():find(kw:lower(), 1, true) then
+      print(string.format("%d %d %d %d\t%s", b.sx, b.sy, b.w, b.h, b.text))
+    end
   end
 elseif sub == "pin" then
   local st, r = M.pin_state()
