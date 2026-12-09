@@ -542,15 +542,25 @@ curl -s -XPOST 127.0.0.1:8081/api/send -d '{"text":"/status","enter":false}'
 - `/api/send` 依赖 `dev.tty.legacy_tiocsti=1` + root worker；关掉这个 sysctl 注入一律
   `EPERM`。它也是这个站点唯一的「写」能力：能敲字就能敲命令，所以 8081 只该在内网。
 - keybd 焦点靠 400ms 内的探测缓存，偶尔回空；页面侧在 mpv 有曲目时兜底显示 `music`。
-- 端口 8081 是写死的（`listen 8081 default_server`），和 8080（配置页）/ 8765（lite serve）错开。
-- **两个站点都只放局域网**（`site-remote.conf` / `site-setup.conf` 的 server 块里
-  `allow 127.0.0.1; allow ::1; allow 192.168.1.0/24; deny all;`）。理由：8081 的
-  `/api/send` 能把任意文本注入 lite 的 tty，等于 root shell 入口，而 `remote.lua`
-  的 `dispatch()` **没有任何身份闸**（只有 `bridge.policy` 的 capability 闸，那个闸
-  管的是「哪个 backend 能干什么」，不是「你是谁」）。所以「谁能连进来」就是唯一边界。
-  换网段（比如改成 10.0.0.0/8）只改这两行，`nginx -s reload` 即可。
-- `listen 8081` 不写地址 = 只听 IPv4 全地址（`0.0.0.0`）；**没有** `listen [::]:8081`，
-  所以 IPv6 连不上（实测 exit 7），不会从 IPv6 侧绕过 allow/deny。
+- 端口 8081 是写死的（`listen 0.0.0.0:8081 default_server`），和 8080（配置页）/ 8765（lite serve）错开。
+- **两个站点都只放局域网**，但**网段不再写死**：`listen 0.0.0.0:8081/8080`（全地址），
+  边界改由 server 块里的 `access_by_lua_file /opt/remote/lua/lan.lua;` 在 access 阶段判。
+  理由：8081 的 `/api/send` 能把任意文本注入 lite 的 tty，等于 root shell 入口，而
+  `remote.lua` 的 `dispatch()` **没有任何身份闸**（只有 `bridge.policy` 的 capability
+  闸，那个闸管的是「哪个 backend 能干什么」，不是「你是谁」）。所以「谁能连进来」就是唯一边界。
+  以前这里写的是 `allow 192.168.1.0/24; deny all;`——盒子是 DHCP，换路由器/换网段就得改
+  配置 reload，忘一次要么全拒要么全放。
+- 判据（`lua/lancheck.lua`，LuaJIT FFI，本机 `getifaddrs()`）：
+  1. 回环 → 放（本机 qr/shot/healthz 自测）；
+  2. `ngx.var.server_addr`（这条连接落在本机哪个地址）必须落在**本机某块内网网卡**上，
+     公网网卡上进来的直接 403（等价于「只 bind 内网网卡」，但不写死地址）；
+  3. `ngx.var.remote_addr` 必须落在该网卡的真实掩码网段里（RFC1918 + `100.64/10`
+     CGNAT + `169.254/16` 链路本地；公网 IP 的网卡永不授权）。
+  接口列表按 worker 缓存 5s（`_G.LANCHECK_TTL` 可调），DHCP 续约最多滞后这一会儿。
+  单测不用起 nginx：`luajit -e 'print(require("lancheck").allow("192.168.1.50","192.168.1.125"))'`
+  （`luajit -e 'print(require("lancheck").describe())'` 看本机各接口判成了内网还是公网）。
+- `listen` 显式写 `0.0.0.0:PORT`，**没有** `listen [::]:8081`，所以 IPv6 连不上
+  （实测 exit 7），不会从 IPv6 侧绕过这套判定；真进来也只认 `::1`。
 - 坑：`location = /healthz` 原来用 `return 200`，而 `return` 在 **rewrite 阶段**就结束请求，
   跑不到 access 阶段 → server 级 `allow/deny` 被整条绕过（白名单外的源地址仍拿到 200）。
   现已改成 `content_by_lua_block { ngx.print("ok\n") }`，走 content 阶段，边界一致。

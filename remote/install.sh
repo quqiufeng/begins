@@ -29,6 +29,9 @@ b64put "$HERE/lua/qr.lua" "$DST/lua/qr.lua"
 b64put "$HERE/lua/bridge.lua" "$DST/lua/bridge.lua"
 b64put "$HERE/lua/api.lua" "$DST/lua/api.lua"
 b64put "$HERE/lua/feed.lua" "$DST/lua/feed.lua"
+# 局域网边界（access 阶段）：lan.lua 是入口，lancheck.lua 是 getifaddrs 判据引擎
+b64put "$HERE/lua/lan.lua" "$DST/lua/lan.lua"
+b64put "$HERE/lua/lancheck.lua" "$DST/lua/lancheck.lua"
 # 策略文件是现场可调的（改完 reload 生效），已存在就不覆盖，只补默认
 if ssh "root@$HOST" "test -f $DST/conf/bridge.policy"; then
 	echo "  $DST/conf/bridge.policy 已存在，保留"
