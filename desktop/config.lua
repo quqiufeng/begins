@@ -5,6 +5,10 @@
 
 local M = {}
 
+-- 图标注册表：格子不再是一份硬编码列表，而是各处 register() 进来，
+-- 由它统一收集/排序/过滤（隐藏态也在它那儿）。见 core/appreg.lua 头注释。
+local appreg = require("core.appreg")
+
 local function env(k, d)
 	local v = os.getenv(k)
 
@@ -259,11 +263,15 @@ if M.reader_env == "" then
 end
 
 -- 直出 app：不是文件，是"空转启动"的外部程序。桌面把它们当虚拟条目插在
--- 书架最前面（图标取 assets/icons/<kind>.png，缺图自动退回文字徽章）。
+-- 书架最前面（图标 = entry.icon，缺省取 assets/icons/<kind>.png，
+-- 也接受绝对路径；缺图自动退回文字徽章）。
 -- 之所以按"能不能找到程序"决定是否出现，是为了让同一份代码在开发机上也能跑。
-M.apps = {}
+--
+-- 注意：这里只是**一个注册方**。框架（core/appreg + core/fs）不认识任何一个
+-- 具体 app；任何模块/外部文件都能调 appreg.register 加格子（见文件末尾
+-- DESKTOP_APPS_FILE），也能 hide/show 运行时收起。
 if env("DESKTOP_APPS", "1") ~= "0" then
-	local function add_app(t) M.apps[#M.apps + 1] = t end
+	local function add_app(t) appreg.register(t) end
 	-- 文件管理入口：goto = 点开就切到这个目录，不起外部进程。
 	-- NAS 没配就不出现（否则点进去是一片「NAS 未配置」）。
 	if M.nas.start then
@@ -280,6 +288,15 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 		add_app({
 			name = "游戏", kind = "game", meta = "落块", app = true,
 			cmd = env("DESKTOP_GAME_APP_CMD", "/opt/game/game.sh"),
+		})
+	end
+	-- 俄罗斯方块：SDL 直出（/opt/tetris/tetris.lua，源码 desktop/sample/tetris.lua）。
+	-- 和 game 同构，差别在键位（↑ 转 / ↓ 软降 / OK 直落）与自己的 socket；
+	-- 两个格子同时在架上，谁起来谁抢 DRM master，另一个起不来（单实例）。
+	if exists(env("DESKTOP_TETRIS_APP_CMD", "/opt/tetris/tetris.sh")) then
+		add_app({
+			name = "俄罗斯方块", kind = "tetris", meta = "方块", app = true,
+			cmd = env("DESKTOP_TETRIS_APP_CMD", "/opt/tetris/tetris.sh"),
 		})
 	end
 	-- hello：lite 自己照文档造的最小样板 app（SDL 直出 + automation socket），
@@ -385,6 +402,35 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 	-- last = true：core/fs.lua 把它排到最右边（U 盘图标也插在它前面）。
 	add_app({ name = "Deepseek", kind = "qr", last = true })
 end
+
+-- 注册表句柄照给一份：别的模块（main / 外部脚本 / agent 写的 app）
+-- 通过 cfg.appreg 就能 register/hide/show，不必再 require 一遍。
+M.appreg = appreg
+
+-- 隐藏态落盘：一行一个名字（'#' 注释）。桌面重启后仍然保持——
+-- 用户把不用的格子收起来，不该每次开机再收一遍。文件不存在就全显示。
+M.apps_hidden_file = env("DESKTOP_APPS_HIDDEN",
+	(env("HOME", "/root")) .. "/.config/desktop/apps.hidden")
+appreg.load(M.apps_hidden_file)
+
+-- 外部注册方：给一个 lua 文件，里面用传进来的 appreg 注册格子，
+-- 不用改这份 config（agent 按用户要求"加个图标"最省事的就是这条路）。
+-- 写坏了只记一笔，不拖死桌面。
+M.apps_file = env("DESKTOP_APPS_FILE", "")
+if M.apps_file ~= "" and exists(M.apps_file) then
+	local chunk, lerr = loadfile(M.apps_file)
+
+	if chunk then
+		local ok, e = pcall(chunk, appreg)
+
+		if not ok then M.apps_file_err = tostring(e) end
+	else
+		M.apps_file_err = tostring(lerr)
+	end
+end
+
+-- 兼容老调用方：只读快照（含隐藏项）。画格子请走 appreg.list()。
+M.apps = appreg.all()
 M.launch_log = env("DESKTOP_LAUNCH_LOG", "/tmp/desktop-launch.log")
 
 -- 外部 app 的自动化口 / 状态文件：桌面把它们汇总成一份语义 state 给 agent，

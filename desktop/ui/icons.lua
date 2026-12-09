@@ -21,6 +21,18 @@ function M.new(cfg, sdl, img)
 	return setmetatable({ cfg = cfg, sdl = sdl, img = img, cache = {}, fail = {} }, M)
 end
 
+-- 图标键 → 磁盘路径。两种写法都认：
+--   "game"            → <icons_dir>/game.png（约定式，老格子全是这种）
+--   "/opt/foo/i.png"  → 原样（注册式：app 自带图标，不用往 assets 里塞）
+-- 判定只看有没有 "/" 或 .png 后缀，不去 stat——省一次 IO，路径错就自然退回徽章。
+function M:path(key)
+	if not key or key == "" then return nil end
+	if key:find("/", 1, true) or key:match("%.png$") then return key end
+	local dir = self.cfg.icons_dir or (self.cfg.assets_dir and (self.cfg.assets_dir .. "/icons"))
+
+	return dir and (dir .. "/" .. key .. ".png") or nil
+end
+
 function M:get(ren, kind)
 	if not self.img or not self.img.available then return nil end
 	if not kind or kind == "" then return nil end
@@ -36,8 +48,8 @@ function M:get(ren, kind)
 		return nil
 	end
 
-	local dir = self.cfg.icons_dir or (self.cfg.assets_dir and (self.cfg.assets_dir .. "/icons"))
-	local tex = dir and self.img.texture(ren, dir .. "/" .. kind .. ".png") or nil
+	local path = self:path(kind)
+	local tex = path and self.img.texture(ren, path) or nil
 
 	if tex then
 		self.cache[kind], self.fail[kind] = tex, nil

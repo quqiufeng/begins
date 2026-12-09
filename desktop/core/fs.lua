@@ -239,28 +239,34 @@ local function app_items(cfg)
 	local out = {}
 
 	local used = {}
+	local reg = (cfg and cfg.appreg) or require("core.appreg")
 
-	-- 一条 cfg.apps → 一条虚拟条目
-	local function push(a, i)
+	-- 一条注册条目 → 一条虚拟条目。
+	-- 字段**整份**搬（以前是逐字段白名单：加 bg/keep_kbd 忘了搬，功能就静默
+	-- 失效，只有真机按下去才发现）。这里只覆盖条目本身的骨架字段。
+	local function push(a)
 		used[a.name] = true
-		out[#out + 1] = {
-			name = a.name, path = "app://" .. tostring(a.kind) .. "/" .. tostring(i),
+		local it = {
+			name = a.name, path = "app://" .. tostring(a.kind) .. "/" .. tostring(a.seq),
 			dir = false, kind = a.kind, ext = "", size = 0, mtime = 0,
-			-- bg：term app（lite 终端）按「返回」挂后台而不是退出，这个字段必须
-			-- 带到条目上，launcher:open 是拿 item.bg 去决定 run() 的 bgable 的。
-			-- keep_kbd：跑在 VT 上的 app（lite 终端）要留住 keybd，否则遥控器
-			-- 事件进不去 tty，按不出「返回」。跟 bg 一样是 cfg.apps → 条目的搬运，
-			-- 漏一个字段 launcher 那边就整个失效（item.keep_kbd 恒 nil）。
-			app = true, cmd = a.cmd, goto = a.goto, last = a.last, bg = a.bg,
-			keep_kbd = a.keep_kbd,
-			-- icon：借用别的 kind 的图标（两个二维码格子都画 qr.png）
-			icon = a.icon,
-			meta = a.meta or "应用",
+			app = true, meta = a.meta or "应用",
 		}
+
+		for k, v in pairs(a) do
+			-- name/kind/meta 已在上面归一；seq/order/hidden 是注册表的内部账
+			if k ~= "name" and k ~= "kind" and k ~= "meta"
+				and k ~= "seq" and k ~= "order" and k ~= "hidden" then
+				it[k] = v
+			end
+		end
+		out[#out + 1] = it
 	end
 
-	for i, a in ipairs(cfg.apps or {}) do
-		if not a.last then push(a, i) end
+	-- 可见的 app（已隐藏的注册项不会出现在这里，见 core/appreg.lua）
+	local apps = reg.list()
+
+	for _, a in ipairs(apps) do
+		if not a.last then push(a) end
 	end
 	-- U 盘：只有在这一刻真的插着（热插拔已经挂上）才出图标，
 	-- 拔盘时 main.lua 的 on_change 重扫首页，图标跟着消失。
@@ -284,8 +290,8 @@ local function app_items(cfg)
 	end
 	-- last = true 的 app（二维码）：钉在书架最右边。U 盘是热插拔动态出现的，
 	-- 只有放到 USB 那一轮之后再追加，位置才不会被新插的盘顶到后面去。
-	for i, a in ipairs(cfg.apps or {}) do
-		if a.last then push(a, i) end
+	for _, a in ipairs(apps) do
+		if a.last then push(a) end
 	end
 	return out
 end
