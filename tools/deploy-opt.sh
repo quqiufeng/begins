@@ -165,6 +165,7 @@ desktop/bin/vmouse.lua                          /opt/desktop/bin/vmouse.lua     
 desktop/bin/wx-calib.lua                        /opt/desktop/bin/wx-calib.lua                     644
 desktop/bin/wx-layout.lua                       /opt/desktop/bin/wx-layout.lua                    755
 desktop/bin/wx-login.lua                        /opt/desktop/bin/wx-login.lua                     755
+desktop/bin/wx-run.sh                          /opt/desktop/bin/wx-run.sh                        755
 desktop/bin/wx.lua                              /opt/desktop/bin/wx.lua                           755
 # 新消息检测器（inotify + WAL body 哈希，不 OCR）：125 由 box 用户跑，装到 /opt/wechat/bin
 desktop/bin/wx-detect.lua                       /opt/wechat/bin/wx-detect.lua                     755
