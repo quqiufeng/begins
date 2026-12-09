@@ -144,6 +144,10 @@ desktop/config.lua                              /opt/desktop/config.lua         
 # keybd 的按键转发靠 /opt/keybord/apps/game.lua（随 keybord/ 目录一起推）。
 desktop/sample/game.lua                         /opt/game/game.lua                                644
 desktop/sample/game.sh                          /opt/game/game.sh                                 755
+# 俄罗斯方块（成品游戏样板）：同 game，落 /opt/tetris，桌面格子靠
+# /opt/tetris/tetris.sh 是否存在决定出不出，keybd 转发靠 apps/tetris.lua。
+desktop/sample/tetris.lua                       /opt/tetris/tetris.lua                            644
+desktop/sample/tetris.sh                        /opt/tetris/tetris.sh                             755
 # hello（最小直出样板）：桌面格子靠 /opt/hello/hello.sh 是否存在决定出不出，
 # 所以脚本得跟包走；五层接入口写在 hello.md（盒上落成 /opt/hello/DEPLOY.md）。
 # 按键那两层随 keybord/ 整目录同步，图标随 desktop/assets/icons/*.png 走。

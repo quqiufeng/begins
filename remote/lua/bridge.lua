@@ -505,6 +505,21 @@ def("game", {
     },
 })
 
+def("tetris", {
+    sock = "/tmp/tetris-automation.sock",
+    env = "TETRIS_SOCK",
+    proto = "line",
+    desc = "俄罗斯方块直出：ping list state click key call(tetris.*/app.capture)",
+    cmds = { "ping", "list", "state", "click", "key", "call" },
+    caps = {
+        cmds = { ping = true, list = true, state = true, click = true, key = true, call = true },
+        click = { "^tetris%.", "^nav%." },
+        keys = { OK = true, ENTER = true, BACK = true, ESC = true, LEFT = true, RIGHT = true,
+                 UP = true, DOWN = true, MENU = true, ["1"] = true },
+        calls = { "^app%.capture$", "^app%.quit$", "^tetris%." },
+    },
+})
+
 def("player", {
     sock = "/tmp/play.sock",
     env = "PLAY_SOCK",

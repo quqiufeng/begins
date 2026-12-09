@@ -51,9 +51,26 @@ return dofile(ROOT .. "/keys/base.lua").define("photo", {
 }, { order = 30 })
 ```
 
+**新增 `apps/<name>.lua` 必须重载 keybd**：`apps` 表只在进程启动（或 `ctl reload`）时扫一次，
+文件丢进去不重载 = 表里没它 → 前台判定落到 desktop，按键全变 `nav.*`，而 desktop 在别的 app 独占
+屏幕时回 `busy: 外部 app 正在独占屏幕`。现象是**遥控按了完全没反应**，日志长这样：
+
+```
+press RIGHT code=106 focus=desktop[dir home: ...] -> nav.right FAILED exec act.lua
+```
+
+结论别怀疑遥控器，先 `python3 dsock.py /tmp/keybd.sock '{"cmd":"reload"}'`（或 `systemctl restart keybd`），
+再看 `{"cmd":"apps"}` 里 `focus` 是不是目标 app。
+
 改了立刻生效：`systemctl restart keybd`，或 `luajit /opt/keybord/act.lua --apps` 看加载结果。
 **加载失败不报错到屏幕**，只写 `/tmp/keybd.log`（`app load FAILED` / `固定脚本载入失败`）——先看这个日志，
 别怀疑遥控器。验证：`curl -s -X POST localhost:8080/api/keybd/key -d '{"name":"OK"}'`。
+
+**游戏类 app 要写 `M.inproc = true`**：盒上 `DISPATCH=exec`，每键 fork 一条 `luajit act.lua`。
+按键密的时候两条 fork 撞在一起、`act.lua` 请求超时 → **丢键**（实测左移三下只走两格，
+日志 `LEFT~ ... FAILED exec act.lua`）。`M.inproc = true` 让这个 app 走 keybd 同进程直调
+`M.run`，socket 超时也用 app 自己那份（1200ms）。另外按住连发要靠 `M.repeatable(action)`
+放行 `left/right/down`——keybd 默认丢弃 `val=2` 重复事件，不放行就是“按住只走一步”。
 
 ### 2 第二层：桌面格子（书架里那一格）
 
