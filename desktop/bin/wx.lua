@@ -557,7 +557,10 @@ end
 
 local function find_local_row_px()
   local out = "/tmp/wx-row.ppm"
-  if not grab(ROW_X, ROW_Y, ROW_W, ROW_H, out) then return nil end
+  -- ROW_* 是 2560x1440 校准坐标，grim 收的是绝对屏幕坐标：窗口被 wx-layout
+  -- 摆到 x=853、或缩成 853x1440 时，直接拿 ROW_X/ROW_Y 去抓会抓到聊天区/别的窗口。
+  local rr = rect(ROW_X, ROW_Y, ROW_X + ROW_W, ROW_Y + ROW_H)
+  if not grab(rr[1], rr[2], rr[3], rr[4], out) then return nil end
   local d = slurp(out)
   if not d then return nil end
   local i = ppm_body(d)
@@ -579,7 +582,9 @@ local function find_local_row_px()
     end
   end
   if not first then return nil end
-  return ROW_Y + math.floor((first + last) / 2)
+  -- 区域顶已换算到屏幕坐标，簇内偏移才加得对（原来加 ROW_Y 是校准空间，
+  -- 窗口一挪 y 就整体偏出去）。
+  return rr[2] + math.floor((first + last) / 2)
 end
 
 --------------------------------------------------------------------- 读消息正文
@@ -978,7 +983,7 @@ function M.open(name)
         -- 也不能靠「连点两下」代替重试：相邻两次会被当成双击。
         for i = 1, 3 do
           trace("第一行就是 %q y=%d，点第 %d 次", b.text, y, i)
-          M.click(300, y)
+          M.click(sx(300), y)
           for _ = 1, 4 do
             ffi.C.usleep(400000)
             if header_is(name) then return true end
@@ -1015,7 +1020,7 @@ function M.open(name)
     return false
   end
 
-  M.click(150, y)
+  M.click(sx(150), y)
   ffi.C.usleep(800000)
   return true
 end

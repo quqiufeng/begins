@@ -125,11 +125,22 @@ local AF_UNIX, SOCK_STREAM = 1, 1
 local O_RDONLY, O_WRONLY, O_CREAT = 0, 1, 64
 local LOCK_EX, LOCK_NB = 2, 4
 
--- 抓屏一律走盒子的**系统截图** /root/shot.sh（它自己按「屏幕归谁」分档：
--- desktop 在跑走 app.capture，没人占屏走 grabplane 抓主平面）。微信起来后
--- desktop 已交出显示器，shot.sh 落到 grabplane 那档，抓到的就是 sway 合成结果。
--- 2026-12-09 23:59 事故：原来这儿写死 `grim -o HDMI-A-1`，那个输出名在微信的
--- sway 里根本不存在 → 每帧 rc=1 → 状态机永远 ERROR → 一个键都不发。
+-- 抓屏：**先 grim，后 shot.sh**。
+--
+-- wx-session.sh 是 `runuser -u box` 拉起来的，而 /root 是 0700 —— box 连
+-- /root/shot.sh 都 stat 不到，execv 直接 ENOENT → rc=127。2026-12-10 00:19
+-- 「遥控点微信不自动登录」就是这个：/tmp/wx-login-auto.log 每帧刷
+-- `/root/shot.sh 失败 rc=127`，状态机从来没拿到过一帧。以 root 手动跑则好好的，
+-- 所以自测一直是绿的。
+--
+-- 微信会话里正确的抓手是 **grim**：它跑在 sway 里，截的就是合成结果（实测
+-- box+grim → 2560x1440 PNG 503KB，登录卡片和绿按钮都在）。grabplane 在这里
+-- 反而没用 —— 主平面在 sway 手里，GETFB 出来的 fb 走 prime 换 fd 失败
+-- （`prime: No such file or directory`）。
+--
+-- 顺带记两个已死的老写法：写死 `grim -o HDMI-A-1`（那个输出名在微信的 sway 里
+-- 不存在，每帧 rc=1）；写死 `/root/shot.sh`（除 root 外谁也执行不了）。
+local GRIM = os.getenv("WX_GRIM") or "/usr/bin/grim"
 local SHOT = os.getenv("WX_SHOT") or "/root/shot.sh"
 local LOG = os.getenv("WX_LOG") or "/tmp/wx-login.log"
 local LOCKFILE = "/tmp/wx-login.lock"
@@ -703,12 +714,52 @@ local function read_png(path)
     return nil, string.format("解压长度不符：要 %d 得 %d", rawsz, tonumber(dlen[0]))
   end
 
-  -- 每行头 1 字节是 filter，必须是 0（None）；不是就说明盒子上的 grabplane 变了
+  -- 每行头 1 字节是 filter。grabplane 自己写 PNG，恒定 filter=0；grim 走
+  -- libpng，默认按行挑最优滤波（实测 filter=1 Sub / 4 Paeth 都有）。老版只认 0
+  -- 并把别的值当"抓屏坏了"，于是 grim 这条路一帧也解不出来 —— 2026-12-10 00:24
+  -- 每帧刷「PNG 出现 filter=1」。五种滤波这里全实现（PNG spec 9.2），
+  -- 字节序仍是 RGB、bpp=3。
+  local bpp = 3
   local px = ffi.new("uint8_t[?]", stride * H)
   for y = 0, H - 1 do
     local src = raw + y * (stride + 1)
-    if src[0] ~= 0 then return nil, "PNG 出现 filter=" .. src[0] .. "（grabplane 改过？）" end
-    ffi.copy(px + y * stride, src + 1, stride)
+    local ft = src[0]
+    local cur = px + y * stride
+    local up = (y > 0) and (px + (y - 1) * stride) or nil
+    if ft == 0 then                                    -- None
+      ffi.copy(cur, src + 1, stride)
+    elseif ft == 1 then                                -- Sub
+      for i = 0, stride - 1 do
+        local a = (i >= bpp) and cur[i - bpp] or 0
+        cur[i] = bit.band(src[1 + i] + a, 0xFF)
+      end
+    elseif ft == 2 then                                -- Up
+      for i = 0, stride - 1 do
+        local b = up and up[i] or 0
+        cur[i] = bit.band(src[1 + i] + b, 0xFF)
+      end
+    elseif ft == 3 then                                -- Average
+      for i = 0, stride - 1 do
+        local a = (i >= bpp) and cur[i - bpp] or 0
+        local b = up and up[i] or 0
+        cur[i] = bit.band(src[1 + i] + bit.rshift(a + b, 1), 0xFF)
+      end
+    elseif ft == 4 then                                -- Paeth
+      for i = 0, stride - 1 do
+        local a = (i >= bpp) and cur[i - bpp] or 0
+        local b = up and up[i] or 0
+        local c = (up and i >= bpp) and up[i - bpp] or 0
+        local pp = a + b - c
+        local pa, pb, pc = math.abs(pp - a), math.abs(pp - b), math.abs(pp - c)
+        local pr
+        if pa <= pb and pa <= pc then pr = a
+        elseif pb <= pc then pr = b
+        else pr = c end
+        cur[i] = bit.band(src[1 + i] + pr, 0xFF)
+      end
+    else
+      return nil, "PNG 未知 filter=" .. tostring(ft)
+    end
   end
   return px, W, H, 1
 end
@@ -980,14 +1031,37 @@ local last_frame = nil       -- 复用缓冲，别每帧 new 32MB
 -- 每帧都 rc=1（登录页明明画好了），状态机永远拿到 ERROR，一个键都不发 ——
 -- 现象就是「点微信不自动点登录」。默认输出名/输出集随合成器变，交给 grim 自己挑。
 -- 只有默认抓失败时才退回点名抓一次（单输出场景两者等价，留着兼容老环境）。
+-- 抓屏成功 = rc=0 **且** 文件真的有内容（旧图残留 / 半张图都不算）
+local function shot_ok(dest)
+  local fh = io.open(dest, "rb")
+  if not fh then return false end
+  local n = fh:seek("end")
+  fh:close()
+  return n and n > 1024
+end
+
 local function grab_frame(dest)
-  local rc = run({ SHOT, dest }, true)
-  if rc ~= 0 then return nil, SHOT .. " 失败 rc=" .. tostring(rc) end
-  -- shot.sh 出错时也可能留下半张图；它对成功是 echo 路径 + rc=0，这层再判一次
-  local fd = C.open(dest, O_RDONLY)
-  if fd < 0 then return nil, SHOT .. " 没产出 " .. dest end
-  C.close(fd)
-  return true
+  os.remove(dest)
+  local errs = {}
+  -- 每次抓屏前拉一次 ensure_wl()：它第一件事就是「env 里那个还活着吗」，
+  -- 活着立刻 return（一次 connect，成本可忽略），不活才去 /proc 里翻。
+  -- 2026-12-10 00:22 事故：这函数之前**只有定义没有调用**，WAYLAND_DISPLAY
+  -- 永远是 nil → grim 一帧没跑过；那时的错误串是「/root/shot.sh rc=127」，
+  -- 看着像权限问题，实际是连候选都没试到。
+  ensure_wl()
+  -- ① grim：在合成器内部截，唯一在 box 身份下真能出图的路
+  if os.getenv("WAYLAND_DISPLAY") then
+    local rc = run({ GRIM, dest }, true)
+    if rc == 0 and shot_ok(dest) then return true end
+    errs[#errs + 1] = GRIM .. " rc=" .. tostring(rc)
+  else
+    errs[#errs + 1] = GRIM .. " 跳过（没有 WAYLAND_DISPLAY）"
+  end
+  -- ② 退回盒子系统截图（root 场景 / desktop 占屏时它走 app.capture）
+  local rc2 = run({ SHOT, dest }, true)
+  if rc2 == 0 and shot_ok(dest) then return true end
+  errs[#errs + 1] = SHOT .. " rc=" .. tostring(rc2)
+  return nil, "抓屏失败：" .. table.concat(errs, "；")
 end
 
 local function probe_frame(W0, H0, ppm_in)
@@ -1335,13 +1409,29 @@ local function main(argv)
           return 0
         end
         -- 真点击已经在 click_login 里发完（wxmouse 绝对指针 + BTN_LEFT），
-        -- 这里只等画面刷新再看状态；不再补 ENTER（补了就是两次输入）。
+        -- 这里先等画面刷新再看状态；仍是 LOGIN 才补 ENTER（见下方兜底）。
         sleep(2.0)
         local s2 = probe_frame(W, H, ppm_in)
         if s2.state and s2.state ~= "LOGIN" and s2.state ~= "ERROR" then
           emit("state", { state = s2.state, feat = s2.features })
           st, last, W, H = s2.state, s2.state, s2.W, s2.H
           break
+        end
+        -- 指针兜底：2026-12-10 实测 sway 会话里 lite-vmouse 的指针事件整场被吞
+        -- （sway 启动时设备已存在；热插拔才恢复；swaymsg input events 重登记无效），
+        -- 而 uinput 键盘一直好使 —— LOGIN 页默认焦点就在「登录」上，直接 ENTER。
+        -- 只在探测仍是 LOGIN 时补，绝不进 WAIT 页补（WAIT 页 ENTER 会点到「取消」）。
+        if s2.state == "LOGIN" then
+          -- box 身份打不开 /dev/uinput（root 0600），键盘只能借常驻 root vmoused：
+          -- wxmouse.lua enter 投 /tmp/vmouse.cmd，由 vmoused 真发 EV_KEY。
+          spawn({ "/usr/local/bin/luajit", SCRIPT .. "/wxmouse.lua", "enter" })
+          sleep(2.0)
+          local s3 = probe_frame(W, H, ppm_in)
+          emit("enter", { msg = "指针没反应，改用键盘 ENTER", state = s3.state })
+          if s3.state and s3.state ~= "LOGIN" and s3.state ~= "ERROR" then
+            st, last, W, H = s3.state, s3.state, s3.W, s3.H
+            break
+          end
         end
       elseif st == "QR" then
         emit("scan", { msg = "画面是二维码，需要手机微信扫码" })
