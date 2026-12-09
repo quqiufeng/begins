@@ -43,28 +43,62 @@ int      gettimeofday(struct timeval *tv, void *tz);
 struct sockaddr_un { sa_family_t sun_family; char sun_path[108]; };
 
 unsigned char *MD5(const unsigned char *d, size_t n, unsigned char *md);
+
+int      mkdir(const char *pathname, unsigned int mode);
+typedef struct __dirstream DIR;
+struct dirent {
+  unsigned long d_ino;
+  long          d_off;
+  unsigned short d_reclen;
+  unsigned char  d_type;
+  char           d_name[256];
+};
+DIR           *opendir(const char *name);
+struct dirent *readdir(DIR *dirp);
+int            closedir(DIR *dirp);
 ]]
 
 local crypto = ffi.load("libcrypto.so.3")
 
 -- ── 常量 ──────────────────────────────────────────────────────────────────
 local env = os.getenv
-local BASE  = env("WX_BASE") or
-  "/root/xwechat_files/quqiufeng272097579_1782/db_storage/message"
--- 只盯 -wal：主 .db 只在 checkpoint 时变，盯它等于同一条消息数两次
-local FILES = { BASE .. "/message_0.db-wal", BASE .. "/message_fts.db-wal" }
 
--- 四条路径都可用环境变量覆盖：换微信号改 WX_BASE 即可，自测时指到 /tmp 副本，
--- 绝不能拿真 WAL 做 body 变化的实验（写它 = 损坏微信库）
+-- 微信库根目录：4.x 在 $HOME/xwechat_files/<wxid>/db_storage/message，
+-- 但「哪个用户跑微信、wxid 叫啥」各机器不同（123 是 root，125 是 box），
+-- 所以不写死路径：开机扫一遍，扫不到就每 30 秒重扫（微信没登录过时目录根本不存在）。
+local HOME   = env("HOME") or "/root"
+local WX_ROOT = env("WX_ROOT") or (HOME .. "/xwechat_files")
+-- 4.x 有时把库挪进 ~/.xwechat/xwechat_files（125 实测顶层目录只建 all_users），
+-- 两个根都扫，哪个有库认哪个
+local WX_ROOTS = { WX_ROOT }
+do
+  local alt = HOME .. "/.xwechat/xwechat_files"
+  if alt ~= WX_ROOT then WX_ROOTS[#WX_ROOTS + 1] = alt end
+end
+local WAL_NAMES = { "message_0.db-wal", "message_fts.db-wal" }
+-- 只盯 -wal：主 .db 只在 checkpoint 时变，盯它等于同一条消息数两次
+
 local LOG    = env("WX_LOG")    or "/tmp/wx-detect.log"
-local STATE  = env("WX_STATE")  or "/run/wx-detect.state"
-local EVENTS = env("WX_EVENTS") or "/run/wx-newmsg.jsonl"
+
+-- 状态/事件默认写 /run（root 跑时），但 /run 对 box 用户只读 -> 退到 ~/.cache。
+-- 四条路径都能用环境变量覆盖。绝不能拿真 WAL 做 body 变化的实验（写它 = 损坏库）。
+local function writable(d)
+  local p = d .. "/.wx-detect.probe"
+  local f = io.open(p, "w")
+  if f then f:close() os.remove(p) return true end
+  return false
+end
+local RUNDIR = writable("/run") and "/run" or
+  ((function()
+      C.mkdir(HOME .. "/.cache", 493)                 -- 0755
+      return HOME .. "/.cache"
+    end)())
+local STATE  = env("WX_STATE")  or (RUNDIR .. "/wx-detect.state")
+local EVENTS = env("WX_EVENTS") or (RUNDIR .. "/wx-newmsg.jsonl")
 local VFD    = env("WX_VFD")    or "/run/x98h-vfd.sock"
+local REDISCOVER = tonumber(env("WX_RESCAN")) or 30  -- 找库/换库的重扫周期(秒)
 
 local EXTRA = env("WX_EXTRA")           -- 自测用：逗号分隔的额外监听文件
-if EXTRA then
-  for f in EXTRA:gmatch("[^,]+") do FILES[#FILES + 1] = f end
-end
 
 local O_RDONLY    = 0
 local O_NONBLOCK  = 0x800
@@ -94,6 +128,14 @@ local function log(fmt, ...)
 end
 
 local function basename(p) return (p:match("([^/]+)$")) end
+-- 日志用相对路径：两个微信号下都有 message_0.db-wal，只打 basename 分不清是哪个库
+local function short(p)
+  for _, root in ipairs(WX_ROOTS) do
+    local r = p:gsub("^" .. root:gsub("%-", "%%-") .. "/", "")
+    if r ~= p then return r end
+  end
+  return p
+end
 
 -- 秒级以下精度的墙钟（os.time 只有整秒，debounce 1.5s 会塌成 1 或 2）
 local tvbuf = ffi.new("struct timeval")
@@ -116,6 +158,58 @@ local function write_file(path, s)
   f:write(s)
   f:close()
   return true
+end
+
+local function file_exists(p)
+  local fd = C.open(p, O_RDONLY)
+  if fd >= 0 then C.close(fd) return true end
+  return false
+end
+
+local function listdir(path)
+  local out = {}
+  local d = C.opendir(path)
+  if d == nil then return out end
+  while true do
+    local e = C.readdir(d)
+    if e == nil then break end
+    local n = ffi.string(e.d_name)
+    if n ~= "." and n ~= ".." then out[#out + 1] = n end
+  end
+  C.closedir(d)
+  table.sort(out)
+  return out
+end
+
+-- 扫出所有现存的 WAL：WX_BASE 给死目录就只认它，否则扫 $WX_ROOT/<wxid>/db_storage/message
+local function discover()
+  local out, seen = {}, {}
+  local function add(base)
+    local n = 0
+    for _, f in ipairs(WAL_NAMES) do
+      local p = base .. "/" .. f
+      if not seen[p] and file_exists(p) then
+        seen[p] = true
+        out[#out + 1] = p
+        n = n + 1
+      end
+    end
+    return n
+  end
+  local base = env("WX_BASE")
+  if base then add(base) end
+  for _, root in ipairs(WX_ROOTS) do
+    add(root .. "/all_users/db_storage/message")   -- 4.x 公共目录（新号可能落这儿）
+    for _, sub in ipairs(listdir(root)) do
+      add(root .. "/" .. sub .. "/db_storage/message")
+    end
+  end
+  if EXTRA then
+    for f in EXTRA:gmatch("[^,]+") do
+      if not seen[f] and file_exists(f) then seen[f] = true out[#out + 1] = f end
+    end
+  end
+  return out
 end
 
 -- ── body 哈希：跳过 32 字节 WAL header ─────────────────────────────────────
@@ -150,7 +244,18 @@ local function body_hash(path)
 end
 
 -- ── 面板 ──────────────────────────────────────────────────────────────────
+-- 125 上没有 vfdd（/run/x98h-vfd.sock 不存在），这时静默跳过，只写事件文件；
+-- 只在「有->无」切换的那一次记一行，免得每条消息刷一条 connect 失败。
+local panel_seen = nil
 local function panel(n)
+  if not file_exists(VFD) then
+    if panel_seen ~= false then
+      panel_seen = false
+      log("panel %s 不存在（未装 vfdd）-> 只写 %s", VFD, EVENTS)
+    end
+    return
+  end
+  panel_seen = true
   local req = string.format(
     '{"op":"show","text":"WX %d","priority":20,"duration":20}\n', n)
   local fd = C.socket(AF_UNIX, SOCK_STREAM, 0)
@@ -211,89 +316,149 @@ local function save_state(d)
 end
 
 -- ── 主循环 ────────────────────────────────────────────────────────────────
+local function sleep_ms(ms) C.poll(nil, 0, ms) end
+
+local function same_set(a, b)
+  if #a ~= #b then return false end
+  for i = 1, #a do if a[i] ~= b[i] then return false end end
+  return true
+end
+
+-- 外层 = 找库；内层 = 盯库。微信没登录/没建库时不再 return 1 退出（那会让
+-- Restart=always 每 5 秒空转一次），而是原地等；微信重登换号会新建 db_storage，
+-- 旧路径整个消失 -> 内层靠「重扫发现集合变了」自己解绑重建。
 local function main()
-  local ifd = C.inotify_init1(O_NONBLOCK)
-  if ifd < 0 then log("inotify_init1 failed") return 1 end
-
-  local bywd, dirty = {}, {}
-  local ok = 0
-  for _, p in ipairs(FILES) do
-    local w = C.inotify_add_watch(ifd, p, ADD_MASK)
-    if w > 0 then
-      bywd[w] = p
-      ok = ok + 1
-      log("watch + %s (wd=%d)", basename(p), w)
-    else
-      log("watch FAILED %s", p)
-    end
-  end
-  if ok == 0 then log("no watch established -> exit") return 1 end
-  log("start watching %d/%d files", ok, #FILES)
-
   local st = load_state()
-  for _, p in ipairs(FILES) do st.hashes[p] = body_hash(p) end  -- 基线，防启动即误报
-  save_state(st)
-  log("baseline body hashes recorded, n=%d", st.n)
-
+  local dirty = {}
   local pfd = ffi.new("struct pollfd[1]")
-  pfd[0].fd, pfd[0].events = ifd, POLLIN
   local ibuf = ffi.new("char[65536]")
   local pending_until = 0
+  local WAIT_MS = REDISCOVER * 1000
+  local waiting = false
 
   while true do
-    pfd[0].revents = 0
-    C.poll(pfd, 1, 500)                       -- 500ms 一拍，和 py 的 select 0.5 一致
-    local now = mono()
+    local files = discover()
+    if #files == 0 then
+      if not waiting then
+        waiting = true
+        log("waiting for wechat db under %s (<wxid>/db_storage/message/message_0.db-wal)"
+            .. " (rescan every %ds)", table.concat(WX_ROOTS, " 或 "), REDISCOVER)
+      end
+      sleep_ms(WAIT_MS)
+    else
+      waiting = false
+      local ifd = C.inotify_init1(O_NONBLOCK)
+      if ifd < 0 then log("inotify_init1 failed -> exit") return 1 end
 
-    if pfd[0].revents > 0 then
-      local r = tonumber(C.read(ifd, ibuf, 65536))
-      if r and r > 0 then
-        local i = 0
-        while i + 16 <= r do
-          local wd, mask, ln =
-            ffi.cast("int *", ibuf + i)[0],
-            ffi.cast("uint32_t *", ibuf + i + 4)[0],
-            ffi.cast("uint32_t *", ibuf + i + 12)[0]
-          i = i + 16 + ln
-          if BAND(mask, IN_IGNORED) ~= 0 then
-            log("watch lost wd=%d", wd)
-          elseif BAND(mask, IN_DELETE_SELF) ~= 0 or BAND(mask, IN_MOVE_SELF) ~= 0 then
-            log("watch moved/deleted wd=%d", wd)
-          elseif BAND(mask, WATCH_MASK) ~= 0 then
-            if bywd[wd] then
-              dirty[bywd[wd]] = true
-              pending_until = now + DEBOUNCE
+      local bywd, ok = {}, 0
+      for _, p in ipairs(files) do
+        local w = C.inotify_add_watch(ifd, p, ADD_MASK)
+        if w > 0 then
+          bywd[w] = p
+          ok = ok + 1
+          log("watch + %s (wd=%d)", short(p), w)
+        else
+          log("watch FAILED %s", p)
+        end
+      end
+
+      if ok == 0 then
+        C.close(ifd)
+        log("no watch established on %d candidate(s) -> retry in %ds",
+            #files, REDISCOVER)
+        sleep_ms(WAIT_MS)
+      else
+        log("start watching %d/%d files", ok, #files)
+
+        -- 基线：只给新出现的文件算哈希（重启不重算大 WAL，也不会一启动就误报），
+        -- 顺手清掉已消失路径的旧哈希（换微信号时旧 wxid 目录会整个没了）
+        local known = {}
+        for _, p in ipairs(files) do
+          known[p] = true
+          if st.hashes[p] == nil then st.hashes[p] = body_hash(p) end
+        end
+        for p in pairs(st.hashes) do
+          if not known[p] then st.hashes[p] = nil end
+        end
+        save_state(st)
+        log("baseline body hashes recorded, n=%d", st.n)
+
+        dirty = {}
+        local live = ok
+        local next_scan = mono() + REDISCOVER
+        local rebind = false
+
+        while not rebind do
+          pfd[0].fd, pfd[0].events, pfd[0].revents = ifd, POLLIN, 0
+          C.poll(pfd, 1, 500)                 -- 500ms 一拍，和 py 的 select 0.5 一致
+          local now = mono()
+
+          if pfd[0].revents > 0 then
+            local r = tonumber(C.read(ifd, ibuf, 65536))
+            if r and r > 0 then
+              local i = 0
+              while i + 16 <= r do
+                local wd, mask, ln =
+                  ffi.cast("int *", ibuf + i)[0],
+                  ffi.cast("uint32_t *", ibuf + i + 4)[0],
+                  ffi.cast("uint32_t *", ibuf + i + 12)[0]
+                i = i + 16 + ln
+                if BAND(mask, IN_IGNORED) ~= 0 then
+                  log("watch lost wd=%d", wd)
+                  if bywd[wd] then bywd[wd] = nil live = live - 1 end
+                elseif BAND(mask, IN_DELETE_SELF) ~= 0 or BAND(mask, IN_MOVE_SELF) ~= 0 then
+                  log("watch moved/deleted wd=%d", wd)
+                elseif BAND(mask, WATCH_MASK) ~= 0 then
+                  if bywd[wd] then
+                    dirty[bywd[wd]] = true
+                    pending_until = now + DEBOUNCE
+                  end
+                end
+              end
             end
           end
-        end
-      end
-    end
 
-    if next(dirty) and now >= pending_until then
-      local changed = {}
-      local keys = {}
-      for p in pairs(dirty) do keys[#keys + 1] = p end
-      table.sort(keys)
-      for _, p in ipairs(keys) do
-        local h = body_hash(p)
-        if h and h ~= st.hashes[p] then
-          st.hashes[p] = h
-          changed[#changed + 1] = basename(p)
+          if next(dirty) and now >= pending_until then
+            local changed = {}
+            local keys = {}
+            for p in pairs(dirty) do keys[#keys + 1] = p end
+            table.sort(keys)
+            for _, p in ipairs(keys) do
+              local h = body_hash(p)
+              if h and h ~= st.hashes[p] then
+                st.hashes[p] = h
+                changed[#changed + 1] = basename(p)
+              end
+            end
+            dirty = {}
+            if #changed > 0 then
+              st.n = st.n + 1
+              local line = string.format(
+                '{"t":"%s","n":%d,"files":["%s"],"src":"db-body"}\n',
+                os.date("%Y-%m-%d %H:%M:%S"), st.n, table.concat(changed, '","'))
+              local f = io.open(EVENTS, "a")
+              if f then f:write(line) f:close() end
+              save_state(st)
+              log("new message #%d via %s", st.n, table.concat(changed, ","))
+              panel(st.n)
+            else
+              log("event(s) settled but body unchanged (checkpoint) -> ignored")
+            end
+          end
+
+          if live <= 0 then
+            log("all watches lost -> rediscover")
+            rebind = true
+          elseif now >= next_scan then
+            local nf = discover()
+            if not same_set(files, nf) then
+              log("db set changed (%d -> %d files) -> rebind", #files, #nf)
+              rebind = true
+            end
+            next_scan = now + REDISCOVER
+          end
         end
-      end
-      dirty = {}
-      if #changed > 0 then
-        st.n = st.n + 1
-        local line = string.format(
-          '{"t":"%s","n":%d,"files":["%s"],"src":"db-body"}\n',
-          os.date("%Y-%m-%d %H:%M:%S"), st.n, table.concat(changed, '","'))
-        local f = io.open(EVENTS, "a")
-        if f then f:write(line) f:close() end
-        save_state(st)
-        log("new message #%d via %s", st.n, table.concat(changed, ","))
-        panel(st.n)
-      else
-        log("event(s) settled but body unchanged (checkpoint) -> ignored")
+        C.close(ifd)
       end
     end
   end

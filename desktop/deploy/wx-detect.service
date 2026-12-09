@@ -1,15 +1,22 @@
 [Unit]
 Description=WeChat new-message detect (db page-body diff, no OCR) [luajit ffi]
 After=multi-user.target
-# 微信库还不存在时不启动，免得开局就 watch FAILED
-ConditionPathExists=/root/xwechat_files/quqiufeng272097579_1782/db_storage/message/message_0.db-wal
+# 不再 ConditionPathExists 卡死库路径：脚本自己每 30s 扫 $WX_ROOT，库里没登录也能起
+# （老版写死 /root/xwechat_files/<wxid>/… 且没有库时 exit 1 + Restart=always 空转）
 
 [Service]
 Type=simple
-ExecStart=luajit /opt/wechat/bin/wx-detect.lua
+# 125 上微信由 box 用户跑，库在 /home/box/xwechat_files -> 必须同用户读，
+# 否则 O_NOATIME/open 全 EACCES、inotify 也加不上（文件属 box）
+User=box
+Group=box
+Environment=HOME=/home/box
+Environment=WX_ROOT=/home/box/xwechat_files
+# luajit 在 /usr/local/bin，systemd 默认 PATH 不含它 -> 必须绝对路径
+ExecStart=/usr/local/bin/luajit /opt/wechat/bin/wx-detect.lua
 Restart=always
 RestartSec=5
-# 面板 socket（/run/x98h-vfd.sock）属于 vfdd，本服务只连不占屏
+# 面板 socket（/run/x98h-vfd.sock）属于 vfdd，本服务只连不占屏；125 上没有就静默跳过
 StandardOutput=journal
 StandardError=journal
 
