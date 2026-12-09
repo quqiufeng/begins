@@ -154,6 +154,10 @@ desktop/sample/tetris.sh                        /opt/tetris/tetris.sh           
 desktop/sample/hello.lua                        /opt/hello/hello.lua                              644
 desktop/sample/hello.sh                         /opt/hello/hello.sh                               755
 desktop/sample/hello.md                         /opt/hello/DEPLOY.md                              644
+# 梯子（digilink 状态卡）：桌面格子靠 /opt/atlas/atlas.sh 是否存在决定出不出。
+# 只读 /root/.atlas-cli/atlas-state + 调 systemctl atlas.service，不碰 mihomo 自身。
+desktop/sample/atlas.lua                        /opt/atlas/atlas.lua                              644
+desktop/sample/atlas.sh                         /opt/atlas/atlas.sh                               755
 desktop/main.lua                                /opt/desktop/main.lua                             644
 desktop/bin/vmoused.lua                         /opt/desktop/bin/vmoused.lua                      755
 desktop/bin/vmouse.lua                          /opt/desktop/bin/vmouse.lua                       755

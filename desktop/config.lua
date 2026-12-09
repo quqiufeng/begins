@@ -320,6 +320,15 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 			cmd = env("DESKTOP_HELLO_APP_CMD", "/opt/hello/hello.sh"),
 		})
 	end
+	-- 梯子（digilink）：直出状态卡，只读 /root/.atlas-cli/atlas-state + 调
+	-- systemctl atlas.service，不碰 mihomo 自身也不动路由。源码
+	-- desktop/sample/atlas.lua、盒子落 /opt/atlas。脚本不在就不出现。
+	if exists(env("DESKTOP_ATLAS_APP_CMD", "/opt/atlas/atlas.sh")) then
+		add_app({
+			name = "梯子", kind = "atlas", meta = "代理", app = true,
+			cmd = env("DESKTOP_ATLAS_APP_CMD", "/opt/atlas/atlas.sh"),
+		})
+	end
 	-- 命令行：lite 的 TUI 跑在 VT1 上（这是台常显设备，命令行也得能遥控操作，
 	-- 所以不是 exec 一个 shell 了事，见 deploy/lite.sh 里的三条理由）。
 	-- 脚本不在就不出现，开发机上不着痕迹。
