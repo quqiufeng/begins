@@ -73,7 +73,135 @@ local function pick_wayland()
   end
   return "XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1"
 end
+-- WX_TRACE=1 时把每步实际耗时打到 stderr（找「卡在哪一步」用）
+local TRACE = os.getenv("WX_TRACE") == "1"
+local function trace(fmt, ...)
+  if TRACE then io.stderr:write(string.format("wx[trace]: " .. fmt, ...)) end
+end
+
 local WAYLAND_ENV = pick_wayland()
+
+-- ---- 窗口几何：坐标表是 2560x1440 全屏量的，微信现在常驻左分栏 ------------
+-- 2026-12-09 实测的死法：wx-layout 把微信摆成 1280x1440 左栏后，
+--   · MAP.send=(2513,1409) 整个落在窗口外 → 点在 lite 侧栏上，WAL 不动，
+--     恒报「send 未确认」；
+--   · CHAT={430,60,2120,1230} 右边界 2550 > 1280 → grim 直接 "invalid geometry"，
+--     grab 返回 nil → last_bubble 拿不到气泡 → copy 恒「未命中」，
+--     新消息（例：用户发的 1+1=）根本取不到正文，也就没投给 lite。
+-- 所以所有坐标都按「校准尺寸 → 当前窗口矩形」换算：
+--   左栏（会话列表/搜索框/首行卡片）是固定像素宽，原样平移；
+--   右边聊天区/输入框/Send 按钮随窗口缩放。
+-- 窗口矩形走 sway IPC 现问，问不到就退回校准尺寸（全屏时等价于原行为）。
+local CAL_W, CAL_H = 2560, 1440
+local SIDEBAR = 430
+local WIN
+
+-- 必须逐个「真连一下」挑活的 socket：sway 重启会留死 socket，
+-- 2026-12-09 实测 /run/user/1000 下同时有 .1000.607898.sock（死）和
+-- .1000.693378.sock（活），原来 `ls | head -1` 永远选中死那个 →
+-- swaymsg 空输出 → win_rect 返回 nil → 回退成全屏 2560x1440 →
+-- 对小窗/别的东西做全屏 OCR + 像素扫描，CPU 打满直到被超时杀掉。
+local function sway_sock()
+  local sk = os.getenv("SWAYSOCK")
+  if sk and sk ~= "" then return sk end
+  for _, d in ipairs({ "/run/user/1000", "/run/user/0" }) do
+    local p = io.popen("ls " .. d .. "/sway-ipc.*.sock 2>/dev/null")
+    local all = (p:read("*a") or "")
+    p:close()
+    for sock in all:gmatch("[^\n]+") do
+      local q = io.popen(string.format("SWAYSOCK=%s timeout 2 swaymsg -t get_version >/dev/null 2>&1 && echo yes", sock))
+      local ok = q:read("*l")
+      q:close()
+      if ok then return sock end
+    end
+  end
+  return nil
+end
+
+-- 从 sway 的树里挑 app_id 命中 app 的那个节点矩形。
+-- sway 的 JSON 里 rect 出现在 app_id 之前，所以「记住最近一个 rect」即可；
+-- 打印是带缩进的，模式里一律 %s* 容忍空白。
+local function win_rect(app)
+  local sk = sway_sock()
+  if not sk then return nil end
+  local p = io.popen(string.format("SWAYSOCK=%s timeout 3 swaymsg -t get_tree 2>/dev/null", sk))
+  local j = p:read("*a") or ""
+  p:close()
+  if j == "" then return nil end
+
+  local rects, i = {}, 1
+  while true do
+    local s, e, x, y, w, h = j:find('"rect":%s*{%s*"x":%s*(-?%d+),%s*"y":%s*(-?%d+),%s*"width":%s*(%d+),%s*"height":%s*(%d+)', i)
+    if not s then break end
+    rects[#rects + 1] = { pos = s, x = tonumber(x), y = tonumber(y), w = tonumber(w), h = tonumber(h) }
+    i = e + 1
+  end
+
+  i = 1
+  local best
+  while true do
+    local s, e, name = j:find('"app_id":%s*"([^"]*)"', i)
+    if not s then break end
+    if name == app then
+      -- 先按「离 app_id 最近的前一个 rect」配对（sway 的 JSON 里 rect 在
+      -- app_id 之前，且同一个节点有 rect/deco_rect/window_rect）。不能直接取
+      -- 「全局最大 rect」—— 那样会挑到输出节点自己的 2560x1440。
+      local near
+      for _, r in ipairs(rects) do
+        if r.pos < s and (not near or r.pos > near.pos) then near = r end
+      end
+      -- 配对之后再在该 app 的多个窗口里挑面积最大的：登录窗 280x380、
+      -- 小弹窗 330x312 都不是主窗口，2026-12-09 就是撞上小弹窗算错聊天区。
+      if near and near.w > 100 and near.h > 100 then
+        if not best or near.w * near.h > best.w * best.h then best = near end
+      end
+    end
+    i = e + 1
+  end
+  return best
+end
+
+local function win()
+  if WIN then return WIN end
+  -- 问不到窗口就认定 0x0（下面 main_ok 会拦），绝不回退成全屏：
+  -- 全屏等于「照校准表在未知画面上瞎点」，2026-12-09 就是靠这个吃到 lite 终端。
+  WIN = win_rect(os.getenv("WX_APP_ID") or "wechat") or { x = 0, y = 0, w = 0, h = 0 }
+  trace("窗口 %dx%d @%d,%d", WIN.w, WIN.h, WIN.x, WIN.y)
+  return WIN
+end
+
+-- 主窗口判据：比这更小的一定是登录窗/弹窗，不是主界面。
+-- 照小窗换算聊天区会抓到窗口外的别的东西（2026-12-09 实测抓到 lite 自己的
+-- 终端，把终端文字当「新消息」投给 lite，回了一句莫名其妙的脏话）。
+local MAIN_MIN_W, MAIN_MIN_H = 900, 600
+
+local function main_ok()
+  local r = win()
+  return r.w >= MAIN_MIN_W and r.h >= MAIN_MIN_H
+end
+
+local function not_main()
+  local r = win()
+  return string.format("微信不在主界面（当前最大 wechat 窗口 %dx%d，多半停在登录窗/弹窗），先扫码登录",
+    r.w, r.h)
+end
+
+local function sx(v)
+  local r = win()
+  if v <= SIDEBAR then return r.x + v end
+  return r.x + SIDEBAR + math.floor((v - SIDEBAR) * (r.w - SIDEBAR) / (CAL_W - SIDEBAR) + 0.5)
+end
+
+local function sy(v)
+  local r = win()
+  return r.y + math.floor(v * r.h / CAL_H + 0.5)
+end
+
+-- 校准坐标里的矩形 -> 当前窗口里的 {x, y, w, h}
+local function rect(x0, y0, x1, y1)
+  local nx0, ny0, nx1, ny1 = sx(x0), sy(y0), sx(x1), sy(y1)
+  return { nx0, ny0, nx1 - nx0, ny1 - ny0 }
+end
 local VM_CMD  = os.getenv("VM_CMD") or "/tmp/vmouse.cmd"
 local TMP     = os.getenv("WX_TMP") or "/tmp/wx-lua.ppm"
 
@@ -123,6 +251,8 @@ local REGION = {
   input_box   = { 380, 1300, 2100, 120 }, -- 聊天输入区（打字/清空都变）
   send_btn    = { 2440, 1385, 120,  60 }, -- Send 按钮（可用=绿，禁用=灰）
 }
+-- 上面是 2560x1440 的校准值；实际抓图前统一过 rect() 换成当前窗口坐标
+for k, r in pairs(REGION) do REGION[k] = rect(r[1], r[2], r[1] + r[3], r[2] + r[4]) end
 
 --------------------------------------------------------------------- 基础
 
@@ -172,6 +302,7 @@ local function vm(line, timeout_ms)
 end
 
 local M = {}
+M.trace = trace   -- trace 定义在文件前部（窗口几何那节要用）
 
 function M.click(x, y)   return vm(string.format("click %d %d", x, y)) end
 function M.key(name)     return vm("key " .. name:upper()) end
@@ -222,12 +353,6 @@ local function slurp(path)
   return d
 end
 
--- WX_TRACE=1 时把每步实际耗时打到 stderr（找「卡在哪一步」用）
-local TRACE = os.getenv("WX_TRACE") == "1"
-local function trace(fmt, ...)
-  if TRACE then io.stderr:write(string.format("wx[trace]: " .. fmt, ...)) end
-end
-M.trace = trace
 
 -- 抓一块区域，返回内容（用于 shot 调试；send/open 已不用像素判据）
 local function snap(region, out)
@@ -481,8 +606,12 @@ local function clip_get()
   return t
 end
 
+-- wl-copy 必须带超时：它是「把内容交给合成器的剪贴板服务端」的异步领养，
+-- 服务端不 ack 时进程会一直挂着，io.popen 就永远等 —— 2026-12-09 实测：
+-- `wx.lua copy` rc=124（被外层 110s 杀），bridge 同步 popen 跟着堵死半小时，
+-- state 里正文被 2>&1 混进的 `[ocr] …` 日志顶替，投给 lite 的指令成了垃圾。
 local function clip_set(s)
-  return popen_ok(WAYLAND_ENV .. " wl-copy -n " .. shq(s))
+  return popen_ok(WAYLAND_ENV .. " timeout 5 wl-copy -n " .. shq(s) .. " >/dev/null 2>&1")
 end
 
 -- 聊天区：避开右侧头像列和底部输入框（输入框 y≈1360 起）
@@ -491,10 +620,11 @@ end
 -- 短会话（只有两三条）消息贴在顶部 y≈130，整块区域里根本没有气泡，
 -- OCR 和像素双路都返回 nil，copy 永远报「聊天区没找到气泡」。
 -- 取整块再用「最靠下的一条」当最新，长会话/短会话都对。
-local CHAT = { 430, 60, 2120, 1230 }
+local function chat() return rect(430, 60, 2550, 1290) end
 
 local function last_bubble_px()
-  local X, Y, W, H = CHAT[1], CHAT[2], CHAT[3], CHAT[4]
+  local c = chat()
+  local X, Y, W, H = c[1], c[2], c[3], c[4]
   local out = "/tmp/wx-last.ppm"
   if not grab(X, Y, W, H, out) then return nil end
   local d = slurp(out)
@@ -675,7 +805,8 @@ end
 -- 之前正是被这条下界切掉，才误点成 y=360 的「file transfer文件」。
 -- 起点 y=100 只跳过搜索框自己的回显（y≈57）。
 local function find_local_row(q)
-  local bs = ocr_boxes(ROW_X, 100, 430, 400, "row")
+  local rr = rect(ROW_X, 100, 430, 500)
+  local bs = ocr_boxes(rr[1], rr[2], rr[3], rr[4], "row")
   if bs then
     local ql = q:lower():gsub("%s+", " ")
     local best
@@ -700,7 +831,8 @@ end
 -- 点它的中心。比像素稳 —— 浅色气泡、图片消息、短消息「test」都能认。
 local TIME_ONLY = "^%d?%d:%d%d$"
 local function last_bubble()
-  local bs = ocr_boxes(CHAT[1], CHAT[2], CHAT[3], CHAT[4], "bubble")
+  local c = chat()
+  local bs = ocr_boxes(c[1], c[2], c[3], c[4], "bubble")
   if bs then
     local best
     for _, b in ipairs(bs) do
@@ -737,6 +869,7 @@ end
 
 -- 返回正文（失败返回 nil）。多行消息保留原样，不做 trim 之外的改动。
 function M.copy_last()
+  if not main_ok() then trace("%s", not_main()) return nil end
   local x, y = last_bubble()
   if not x then
     trace("聊天区没找到气泡")
@@ -817,10 +950,11 @@ local function header_is(name)
   return false
 end
 
-local FIRST = { ROW_X, 84, 420, 104 }        -- 首行卡片的标题带
+local FIRST = rect(ROW_X, 84, ROW_X + 420, 84 + 104)  -- 首行卡片的标题带（已换算到当前窗口）
 
 function M.open(name)
   if not name or name == "" then die("open 需要一个会话名") end
+  if not main_ok() then die(not_main()) end
 
   -- 已经是这个会话就直接回，别再点行。
   -- 每次点会话行都会让微信把右侧重新载入（转圈、旧气泡全部消失），
@@ -864,7 +998,7 @@ function M.open(name)
 
   local y
   for _, q in ipairs(tries) do
-    M.click(MAP.search[1], MAP.search[2])
+    M.click(sx(MAP.search[1]), sy(MAP.search[2]))
     ffi.C.usleep(180000)
     M.clear()
     M.type(q)
@@ -891,12 +1025,17 @@ end
 local function send_here(text)
   if not text or text == "" then die("发消息需要文字") end
 
-  M.click(MAP.input[1], MAP.input[2])       -- 聊天输入框
+  M.click(sx(MAP.input[1]), sy(MAP.input[2]))       -- 聊天输入框
   ffi.C.usleep(200000)
   M.clear()                                 -- 否则新字跟残留拼成「你好你好」
   M.type(text)
   ffi.C.usleep(200000)
-  return act_and_wal(function() M.click(MAP.send[1], MAP.send[2]) end, 4000, "发消息")
+  -- 回车发送，不点 Send 按钮。
+  -- 坐标表里 send/send_btn 是 2560x1440 全屏那份快照（send=2513,1409）；一旦微信
+  -- 被 wx-layout 摆成左侧分栏（1280x1440），那个点整个落在窗口外 —— 点在 lite
+  -- 侧栏上，WAL 不动，于是恒报「send 未确认」，而屏幕上看不出任何异常。
+  -- 回车没有坐标，窗口多大都对：输入框有焦点时 Enter 就是发送。
+  return act_and_wal(function() M.key("ENTER") end, 4000, "发消息")
 end
 
 -- 发消息 = 先搜索进会话，再打开发。没有「当前会话直接发」这条捷径：
@@ -905,6 +1044,7 @@ end
 -- 「会话已经开着所以不用搜」看着省事，实际省掉的正是最容易出错、也最该验的那段。
 function M.send(name, text)
   if not (name and name ~= "") then die("send 需要会话名（每次都要走搜索）") end
+  if not main_ok() then die(not_main()) end
   M.open(name)
   return send_here(text)
 end
@@ -930,9 +1070,9 @@ function M.send_file(name, path)
   M.open(name)
 
   -- 第一段：挑文件。GTK 对话框回车只是把文件挂进输入框（草稿），**不代表发出**。
-  M.click(MAP.tool_file[1], MAP.tool_file[2])   -- 文件夹图标
+  M.click(sx(MAP.tool_file[1]), sy(MAP.tool_file[2]))   -- 文件夹图标
   ffi.C.usleep(2500000)                         -- 等 GTK 对话框画完（实测 1.2s 不够，会点空）
-  M.click(MAP.dlg_name[1], MAP.dlg_name[2])     -- File name 输入框
+  M.click(sx(MAP.dlg_name[1]), sy(MAP.dlg_name[2]))     -- File name 输入框
   ffi.C.usleep(500000)                          -- 等焦点真落到输入框
   M.clear()
   M.type(path)
@@ -946,7 +1086,7 @@ function M.send_file(name, path)
   ffi.C.usleep(2500000)                         -- GTK 关窗 + 缩略图挂进输入框
 
   -- 第二段：点 Send 才是真发。判据换成 message 库（挂草稿不写它）。
-  return act_and_wal(function() M.click(MAP.send[1], MAP.send[2]) end, 15000, "发文件")
+  return act_and_wal(function() M.click(sx(MAP.send[1]), sy(MAP.send[2])) end, 15000, "发文件")
 end
 
 M.file = M.send_file
@@ -959,6 +1099,7 @@ M.image = M.send_file
 -- 所以：grim 截图 → 落到本地文件 → 走和发图片同一条通路（GTK 挂草稿 → 点 Send）。
 -- 可选 region = { x, y, w, h }（物理像素，盒上 HDMI-A-1 是 2560x1440），不给就整屏。
 function M.screenshot(name, region)
+  if not main_ok() then die(not_main()) end
   local out = string.format("/tmp/wx-snap-%d.png", os.time())
   local cmd
   if region and region[3] and region[4] then
