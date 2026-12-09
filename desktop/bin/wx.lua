@@ -23,8 +23,8 @@
 --     超时才放弃。区域挑有真信号的：光标/高亮/标题/按钮颜色。
 --
 -- 用法：
---   wx.lua open  <会话名>        搜索并进入会话
---   wx.lua send  <会话名> <文字> 搜索进会话并发送（唯一发消息入口，必搜）
+--   wx.lua open  <会话名>        进会话（点列表第一行）
+--   wx.lua send  <会话名> <文字> 进会话并发送（唯一发消息入口）
 --   wx.lua say   <会话名> <文字> 同上，旧名字
 --   wx.lua type  <文字>          只输入不发
 --   wx.lua clear                 清空输入框
@@ -33,21 +33,16 @@
 --   wx.lua shot  OUT.png [x y w h]
 --   wx.lua map                   打印坐标表
 --
--- 示例：给「文件传输助手」发消息（盒子上微信是英文版，会话名写 File Transfer）
+-- 示例：给「文件传输助手」发消息
 --
---   luajit /opt/desktop/bin/wx.lua send "File Transfer" "hello hello"
+--   luajit /opt/wechat/bin/wx.lua send "文件传输助手" "hello hello"
 --
---   输出（WX_TRACE=1 才有 trace 行）：
---     wx[trace]: search "File Transfer" -> 本地会话行 y=264
---     wx[trace]: 写库 发消息        0s
---     send ok
---
---   一条命令做完这些事：点搜索框 -> 清空 -> 打字 -> 在下拉里按绿色图标找到
---   本地会话行 -> 点进去 -> 点输入框 -> 清空 -> 打字 -> 点 Send -> 确认库被写。
+--   一条命令做完这些事：点会话列表第一行（目标必须置顶，或已经是当前会话）
+--   -> 点输入框 -> 清空 -> 打字 -> 点 Send -> 确认库被写。
 --   判据是数据库写入，不是「输入框看起来空了」。
 --
---   注意：盒子是英文界面，会话名必须是 "File Transfer"；
---   写「文件传输助手」搜不到（那是中文版的显示名）。
+--   不再走搜索框：搜索下拉不吃合成点击、整串英文一条不命中，早先那套
+--   「点搜索框 -> 打字 -> 下拉里找本地会话行」从来没稳定工作过，已删。
 
 local ffi = require("ffi")
 ffi.cdef [[
@@ -173,7 +168,12 @@ end
 -- 主窗口判据：比这更小的一定是登录窗/弹窗，不是主界面。
 -- 照小窗换算聊天区会抓到窗口外的别的东西（2026-12-09 实测抓到 lite 自己的
 -- 终端，把终端文字当「新消息」投给 lite，回了一句莫名其妙的脏话）。
-local MAIN_MIN_W, MAIN_MIN_H = 900, 600
+-- 别再拿「全屏宽度」当判据。这个值先后写死过 900 / 720，都是照「微信独占
+-- 一屏」想的；用户一旦平铺（2560 分三栏 → 853、再分 → 640），main_ok 恒假，
+-- open/copy 一步不跑就 die 成「先扫码登录」，看起来像掉登录，其实是判据错。
+-- 唯一要挡的是登录窗（实测 280x380）和小弹窗（330x312），400x500 就够，
+-- 而且和窗口怎么摆无关。
+local MAIN_MIN_W, MAIN_MIN_H = 400, 500
 
 local function main_ok()
   local r = win()
@@ -238,7 +238,6 @@ end
 -- 以前这里是手量的 164,54 / 150,136 / 215,104，和校准表是两套数，
 -- 一次都没被真正用过，还容易让人以为有两组真值在打架。
 local MAP = {
-  search     = { 110,   57 },   -- 搜索框
   -- 搜索词打完、按过一次 DOWN 之后，列表首行的落点。
   -- 实测值，故意不叫 first_hit：wx-map.lua 里校准器 OCR 出来的 first_hit
   -- 是「没搜索、没高亮」时的文字框中心（167,126），按下去点在建议行/空白上，
@@ -272,8 +271,6 @@ MAP.list_first = { 200, 224 }
 
 -- 用来判「有没有反应」的区域：{x, y, w, h}
 local REGION = {
-  search_box  = { 110,  35, 390,  40 },   -- 搜索框（点进去光标出现/边框变）
-  hit_list    = { 100, 110, 300, 120 },   -- 搜索结果前两行（出候选就变）
   chat_header = { 310,  35, 600,  45 },   -- 会话标题（切会话就变）
   input_box   = { 380, 1300, 2100, 120 }, -- 聊天输入区（打字/清空都变）
   send_btn    = { 2440, 1385, 120,  60 }, -- Send 按钮（可用=绿，禁用=灰）
@@ -395,7 +392,7 @@ M.snap = snap
 --   源码 ~/.local/share/lite/helper/ocrsrc/ocr_simple.c
 --   交叉编译 aarch64 → /opt/desktop/lib/libocr_simple.so（RUNPATH=$ORIGIN，
 --   同目录放 libonnxruntime.so.1.20.1），模型在 /opt/desktop/models。
--- 用途：把所有「猜像素」的判据换成「认字」——搜索下拉里的本地会话行、
+-- 用途：把所有「猜像素」的判据换成「认字」——会话列表第一行、右侧标题、
 -- 最末气泡、右键菜单的 Copy 行。库/模型缺失时各调用点退回原像素判据，
 -- 不是二选一的死路。
 local OCR_MOD
@@ -404,7 +401,11 @@ local function ocr()
   local src = debug.getinfo(1, "S").source
   if src:sub(1, 1) == "@" then src = src:sub(2) end
   local dir = src:match("^(.*)/[^/]*$") or "."
+  -- 盒上 wx.lua 部署在 /opt/wechat/bin，而 wx-ocr.lua 一直只在 /opt/desktop/bin。
+  -- 只认同目录 → OCR 恒不可用（header_is 判不出会话、首行也点不成）。
+  -- 同目录优先，再退到 desktop 那份（模型是全路径 /opt/desktop/models，搬哪都能用）。
   local ok, m = pcall(dofile, dir .. "/wx-ocr.lua")
+  if not ok then ok, m = pcall(dofile, "/opt/desktop/bin/wx-ocr.lua") end
   OCR_MOD = (ok and type(m) == "table" and m.available()) and m or false
   trace("OCR %s\n", OCR_MOD and "就绪" or ("不可用: " .. tostring(ok and m and m.error or m)))
   return OCR_MOD or nil
@@ -505,8 +506,7 @@ end
 
 --------------------------------------------------------------------- 动作
 
--- 进入会话：点搜索框 → 清空 → 打字 → 下键高亮 → 回车
--- 置顶组必须先收起，否则整个左侧列表被第一组撑满：
+-- 置顶组要先收起，否则整个左侧列表被第一组撑满：
 -- 展开时常用会话（File Transfer）被挤到屏幕最底 y≈1356，只剩半行，
 -- 后面所有「点会话首行」的坐标全部落空。2026-12-01 用户两次指出这一点。
 --
@@ -558,11 +558,8 @@ end
 
 --------------------------------------------------------------------- 搜本地会话行
 
--- 搜索下拉里那条「本地会话」行的判据是绿色圆角图标（File Transfer 是纯绿块）。
--- 为什么不能写死 y：下拉顶部先排 Service Accounts / Features，命中落在哪一段
--- 取决于是公众号还是会话，y 会从 140 漂到 200 多。所以抓一条竖带自己找。
--- 区域只取 x>=88（左栏工具栏那个绿图标在 x=40，必须排除），y 只到 336（下拉高）。
-local ROW_X, ROW_Y, ROW_W, ROW_H = 88, 96, 270, 240
+-- 会话列表首行卡片的 x 起点（左栏 88，工具栏绿图标在 40，别混）。
+local ROW_X = 88
 
 -- P6 头是 "P6\n<w> <h>\n<max>\n"，第四个头字段（maxval）后面还有「一个」空白
 -- 才是像素数据。find 循环结束时 i 已经落在那个空白上，必须再 +1 跳过它。
@@ -580,38 +577,6 @@ end
 
 local function is_green(r, g, b)
   return g > 140 and g > r + 55 and g > b + 45
-end
-
-local function find_local_row_px()
-  local out = "/tmp/wx-row.ppm"
-  -- ROW_* 是 2560x1440 校准坐标，grim 收的是绝对屏幕坐标：窗口被 wx-layout
-  -- 摆到 x=853、或缩成 853x1440 时，直接拿 ROW_X/ROW_Y 去抓会抓到聊天区/别的窗口。
-  local rr = rect(ROW_X, ROW_Y, ROW_X + ROW_W, ROW_Y + ROW_H)
-  if not grab(rr[1], rr[2], rr[3], rr[4], out) then return nil end
-  local d = slurp(out)
-  if not d then return nil end
-  local i = ppm_body(d)
-  if not i then return nil end
-
-  local rowbytes = ROW_W * 3
-  local first, last
-  for yy = 0, ROW_H - 1 do
-    local cnt = 0
-    for xx = 0, ROW_W - 1 do
-      local o = i + yy * rowbytes + xx * 3
-      if is_green(d:byte(o), d:byte(o + 1), d:byte(o + 2)) then cnt = cnt + 1 end
-    end
-    if cnt >= 20 then
-      if not first then first = yy end
-      last = yy
-    elseif first and cnt < 6 then
-      break                              -- 绿块结束，第一个簇就是它
-    end
-  end
-  if not first then return nil end
-  -- 区域顶已换算到屏幕坐标，簇内偏移才加得对（原来加 ROW_Y 是校准空间，
-  -- 窗口一挪 y 就整体偏出去）。
-  return rr[2] + math.floor((first + last) / 2)
 end
 
 --------------------------------------------------------------------- 读消息正文
@@ -824,41 +789,6 @@ end
 
 --------------------------------------------------------------------- OCR 优先版
 
--- 搜索下拉里「本地会话行」：OCR 认字，认不出再退回绿色像素。
---
--- 下拉长这样（2026-12-09 实测，搜 File Transfer）：
---   y≈ 87  ✗ Internet search results        <- 互联网入口，跳过
---   y≈121  🔍 File Transfer                 <- 本地会话行，就是它
---   y≈155  🔍 file transfer文件传输助手      <- 以下全是搜索建议，点了也进不去
---   y≈189  🔍 file transfer什么意思
---   ...
--- 判据 = 「包含查询词的最上面一块」。不能取最下面：建议行一大把，
--- 取最后一个永远落在建议上。也不能只认 y>=140：会话行就在 121，
--- 之前正是被这条下界切掉，才误点成 y=360 的「file transfer文件」。
--- 起点 y=100 只跳过搜索框自己的回显（y≈57）。
-local function find_local_row(q)
-  local rr = rect(ROW_X, 100, 430, 500)
-  local bs = ocr_boxes(rr[1], rr[2], rr[3], rr[4], "row")
-  if bs then
-    local ql = q:lower():gsub("%s+", " ")
-    local best
-    for _, b in ipairs(bs) do
-      local t = b.text:lower():gsub("%s+", " ")
-      local is_internet = t:find("internet", 1, true) or t:find("search results", 1, true)
-      if not is_internet and t:find(ql, 1, true) then
-        if not best or b.sy < best.sy then best = b end
-      end
-    end
-    if best then
-      local y = best.sy + math.floor(best.h / 2)
-      trace("OCR 命中会话行 %q y=%d", best.text, y)
-      return y
-    end
-    trace("OCR 没认到 %q，退回像素判据", q)
-  end
-  return find_local_row_px()
-end
-
 -- 最末气泡：OCR 取聊天区最靠下的一块文字（排除居中时间戳 HH:MM），
 -- 点它的中心。比像素稳 —— 浅色气泡、图片消息、短消息「test」都能认。
 local TIME_ONLY = "^%d?%d:%d%d$"
@@ -960,36 +890,16 @@ function M.copy_last()
   return nil
 end
 
--- 进会话。2026-12-01 16:40 实测（别再改回去）：
---   · 整串 "File Transfer" / "filehelper" 本地一条都不命中，只出互联网建议，
---     点了按什么都没用 —— 这就是之前一直进不去会话的真正原因；
---   · 搜 "trans" / "Transfer" 时 Features 段第一条才是本地会话行（绿色图标），
---     点它就是真的进会话，右侧标题跟着变成 File Transfer；
---   · 不再需要先收起置顶组：搜索下拉盖住整个左栏，置顶组在不在展开都无关；
---   · 不再需要 DOWN + 点首行：那是「点在一块空白上」的旧路径。
--- 名字别名：脚本这边惯用英文 "File Transfer"，盒子上会话叫「文件传输助手」。
--- 不归一的话快速路径永远认不上，白多打一轮字。
-local ALIAS = {
-  ["file transfer"] = "文件传输助手",
-  ["filetransfer"]  = "文件传输助手",
-  ["filehelper"]    = "文件传输助手",
-}
-local function canon(s)
-  s = s:lower():gsub("%s+", " ")
-  return ALIAS[s] or s
-end
-
+-- 进会话：只点会话列表第一行，不走搜索。
 -- 会话名对得上：互相包含即可（"这就是大叔" vs "这就是大叔-吃货对接"）。
 local function name_hit(text, name)
-  local t, n = canon(text), canon(name)
+  if not text or not name or text == "" or name == "" then return false end
+  local t, n = text:lower(), name:lower()
   return t:find(n, 1, true) ~= nil or n:find(t, 1, true) ~= nil
 end
 
--- 快速路径：会话列表第一行就是目标就直接点。
--- 文件传输助手已被置顶成第一条（用户 2026-12-09 改的），为它跑整套搜索纯属
--- 绕远，而且搜索下拉里那条英文 "File Transfer" 点下去，下拉收起来了、会话却
--- 不切（右侧标题还停在上一个会话）——微信这个下拉的行不吃合成的点击。
--- 直接点列表第一行没这个坑，还省掉打字 + 等下拉那 1s。
+-- 会话列表第一行就是目标就直接点（唯一路径）。
+-- 目标必须置顶成第一条（文件传输助手已经是）；点第一行不吃搜索下拉那个坑。
 -- 会话切没切，看右侧标题栏（聊天区顶栏就是会话名），比数像素稳：
 -- 占位图那块浅灰（约 240）和白底（249）差得不多，早先按「非底色像素占比」
 -- 判定恒为 0，怎么写都判成没选中。
@@ -1020,6 +930,13 @@ function M.open(name)
 
   local bs = ocr_boxes(FIRST[1], FIRST[2], FIRST[3], FIRST[4], "first")
   if bs then
+    do
+      local ts, nt = {}, 0
+      for _, b in ipairs(bs) do nt = nt + 1; if nt <= 6 then ts[#ts + 1] = b.text end end
+      trace("首行带(窗口 %dx%d @%d,%d 取 %d,%d %dx%d) 认出 %d 块: %s",
+        win().w, win().h, win().x, win().y, FIRST[1], FIRST[2], FIRST[3], FIRST[4], #bs,
+        table.concat(ts, " | "))
+    end
     for _, b in ipairs(bs) do
       if name_hit(b.text, name) then
         local y = b.sy + math.floor(b.h / 2)
@@ -1037,40 +954,15 @@ function M.open(name)
             if header_is(name) then return true end
           end
         end
-        trace("点了第一行三次右侧标题仍是别的，退回搜索")
+        trace("点了第一行三次右侧标题仍是别的，放弃")
         break
       end
     end
-    trace("第一行不是 %q，走搜索", name)
+    trace("第一行不是 %q（目标必须置顶成第一条）", name)
   end
 
-  -- 整串搜不到就退化成最后一个词（"File Transfer" -> "Transfer"）
-  local tries = { name }
-  local tail = name:match("([%w_%-]+)%s*$")
-  if tail and tail ~= name and #tail >= 3 then tries[#tries + 1] = tail end
-
-  local y
-  for _, q in ipairs(tries) do
-    M.click(sx(MAP.search[1]), sy(MAP.search[2]))
-    ffi.C.usleep(180000)
-    M.clear()
-    M.type(q)
-    ffi.C.usleep(900000)                 -- 等下拉刷出来
-    y = find_local_row(q)
-    if y then
-      trace("search %q -> 本地会话行 y=%d", q, y)
-      break
-    end
-    trace("search %q -> 下拉里没有本地会话行", q)
-  end
-  if not y then
-    die("搜索下拉里没有本地会话行：" .. name)
-    return false
-  end
-
-  M.click(sx(150), y)
-  ffi.C.usleep(800000)
-  return true
+  die("会话列表第一行不是 " .. name .. "：把它置顶成第一条，或别用 open")
+  return false
 end
 
 -- 内部：把字打进「当前」会话并点 Send。不搜索，不对外。
@@ -1095,12 +987,10 @@ local function send_here(text)
   return ok
 end
 
--- 发消息 = 先搜索进会话，再打开发。没有「当前会话直接发」这条捷径：
--- 用户明确要求每次发消息都走完整搜索流程（点搜索框 → 清空 → 输入会话名 →
--- 点首条结果 → 点输入框 → 清空 → 输入 → 点 Send）。
--- 「会话已经开着所以不用搜」看着省事，实际省掉的正是最容易出错、也最该验的那段。
+-- 发消息 = 先 open 进会话（点列表第一行，已在就直接用），再点输入框打字发。
+-- open 内部已经验过「右侧标题就是目标」，所以这里不用再验一遍。
 function M.send(name, text)
-  if not (name and name ~= "") then die("send 需要会话名（每次都要走搜索）") end
+  if not (name and name ~= "") then die("send 需要会话名") end
   if not main_ok() then die(not_main()) end
   M.open(name)
   return send_here(text)
@@ -1117,7 +1007,7 @@ M.say = M.send   -- say 是 send 的旧名字，保留兼容
 -- 列表的「按首字母跳转」吃掉。
 -- 路径必须绝对：FileChooser 的 File name 认绝对路径，相对路径会落到 /root 下找不到。
 function M.send_file(name, path)
-  if not (name and name ~= "") then die("send_file 需要会话名（每次都要走搜索）") end
+  if not (name and name ~= "") then die("send_file 需要会话名") end
   if not (path and path ~= "") then die("send_file 需要文件路径") end
   if path:sub(1, 1) ~= "/" then die("send_file 只收绝对路径：" .. path) end
   local fh = io.open(path, "rb")
@@ -1185,7 +1075,7 @@ if sub == "open" then
   print(ok and "open ok" or "open 未确认（标题未变）")
 elseif sub == "say" or sub == "send" then
   local name, text = argv[2], argv[3]
-  if not (name and text) then die("用法: wx.lua " .. sub .. " <会话名> <文字>（每次都走搜索）") end
+  if not (name and text) then die("用法: wx.lua " .. sub .. " <会话名> <文字>") end
   local ok = M.send(name, text)
   print(ok and (sub .. " ok") or (sub .. " 未确认（库没写）"))
 elseif sub == "file" or sub == "image" then
@@ -1273,10 +1163,10 @@ elseif sub == "map" then
 else
   print([[
 用法:
-  wx.lua open  <会话名>         搜索并进入会话
-  wx.lua send  <会话名> <文字>  搜索进会话并发送（每次都走搜索）
+  wx.lua open  <会话名>         进会话（点列表第一行）
+  wx.lua send  <会话名> <文字>  进会话并发送
   wx.lua say   <会话名> <文字>  同 send
-  wx.lua file  <会话名> <路径>  搜索进会话并发文件/图片
+  wx.lua file  <会话名> <路径>  进会话并发文件/图片
   wx.lua image <会话名> <路径>  同 file
   wx.lua snap  <会话名> [x y w h]  grim 截图（不给区域=整屏）发过去
   wx.lua type  <文字>           只输入
