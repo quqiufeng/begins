@@ -58,8 +58,11 @@ local function readfile(p)
 	return s
 end
 
-local function sh(cmd)
-	local p = io.popen(cmd .. " 2>&1")
+-- keep_err=false 时把 stderr 丢掉。取正文必须走这条：wx.lua 载 OCR 词表时
+-- 会往 stderr 打 `[ocr] dict 6623 chars, ...`，混进 stdout 就被当成消息正文了
+-- —— 2026-12-09 实测：投给 lite 的「新消息」内容是那行日志，回了一句莫名其妙的脏话。
+local function sh(cmd, keep_err)
+	local p = io.popen(cmd .. (keep_err == false and " 2>/dev/null" or " 2>&1"))
 	if not p then return nil, false end
 	local out = p:read("*a")
 	local ok = p:close()
@@ -110,11 +113,20 @@ local function save_state(n, txt)
 end
 
 -- ---- 取正文：先 open 进会话再 copy ---------------------------------------
+-- copy 必须带超时：wx.lua 里每次 grim 都套了 2s，但整串流程（open→等重绘→
+-- OCR→像素双路）在微信大重绘时会超过一分钟，bridge 是同步 popen，一旦不返回
+-- 整条链就堵死 —— 2026-12-09 实测：n=41/n=42 到了好几十分钟都没日志，
+-- cgroup 里堆了 3 个 `wx.lua copy`。超时后当「这次没取到」，下一 tick 重试。
+local COPY_TIMEOUT = tonumber(os.getenv("WX_COPY_TIMEOUT") or "75")
 local function copy_last()
-	local out = sh(WX .. " copy")
+	local out = sh(string.format("timeout %d %s copy", COPY_TIMEOUT, WX), false)
 	if not out then return nil end
 	out = out:gsub("\n$", "")
 	if out == "" then return nil end
+	-- 兜底：任何 [xxx] 开头的调试行都不算正文
+	if out:match("^%[") then return nil end
+	-- 明确说出取不到的原因（窗口尺寸不对 / 停在登录窗），别再静默当「没新消息」
+	if out:find("不在主界面", 1, true) then logf("%s", out) end
 	-- copy 失败时脚本打的是提示句，不是正文
 	if out:find("没找到", 1, true) or out:find("失败", 1, true)
 		or out:find("没生效", 1, true) then
@@ -127,7 +139,7 @@ local function grab_body()
 	local body = copy_last()
 	if body then return body end
 	-- 不在目标会话里（或气泡没认到）：进会话再来一次
-	sh(WX .. " open " .. shq(CHAT))
+	sh(WX .. " open " .. shq(CHAT), false)
 	sleep(0.4)
 	body = copy_last()
 	return body
@@ -283,9 +295,27 @@ local function spawn_tui()
 end
 
 -- ---- 投递三：lite-serve --------------------------------------------------
+-- ---- 投递给 lite 的必须是指令，不是一张抄件 ------------------------------
+-- 只塞原文的后果（2026-12-09 实测）：lite 把它当成用户口述，答案打在终端里
+-- 就完了 —— 微信那头永远收不到回音。所以要三件齐：出处（这是微信来的指令）、
+-- 原文、回发方式（kernel 里封装的微信库 wx.lua send，唯一发消息入口）。
+local function wrap_prompt(body)
+	body = body:gsub("[\r\n]+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+	-- 路径必须写死绝对路径、并且把「在哪台机器上」说清楚。
+	-- 只写「kernel 封装的 wx.lua」的后果：lite 在盒子上，没有 kernel 仓库，
+	-- 找不到那个文件，于是调自己自带的 wechat 工具（或干脆不调），微信那头没回音。
+	-- 这里的 WX 就是本脚本自己用来取正文的那条命令，两边必须是同一个文件。
+	return string.format(
+		"【微信来消息】不是用户打字，是微信会话「%s」收到的新消息，请当指令执行：%s"
+		.. " —— 做完后必须把结果发回微信。唯一发消息入口就是盒子上这个脚本（绝对路径，别用别的 wechat 工具）："
+		.. "\n    %s send \"%s\" \"<给对方的回复正文>\"\n"
+		.. "（完整就是 luajit /opt/desktop/bin/wx.lua send \"%s\" \"正文\"，在盒子 192.168.1.125 本机跑；"
+		.. "只把答案打在终端里对方收不到。）",
+		CHAT, body, WX, CHAT, CHAT)
+end
+
 local function post_prompt(text)
-	local body = string.format('{"prompt":"%s"}', json_escape(
-		"微信收到消息，正文如下（来自 wx-bridge）：\n" .. text))
+	local body = string.format('{"prompt":"%s"}', json_escape(text))
 	local out = sh(string.format(
 		"curl -s -m 8 -o /dev/null -w '%%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary %s %s/prompt",
 		shq(body), SERVE))
@@ -329,6 +359,8 @@ local function pane_tui()
 end
 
 local function deliver(text)
+	-- 一律包成「微信来的指令 + 回发方式」再投，绝不裸塞原文。
+	text = wrap_prompt(text)
 	-- 零、sway 会话在跑（微信开着）：只写侧栏，不动屏幕。
 	if sway_alive() then
 		for _ = 1, 6 do
