@@ -26,6 +26,25 @@ i=0
 while [ ! -S "$WL" ] && [ "$i" -lt 40 ]; do sleep 0.5; i=$((i + 1)); done
 if [ ! -S "$WL" ]; then say "wayland socket 没出现（$WL），退出"; exit 0; fi
 
+# 等微信窗口进树再起 foot（2026-12-09 23:2x 修）：
+#   以前 foot 先 map → 当时它是唯一窗口，sway 给它整屏 2560x1440；
+#   微信随后进来平铺，foot 才被挤到右半 —— 用户看到的就是「全屏闪一下再变右栏」。
+#   顺序反过来就没有这一帧：微信先占左半，foot 后进默认贴右。
+SS=$(ls /run/user/1000/sway-ipc.* 2>/dev/null | head -1)
+if [ -n "$SS" ]; then
+	i=0
+	while [ "$i" -lt 60 ]; do
+		if SWAYSOCK="$SS" swaymsg -t get_tree 2>/dev/null | grep -q '"app_id": "wechat"'; then
+			say "微信窗口已进树（$(echo "$i" | awk '{printf "%.1fs", $1/2}')），再起 foot"
+			break
+		fi
+		sleep 0.5; i=$((i + 1))
+	done
+	[ "$i" -ge 60 ] && say "等微信窗口超时 30s，照样起 foot（不让侧栏缺席）"
+else
+	say "找不到 sway socket，直接起 foot"
+fi
+
 LITE=${LITE_BIN:-/root/.local/share/lite/tools/lite}
 SERVE_PORT=${LITE_SERVE_PORT:-8765}
 ARGS=${LITE_ARGS:-}
