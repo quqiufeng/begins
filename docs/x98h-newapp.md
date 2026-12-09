@@ -393,3 +393,208 @@ luajit /opt/desktop/deploy/cdp_do.lua https://example.com "document.title" 9223
 
 写爬虫别去加 `M.map` 按键、别往桌面 socket 里塞 JS：那是给遥控用的，翻不了页面 DOM。
 反过来，别指望 CDP 去改桌面格子——格子归 `appreg`（§2）。
+
+---
+
+### 10 驱动别人的 TUI：pty + luajit FFI（没有 CLI 接口时）
+
+顺手接一个第三方工具，最想的是「它有没有 `connect` / `status` 子命令」。很多没有——只有一张全屏
+菜单。这节是 `atlas-cli`（小白云 / digilink）踩出来的通用办法：**fork 一对 pty，读它的画帧、替它敲键**。
+代码在 `tools/atlas-probe.lua`（探针，96 行）和 `tools/atlas-connect.lua`（状态机，360 行），
+盒上 `/opt/atlas/`。别从零写，照抄。
+
+#### 10.1 先判定要不要 pty，别一上来就 pty
+
+```bash
+atlas-cli --help         # 有 connect/status 就到此为止，直接用
+echo | atlas-cli status  # 非 tty 也能答 = 有 CLI 面，同样不用 pty
+```
+
+`atlas-cli` 的真实接口面只有 `heartbeat / proxy-port / update / uninstall`（`unproxy`、`shell-init`
+也在）。**没有** `connect`、`status`、`nodes`——想看节点、想连代理，只能走 TUI。判据是
+「我要的那个动作有没有非交互入口」，不是「这软件讨厌」。
+⚠️ 顺手敲 `--help` 枚举子命令时**别跑 `uninstall`**：真的会删掉 `/usr/local/bin/atlas-cli` + `mihomo`。
+
+#### 10.2 最小 pty 骨架
+
+```lua
+local ffi = require("ffi")
+ffi.cdef [[
+typedef int pid_t; typedef long ssize_t; typedef unsigned long size_t;
+struct pollfd { int fd; short events; short revents; };
+struct winsize { unsigned short ws_row, ws_col, ws_xpixel, ws_ypixel; };
+int posix_openpt(int); int grantpt(int); int unlockpt(int); char *ptsname(int);
+int open(const char *, int, ...); int close(int); pid_t fork(void); pid_t setsid(void);
+int ioctl(int, unsigned long, ...); int dup2(int, int); int execvp(const char *, char *const[]);
+ssize_t read(int, void *, size_t); ssize_t write(int, const void *, size_t);
+int poll(struct pollfd *, unsigned long, int); pid_t waitpid(pid_t, int *, int);
+int setenv(const char *, const char *, int);
+]]
+
+local O_RDWR, O_NOCTTY = 0x2, 0x100
+local TIOCSCTTY, TIOCSWINSZ = 0x540E, 0x5414
+
+local mfd = ffi.C.posix_openpt(O_RDWR + O_NOCTTY)
+assert(mfd >= 0, "posix_openpt 失败")
+ffi.C.grantpt(mfd); ffi.C.unlockpt(mfd)
+local spath = ffi.string(ffi.C.ptsname(mfd))      -- /dev/pts/N（slave）
+
+local pid = ffi.C.fork()
+if pid == 0 then                                   -- 子进程：变成这终端的前台会话
+  ffi.C.setsid()
+  local sfd = ffi.C.open(spath, O_RDWR)
+  ffi.C.ioctl(sfd, TIOCSCTTY, 0)
+  local ws = ffi.new("struct winsize")
+  ws.ws_row, ws.ws_col = 40, 50
+  ffi.C.ioctl(sfd, TIOCSWINSZ, ws)                 -- 不给尺寸，TUI 会算崩/直接退
+  ffi.C.dup2(sfd, 0); ffi.C.dup2(sfd, 1); ffi.C.dup2(sfd, 2)
+  if sfd > 2 then ffi.C.close(sfd) end
+  ffi.C.close(mfd)
+  ffi.C.setenv("TERM", "xterm-256color", 1)        -- 不设，crossterm 降级成哑终端
+  local av = ffi.new("char *[4]")                  -- ⚠️ 4 不是 3，argv 必须以 NULL 结尾
+  av[0] = ffi.cast("char *", "/bin/sh")
+  av[1] = ffi.cast("char *", "-c")
+  av[2] = ffi.cast("char *", "exec atlas-cli")
+  av[3] = nil
+  ffi.C.execvp("/bin/sh", av)
+  os.exit(5)
+end
+```
+
+父进程只握着 `mfd`，两件事：**`read`=看它画了什么，`write`=替用户敲键**。`atlas-cli` 还要求
+stderr 是终端，pty 天然满足。
+
+#### 10.3 把屏幕当文本读，只认真实新帧
+
+```lua
+local ansi = "\27%[[%d;?]*%a"
+local strip = function(s) return (s:gsub(ansi, "")) end   -- 去色/去光标定位
+local buf, T0 = {}, os.time()
+
+local function pump(ms)                                    -- 收一轮，攒进 buf
+  local n = ffi.C.poll(pfd, 1, ms or 300)
+  while n > 0 do
+    local r = ffi.C.read(mfd, rbuf, 65536)
+    if r <= 0 then break end
+    buf[#buf + 1] = ffi.string(rbuf, r)
+    n = ffi.C.poll(pfd, 1, 0)
+  end
+  -- 子进程死了就重开（TUI 有些动作会自行退出再起），上限 3 次
+  local st = ffi.new("int[1]")
+  if ffi.C.waitpid(pid, st, 1) == pid then spawn() end
+end
+local function since() return strip(table.concat(buf)) end
+```
+
+**调试时不要截图、不要 OCR**：它输出的字符流就是全部信息。`--trace` 把每次新到的帧带时间戳
+打出来，`dump_fresh(tag)` 打新帧尾部——这两个就是「看屏幕」的窗口。
+
+别用 `tail(700)` 判状态：尾部会含主菜单残留，于是「以为还在主菜单」，在对话框里乱发 DOWN 死循环。
+记偏移，只看按键之后的**新**字节：
+
+```lua
+local mark = 0
+local function fresh() return since():sub(mark + 1) end
+local function bump()  mark = #since() end            -- 发键前/进下一屏后打点
+```
+
+#### 10.4 导航别数格数，认高亮名
+
+TUI 用 `>` 标光标行。取**最后一个** `>` 后面的文字当「当前项名」，再查一张名字→序号的表算方向：
+
+```lua
+local function highlight()
+  local name
+  for n in since():gmatch("[>]%s*([^\r\n]+)") do name = n end
+  return name and (name:gsub("%s+$", ""))
+end
+local MENU = { ["连接代理"]=1, ["节点列表"]=2, ["测速"]=3, ["IPv6 代理"]=4,
+               ["刷新订阅"]=5, ["退出登录"]=6, ["检查更新"]=7, ["退出"]=8 }
+```
+
+「按 3 下 DOWN」这种写法在菜单项增删、或某一发没生效时会全错位；**按名字算距离**才对得上。
+极限先验用 `tools/atlas-probe.lua`：`luajit probe.lua enter down down enter`，一次一键、每步打新增屏。
+摸清键序再固化成状态机。
+
+#### 10.5 三个坑（都在这份代码里踩过）
+
+| 现象 | 根因 | 修法 |
+|---|---|---|
+| 菜单甩到底、进程被杀 | 发完键**不等重绘**又发一遍，光标绕回「退出」 | `step()`：发键后等 `highlight()` **变了**才返回，没变重试，连 2 次不动就报错退 |
+| ENTER 时灵时不灵（crossterm 偶发丢键） | 同上，单发一帧内没回显 | `enter_ok(tries)`：发完看 `#since()` 有没有涨，没涨重发，最多 4 次 |
+| 死循环重启、`进程退出 code=5` | `execvp` 的 argv 少给 NULL（`char *[3]`） | `char *[4]`，末位 `nil` |
+
+还有一条**语义坑**：不能靠「屏幕上出现了某关键词」判断成功，得靠「**按键之后的新帧**里出现」。
+`wait_fresh(pat, secs)` 与 `dump_fresh(tag)` 成对用：先 `bump()` 打点，再操作，再在 `fresh()` 里找。
+
+#### 10.6 顺序是业务顺序，别抄我的，抄它的
+
+`atlas-cli` 的真实约束（试出来的，不是文档写的）：
+
+1. 必须先「刷新订阅」，否则「连接代理」报 `❌ 没有缓存的节点`；
+2. 「连接代理」→ TUN 询问答「是」→ 规则模式；
+3. **别选「自动选择（测速选最快）」**：实测全超时后回退到垃圾节点「官网：cooc.wiki」。
+   默认点名 `ATLAS_NODE=香港 A｜家宽`，在列表里搜关键词。
+
+状态机要留**可见的口子**：`--trace`、`--no-refresh`、`ATLAS_TUN=no`、`ATLAS_TCOLS/TROWS`，
+退出码分开（`0`=已连接 `1`=超时/失败 `2`=缺凭据 `3`=pty 失败），结果写一个短状态文件
+（`/root/.atlas-cli/atlas-state`）。这样「谁失败了」一眼看得出，而不是只有一张截图。
+
+#### 10.7 包成服务：oneshot + RemainAfterExit
+
+```ini
+# /etc/systemd/system/atlas.service（盒上现成）
+[Unit]
+After=network-online.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/luajit /opt/atlas/connect.lua --no-refresh
+ExecStop=/bin/sh -c 'pkill -f atlas-cli; pkill -f mihomo'
+[Install]
+WantedBy=multi-user.target
+```
+
+pty 只是「替人点完菜单」，点完它的**引擎**（mihomo）要独立活着，所以 `RemainAfterExit=yes`；
+`Type=simple` 会让 systemd 在前台 pty 退出时把它当失败的常驻进程。
+⚠️ luajit 在盒上是 `/usr/local/bin/luajit`，**不在** `/usr/bin`——写成 `luajit` 会 `status=203/EXEC`
+
+#### 10.8 验收（一条一条，别跳）
+
+```bash
+luajit /opt/atlas/login.lua --show      # ✅ 登录成功！ stage=3 status=ok（首次要跑，token 会过期）
+atlas start                             # 已连接：香港 A｜家宽   （实测 ~3.2s）
+atlas status                            # 端口 2080 / rule / TUN 开启 / 出口 38.150.15.55 (HK Tsuen Wan)
+atlas stop                              # mihomo=0  atlas-cli=0  atlas_tun 消失
+curl -x 127.0.0.1:2080 -o /dev/null -w '%{http_code}\n' https://www.google.com   # 204
+```
+
+`atlas` 是 `/usr/local/bin/atlas`（start/stop/restart/status/ip/log），读 `atlas-state`；
+它**不是**流程本身，流程在 `connect.lua` 里。改完 `connect.lua` 记得 `deploy-opt.sh` 推过去。
+
+#### 10.9 为什么不引 python / expect / tmux
+
+| 备选 | 为什么不 |
+|---|---|
+| `pexpect` / `pyte` | 盒上没装、也没 pip 源；加了就是新增依赖面 |
+| `expect` | 语法老、没法做「高亮名导航」「新帧判据」这类有状态的判断 |
+| `tmux send-keys` | 盒上没有 tmux；而且它是**另一个人**在敲，拿不到帧边界（`fresh()` 失效） |
+| `script -q -c` | 能拿到 pty 但没有 `poll` 粒度，只能整段读，判不了「这一键到底生效没」 |
+
+FFI 直调 libc 只有 20 行 `cdef`，且完全同步可控。**这是盒子上的既定风格**：能用 luajit+FFI 就不引新运行时。
+
+#### 10.10 和桌面那张卡的关系（别串）
+
+TUI 那层（pty）与桌面格子（§2）/ 遥控（§1）是**两条独立链路**，只在状态文件上会合：
+
+```
+atlas-connect.lua (pty)  ──写──▶  /root/.atlas-cli/atlas-state  ──读──▶  desktop/sample/atlas.lua
+        ▲                                                                      │ socket
+        └──────────────── /opt/atlas/connect.lua（被 atlas / atlas.service 调）◀┘
+```
+
+- 调试**桌面卡**：往 `/tmp/desktop-automation.sock` 发 JSON（`tools/desktopq.py`），完全不碰 luajit；
+- 调试**卡里的开关**：`app.` 那套 id 走 `/tmp/atlas-automation.sock`（`click atlas.toggle`）；
+- 调试**TUI 状态机**：`luajit connect.lua --trace`，看字符流。
+
+两个 socket 名字像，别混：`desktop-automation.sock` 是桌面的，`atlas-automation.sock` 是 app 的。
