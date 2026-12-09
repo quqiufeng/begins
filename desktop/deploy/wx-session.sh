@@ -6,8 +6,9 @@
 #      wayland-1 和单实例状态 —— 下一次启动就撞车，直接掉回扫码页；
 #   2) 没人做优雅退出：kill sway 正好掐在写 login/key_info.dat 的中间，会话没刷盘；
 #   3) 没有单实例锁，重复点「微信」会并发起第二个，第二个挤掉第一个。
-# 所以这里做四件事：单实例 → 清孤儿 → 登录态缺失才还原快照 → sway 死则 wechat 必死
-# → 干净退出之后再快照登录态。
+# 所以这里做三件事：单实例 → 登录态缺失才还原快照 → 干净退出之后再快照登录态。
+# 注意：本脚本**不杀任何进程**（旧版的"清孤儿"和"sway 死就杀 wechat"已删除）。
+# 那两段 kill 会让微信瞬时消失再由 wx-run.sh 拉起，用户看到的是"微信自己没了"。
 set -u
 HOME=${HOME:-/home/box}
 export HOME
@@ -22,15 +23,6 @@ LOCK=$XDG_RUNTIME_DIR/wechat-session.lock
 
 say() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*" >>"$LOG" 2>/dev/null; }
 
-kill_all() { # $1=信号 优雅优先
-	for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-		pgrep -x wechat >/dev/null 2>&1 || return 0
-		pkill "-$1" -x wechat 2>/dev/null
-		sleep 1
-	done
-	return 0
-}
-
 # --- 1) 单实例：第二个启动直接走人（不抢、不挤） ---
 exec 9>"$LOCK" 2>/dev/null || exit 0
 if ! flock -n 9; then
@@ -38,12 +30,10 @@ if ! flock -n 9; then
 	exit 0
 fi
 
-# --- 2) 清孤儿：上次 sway 崩掉留下的 wechat 必须先死 ---
-if pgrep -x wechat >/dev/null 2>&1; then
-	say "发现残留微信，优雅结束"
-	kill_all TERM
-	pgrep -x wechat >/dev/null 2>&1 && { say "不吃 TERM，KILL"; pkill -KILL -x wechat; sleep 1; }
-fi
+# --- 2) 清孤儿：已取消。这里不再杀 wechat ---
+# 旧版在这里 kill_all TERM，把「上一个会话的微信」和「用户正在看的微信」一起收掉：
+# 窗口从 sway 树里消失、进程被 EOF 带走，用户看到的就是"凭空黑屏"。
+# 现在一律不杀，残留实例由微信自己的单实例锁处理（第二个会自己退出登录态）。
 
 # --- 3) 登录态：缺失或被写坏才还原快照（存着好的就别动，免得覆盖新 token） ---
 # 被写坏的形态实测是 key_info.dat 被截到 ~180 字节 —— 强杀进程正好掐在写它中间，
@@ -87,23 +77,12 @@ wait $SWAY
 RC=$?
 say "sway 已退出 (rc=$RC)，收尾微信"
 
-# --- 5) sway 死了，微信不许活（这就是"看不见却还占着登录态"的根源） ---
-kill_all TERM
-if pgrep -x wechat >/dev/null 2>&1; then
-	say "微信残留，KILL"
-	pkill -KILL -x wechat 2>/dev/null
-	sleep 1
-fi
-# wechat.conf 里 `exec luajit wx-layout.lua` 会在 sway 死后留成孤儿，
-# 而且它还开着 /dev/dri/card0 —— 桌面之后就再也拿不到 DRM master，
-# 下次起会话只能看到 Permission denied。必须一起收掉。
-for _ in 1 2 3 4 5; do
-	pgrep -f "wx-layout[.]lua" >/dev/null 2>&1 || break
-	pkill -TERM -f "wx-layout[.]lua" 2>/dev/null
-	sleep 1
-done
-pgrep -f "wx-layout[.]lua" >/dev/null 2>&1 && pkill -KILL -f "wx-layout[.]lua" 2>/dev/null
-say "收尾完成 wechat=$(pgrep -c -x wechat) wxl=$(pgrep -cf "wx-layout[.]lua")"
+# --- 5) 收尾：不再杀任何进程 ---
+# 旧版在这里 kill_all TERM + pkill -KILL wechat + 追着 pkill wx-layout.lua。
+# 后果实测（19:46:39 / 19:35:12 两次）：微信被 TERM 掉（rc=143 signal=15），
+# wx-run.sh 当成"秒退"立刻重启，用户看到的是微信自己消失又自己回来。
+# 现在 sway 退出只打印现场，剩下的交给 wx-run.sh / 用户。
+say "sway 已退出，不做 kill；wechat=$(pgrep -c -x wechat) wxl=$(pgrep -cf "wx-layout[.]lua")"
 
 kill "$WATCH" 2>/dev/null
 # --- 6) 干净退出后再快照，下次被搞坏还能自愈 ---
