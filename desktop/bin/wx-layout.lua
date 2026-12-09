@@ -26,10 +26,10 @@
 --   登录页会停很久（等人扫码）。脚本退早了，扫码完主界面起来就没人把它全屏。
 --
 -- 用法：
---   wx-layout.lua                  正常跑，盯 300 秒
+--   wx-layout.lua                  正常跑，常驻（DEADLINE=0）
 --   wx-layout.lua --deadline 3     缩短观察窗口（自测用）
 --   wx-layout.lua --dry            只判定不下发（探针；不改窗口状态）
--- 环境变量：WX_LAYOUT_OUT（默认 HDMI-A-1）、WX_LAYOUT_DEADLINE（默认 300）、
+-- 环境变量：WX_LAYOUT_OUT（默认 HDMI-A-1）、WX_LAYOUT_DEADLINE（默认 0=常驻）、
 --           SWAYSOCK（不设则扫 /run/user/*/sway-ipc.*.sock）
 
 local ffi = require("ffi")
@@ -65,7 +65,7 @@ local SMALL_W, SMALL_H = 800, 600
 local MAIN_SPLIT = tonumber(os.getenv("WX_MAIN_SPLIT") or "") or 0.5
 
 -- 参数
-local DRY, DEADLINE = false, tonumber(os.getenv("WX_LAYOUT_DEADLINE") or "") or 300
+local DRY, DEADLINE = false, tonumber(os.getenv("WX_LAYOUT_DEADLINE") or "") or 0
 do
   local i = 1
   while arg and arg[i] do
@@ -304,13 +304,23 @@ end
 
 local fd = nil
 
+local last_err_at, last_err_msg = 0, nil
 local function connect_sway()
   local path = os.getenv("SWAYSOCK")
   if not path or path == "" then path = scan_sock() end
   if not path then return false end
   local err
   fd, err = sock_connect(path)
-  if not fd then io.stderr:write(err .. "\n") return false end
+  if not fd then
+    -- 限流：sway 死掉后 0.5s 一轮重连，实测刷出 2788 行同样的报错，
+    -- 把 /tmp/desktop-launch.log 冲得没法看。同样的错 10 秒最多一行。
+    local now = os.time()
+    if err ~= last_err_msg or now - last_err_at >= 10 then
+      io.stderr:write(err .. "\n")
+      last_err_at, last_err_msg = now, err
+    end
+    return false
+  end
   return true
 end
 
@@ -359,11 +369,11 @@ local function find(tree)
   return irect, hit, has_lite
 end
 
-local end_at = os.time() + DEADLINE
+local end_at = DEADLINE > 0 and (os.time() + DEADLINE) or 0
 local last = nil          -- 上一次成功达成的状态，只用来决定"要不要打这行日志"
 local next_send = 0       -- 命令节流：最多每 2 秒下一次，别像老版那样 0.5s 刷
 
-while os.time() < end_at do
+while DEADLINE <= 0 or os.time() < end_at do
   local tree = get_tree()
   local orect, con, has_lite = find(tree or {})
   local ow, oh = orect and orect.width, orect and orect.height
@@ -422,5 +432,5 @@ while os.time() < end_at do
   C.usleep(500000)   -- 0.5s 轮询（同老版 time.sleep(0.5)）
 end
 
-log("wx-layout exit (last=%s)", tostring(last))
+log("wx-layout exit (last=%s deadline=%d)", tostring(last), DEADLINE)
 if fd then C.close(fd) end
