@@ -20,6 +20,7 @@
 --   {"cmd":"state"}  {"cmd":"apps"}  {"cmd":"key","name":"RIGHT"}
 --   {"cmd":"focus","app":"reader"}   {"cmd":"learn","on":true}
 --   {"cmd":"reload"} {"cmd":"rescan"} {"cmd":"quit"}
+--   {"cmd":"pad","on":false}   # 手柄让给 SDL 游戏 / on:true 收回
 --
 -- 环境变量：DEVICES=名字子串(逗号分隔) EXCLUDE=Mouse,Touch GRAB=0
 --           DEDUP_MS=40 REPEAT_MS=220 FOCUS_TTL=800 DISPATCH=inproc|exec
@@ -33,6 +34,7 @@ local evdev = require("evdev")
 local sock = require("sock")
 local keynames = require("keynames")
 local proc = require("proc")
+local pad = require("pad")
 
 local function num(v, d)
 	local n = tonumber(v)
@@ -61,6 +63,11 @@ local CFG = {
 	home_app = "desktop",
 	-- C-1 = 遥控器上那个「⌂ 主页」键（实测报 KEY_1 + Ctrl，见 keys/reader.lua）
 	home_keys = { HOME = true, HOMEPAGE = true, ["C-1"] = true },
+	-- 手柄：把 EV_ABS/EV_KEY(jstk) 翻成动作名（见 pad.lua）。PAD=0 全系统不吃手柄。
+	-- 游戏自己要用 SDL 读手柄时，往控制口发 {"cmd":"pad","on":false} 把设备让出去，
+	-- 退出再 on。默认 true：不接游戏时手柄照样能操作桌面/阅读器/播放器。
+	pad = true,
+	pad_pass_ms = 80,     -- 手柄方向重放给外部合成器的最小间隔（摇杆会抖）
 	hold_ms = 700,        -- app.hold 里声明的键：按住超过这个毫秒数算长按
 	-- 主循环 select 的超时：长按判定只能在这一轮 select 返回后才做，
 	-- 所以超时必须远小于 hold_ms，否则按 0.9s 也要等满 1.0s 才触发、
@@ -90,6 +97,7 @@ if os.getenv("KEYBD_SOCK") then CFG.sock = os.getenv("KEYBD_SOCK") end
 if os.getenv("DISPATCH") then CFG.dispatch = os.getenv("DISPATCH") end
 if os.getenv("GRAB") then CFG.grab = os.getenv("GRAB") ~= "0" end
 if os.getenv("LEARN") then CFG.learn = os.getenv("LEARN") == "1" end
+if os.getenv("PAD") then CFG.pad = os.getenv("PAD") ~= "0" end
 if os.getenv("HOME_GLOBAL") then CFG.home_global = os.getenv("HOME_GLOBAL") ~= "0" end
 env_num("DEDUP_MS", "dedup_ms")
 env_num("REPEAT_MS", "repeat_ms")
@@ -247,7 +255,12 @@ end
 LUAJIT = LUAJIT or "luajit"
 
 local function run_action(app, action, key)
-	if CFG.dispatch == "exec" then
+	-- app.inproc=true：这个 app 的按键**不走 fork**，直接在 keybd 进程里调
+	-- M.run。全局 DISPATCH=exec 是给播放器/阅读器那批固定脚本兜底的，但游戏
+	-- 不行：连发 220ms 一次 fork，两条 fork 撞在一起时 act.lua 请求超时 →
+	-- 实测按三下左只走两格（press LEFT~ ... FAILED exec act.lua）。
+	-- 同进程调用顺手把 socket 的 1200ms 超时也用上，不再受 act.lua 的短超时。
+	if CFG.dispatch == "exec" and not app.inproc then
 		-- 真·外部进程：按键 → fork 一次 luajit -e 跑该 app 的固定脚本
 		-- keys/<app>.lua 存在就把它当唯一入口（它自己查固定键码表再调 app 自动化），
 		-- 没有才退回 act.lua <app> <action>（探索期的临时调法）。
@@ -361,6 +374,11 @@ local function passthru(t, c, v)
 		if v == 0 then HELD[c] = nil else HELD[c] = evdev.now_ms() end
 	end
 end
+
+-- 手柄动作名 → 键盘 code（重放给外部合成器用）。BACK/MENU 不重放：
+-- 一按手柄就把浏览器关掉不是用户想要的。
+local PADKEY = { LEFT = 105, RIGHT = 106, UP = 103, DOWN = 108, OK = 28 }
+local PADPASS = { at = 0 }
 
 local function vkbd_release_stale()
 	if not VKBD then return end
@@ -494,6 +512,8 @@ end
 
 -- —— 输入设备 ——
 local devs, open_by_path = {}, {}
+-- 手柄是否允许 keybd 抓：false = 让给外部 app（SDL 游戏用），见 ctl 的 cmd=pad
+local PAD_ON = true
 local MODS = { [29] = "C-", [97] = "C-", [42] = "S-", [54] = "S-",
 	[56] = "A-", [100] = "A-", [125] = "M-", [126] = "M-" }
 local mods = {}
@@ -511,19 +531,37 @@ local function scan_devices()
 	local seen = {}
 
 	for _, e in ipairs(chosen) do
-		seen[e.dev] = true
-		if not open_by_path[e.dev] then
+		-- 手柄被让出去时（游戏要 SDL 独占）连打开都不打开：keybd 一 grab，
+		-- SDL 照样能枚举到设备但一个事件都收不到，静默失效最难查。
+		if CFG.pad and pad.is_pad(e) and not PAD_ON then
+			if open_by_path[e.dev] then
+				evdev.close(open_by_path[e.dev].fd)
+				open_by_path[e.dev] = nil
+				for i = #devs, 1, -1 do
+					if devs[i].path == e.dev then table.remove(devs, i) end
+				end
+				log("让出手柄 %s (%s)", e.dev, e.name)
+			end
+		else
+			seen[e.dev] = true
+			if not open_by_path[e.dev] then
 			local fd, err = evdev.open(e.dev, { grab = CFG.grab })
 
 			if fd then
 				local d = { fd = fd, name = e.name, path = e.dev }
 
+				if CFG.pad and pad.is_pad(e) then
+					d.pad = pad.new(fd)
+					log("open %s (%s) 手柄 grab=%s", e.dev, e.name, tostring(CFG.grab))
+				else
+					log("open %s (%s) grab=%s", e.dev, e.name, tostring(CFG.grab))
+				end
 				devs[#devs + 1] = d
 				open_by_path[e.dev] = d
-				log("open %s (%s) grab=%s", e.dev, e.name, tostring(CFG.grab))
 			else
 				log("open %s 失败: %s", e.dev, tostring(err))
 			end
+		end
 		end
 	end
 	-- 拔掉的设备：read 会 -1，这里顺手清理
@@ -545,6 +583,27 @@ local function handle_ev(d, type, code, val, t)
 	-- 一次物理按键被两个接口各报一遍时（键盘 + Consumer Control）就直通两遍，
 	-- 浏览器/阅读器里表现为"按一下跳两格"，而 desktop 那一份被去重挡掉了。
 	local direct = (d.name ~= "ctl" and d.name ~= "cli")
+
+	-- 手柄：EV_ABS 是绝对状态（十字键 -1/0/1、摇杆 -32768..32767），
+	-- 直接派发会连发一串动作，所以先过 pad.lua 翻成按下/抬起边沿再走 press。
+	if d.pad then
+		local evs = pad.translate(d.pad, type, code, val)
+		local now2 = evdev.now_ms()
+
+		for _, e in ipairs(evs) do
+			local name, v = e[1], e[2]
+			local kc = PADKEY[name]
+
+			-- 外部合成器（浏览器/cage）自己吃 evdev，手柄被 keybd 抓着，
+			-- 不翻成方向键重放它就当没接手柄（页面里连滚动都不行）
+			if kc and direct and external_up() and now2 - PADPASS.at > CFG.pad_pass_ms then
+				PADPASS.at = now2
+				passthru(1, kc, v)
+			end
+			press(name, code, v, d.name, t)
+		end
+		return
+	end
 
 	if type ~= evdev.EV_KEY then
 		if direct then passthru(type, code, val) end
@@ -621,6 +680,16 @@ local function ctl_state(light)
 		dispatch = CFG.dispatch,
 		pid = tonumber((io.open("/proc/self/stat"):read("*a"):match("^(%d+)")) or 0),
 		keys = table.concat(ring, ","),
+		pad = CFG.pad,
+		padgrab = CFG.pad and PAD_ON or false,
+		pads = (function()
+			local n = 0
+
+			for _, d in ipairs(devs) do
+				if d.pad then n = n + 1 end
+			end
+			return n
+		end)(),
 		apps = list,
 	}
 end
@@ -692,6 +761,22 @@ local function ctl_handle(cfd)
 		if on == nil then on = true end
 		CFG.learn = on and true or false
 		resp = { ok = true, learn = CFG.learn }
+	elseif cmd == "pad" then
+		-- {"cmd":"pad","on":false} —— 游戏（SDL）要自己读手柄，把设备让出去；
+		-- 退出时 on:true 收回来。on 省略 = 只查询。
+		if msg.on ~= nil then
+			PAD_ON = msg.on and true or false
+			cache.at = 0
+			vkbd_clear()
+			scan_devices()
+			log("手柄设备 %s", PAD_ON and "收回（keybd 翻动作）" or "让出（外部 app 自己读）")
+		end
+		local n = 0
+
+		for _, d in ipairs(devs) do
+			if d.pad then n = n + 1 end
+		end
+		resp = { ok = true, pad = CFG.pad, on = PAD_ON, pads = n }
 	elseif cmd == "reload" then
 		load_apps()
 		cache.at = 0

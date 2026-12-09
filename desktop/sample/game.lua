@@ -17,6 +17,9 @@
 -- 真机上屏的两个已踩过的坑（都写进代码里了，别删）：
 --   1) 全屏必须 real_mode=true 做真 modeset（桌面 yield 时把 CRTC 的 fb 放掉了）
 --   2) KMSDRM 第一轮 present 不上屏，且不 PumpEvents 就永远等不到 vblank → 补画 2 轮
+--
+-- 手柄：SDL GameController 直读（util/sdlpad.lua），起手把设备从 keybd 手里
+-- 要过来、退出还回去；不接手柄时遥控按键照旧从自动化口进来，两条路都不缺席。
 package.path = "/opt/desktop/?.lua;" .. package.path
 
 local ffi = require("ffi")
@@ -34,6 +37,7 @@ local sdl = require("ffi.sdl2")
 local ttf = require("ffi.sdl2_ttf")
 local png = require("util.png")
 local automation = require("core.automation")
+local sdlpad = require("util.sdlpad")
 
 local SOCK = os.getenv("GAME_SOCK") or "/tmp/game-automation.sock"
 local HEADLESS = os.getenv("GAME_HEADLESS") == "1"
@@ -97,6 +101,28 @@ local function input(action)
 		else M.quitting = true end
 	end
 	return { ok = true, mode = W.mode }
+end
+
+-- 2b. 手柄：SDL GameController 直读（摇杆/十字键/扳机），和上面 input() 汇到一处。
+--     sdlpad 起手会往 keybd 控制口发 {"cmd":"pad","on":false} 把设备让出来，
+--     退出时 on:true 收回 —— 不然桌面/阅读器的遥控跟着一起哑。
+--     没手柄 / keybd 不在跑都只是 0，不报错。
+local HELD = {}
+local function pad_pump()
+	local now = sdlpad.held()
+
+	for act in pairs(now) do
+		if not HELD[act] then
+			HELD[act] = true
+			-- 扳机/摇杆按键是"点一下"，直接翻成语义动作
+			input(({ ltrig = "l", rtrig = "r", x = "x", y = "y",
+				select = "select", start = "start" })[act] or act)
+		end
+	end
+	for act in pairs(HELD) do
+		if not now[act] then HELD[act] = nil end
+	end
+	sdlpad.rescan()       -- 热插拔：没打开时顺手再看一眼
 end
 
 -- ── 3. 帧：固定步长推进，与渲染完全解耦（无头也能跑） ────────────────────
@@ -231,6 +257,9 @@ local function main()
 		return p and 0 or 4
 	end
 
+	-- 手柄（可选）：排在 automation 之前，起手先把设备从 keybd 手里要过来
+	local pads = sdlpad.open()
+
 	local auto, aerr = automation.start(SOCK, {
 		actions = function()
 			return { "game.start", "game.pause", "game.reset", "game.quit", "nav.back" }
@@ -241,6 +270,7 @@ local function main()
 			if ren and sdl.lib.SDL_GetRendererInfo(ren, info) == 0 then name = ffi.string(info.name) end
 			local s = snapshot()
 			s.w, s.h, s.renderer = M.w, M.h, name
+			s.pad = sdlpad.count > 0 and sdlpad.name or nil
 			return s
 		end,
 		caps = {
@@ -280,6 +310,7 @@ local function main()
 	local frames, last, acc = 0, sdl.ticks(), 0
 	while not M.quitting do
 		sdl.lib.SDL_PumpEvents()          -- 不 pump 就等不到 vblank（见文件头坑 2）
+		if sdlpad.count > 0 or frames % 60 == 0 then pad_pump() end
 		auto:poll()
 		local now = sdl.ticks()
 		acc = acc + (now - last) / 1000
@@ -292,6 +323,7 @@ local function main()
 		sdl.delay(16)
 	end
 	auto:close()
+	sdlpad.close()
 	sdl.destroy(ren, win)
 	ttf.quit()
 	sdl.quit()
