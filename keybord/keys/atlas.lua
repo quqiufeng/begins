@@ -1,4 +1,4 @@
--- keys/atlas.lua — 【第二步·固定脚本】遥控 → 梯子状态卡
+-- keys/atlas.lua — 【第二步·固定脚本】遥控 → 小白云状态卡
 --
 -- 键码唯一真源；动作名对齐 apps/atlas.lua 的 run()：toggle / refresh / quit。
 -- 看表：luajit -e 'dofile("/opt/keybord/keys/atlas.lua")' --list
@@ -12,5 +12,5 @@ return dofile(ROOT .. "/keys/base.lua").define("atlas", {
 	{ "BACK",     158, nil, "quit" },    -- KEY_BACK
 }, {
 	order = 23,
-	desc = "梯子状态卡（/tmp/atlas-automation.sock）",
+	desc = "小白云状态卡（/tmp/atlas-automation.sock）",
 })
