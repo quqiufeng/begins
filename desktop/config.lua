@@ -92,6 +92,14 @@ M.nas.start = M.nas.enabled and ("dav:" .. M.nas.base) or nil
 M.home_dir = "home:"
 M.home_label = env("DESKTOP_HOME_LABEL", "桌面")
 
+-- 首页只摊一行：放不下的 app 收进「更多」，点开进这个虚拟页（全部应用）。
+-- home_cols 由 ui/grid:layout 按窗口宽度/字号回写（这一屏够放几格），
+-- 所以不做硬编码列数：2560 大屏放 10 格、768p 小屏放 5 格，「更多」永远在最右。
+M.apps_dir = "apps:"
+M.apps_label = env("DESKTOP_APPS_LABEL", "全部应用")
+M.more_label = env("DESKTOP_MORE_LABEL", "更多")
+M.home_cols = tonumber(env("DESKTOP_HOME_COLS", "") or "") or 9
+
 M.start_dir = env("DESKTOP_START", M.home_dir)
 
 -- 侧栏/根：NAS 永远排第一，本地只留 home 和真正的外接点

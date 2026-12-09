@@ -166,8 +166,14 @@ function M:draw_top(ren, fs, W, sdl)
 	end
 
 	local show_center = cx > path_x and center_right < W - t.padding - cntw - 12
-	-- 首页的虚拟路径（home:）不是给人看的，显示成「应用」
-	local shown_dir = fs.is_home and fs.is_home(self.cfg, fs.dir) and "应用" or fs.dir
+	-- 虚拟路径不是给人看的：home: →「应用」，apps: →「全部应用」
+	local shown_dir = fs.dir
+
+	if fs.is_home and fs.is_home(self.cfg, fs.dir) then
+		shown_dir = "应用"
+	elseif fs.is_apps and fs.is_apps(self.cfg, fs.dir) then
+		shown_dir = self.cfg.apps_label or "全部应用"
+	end
 	local show_path = path_x + self.ttf.width(self.font, shown_dir, t.font_small) + 12 <
 		(show_center and cx or (W - t.padding - cntw - 12))
 

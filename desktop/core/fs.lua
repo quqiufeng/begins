@@ -47,6 +47,12 @@ function M.is_home(cfg, path)
 	return path ~= nil and path == (cfg and cfg.home_dir or "home:")
 end
 
+-- 虚拟「全部应用」页（首页最后一格「更多」点进来的地方）。和 home: 一样不读盘，
+-- 区别只在于它不截断：首页只摊一行，这里把所有 app 连同 U 盘全摊开。
+function M.is_apps(cfg, path)
+	return path ~= nil and path == (cfg and cfg.apps_dir or "apps:")
+end
+
 -- ---------- 读目录 ----------
 -- 优先 lfs（装了就用），否则 FFI readdir。两条路返回同样的 {name=,dir=} 列表。
 
@@ -220,6 +226,7 @@ function M:display_name()
 	local cfg = self.cfg
 
 	if M.is_home(cfg, self.dir) then return cfg.home_label or "桌面" end
+	if M.is_apps(cfg, self.dir) then return cfg.apps_label or "全部应用" end
 	-- 标题栏：NAS 根显示 "NAS"，子目录显示目录名（远端路径太长了）
 	if dav.is_dav(self.dir) then
 		local remote = dav.remote(self.dir):gsub("/+$", "")
@@ -235,7 +242,11 @@ end
 -- 首页的虚拟条目：没有真实路径（path 用 app:// 只给缩略图缓存当 key），
 -- size/mtime 一律 0，小字走 meta。goto 型（NAS/本机）点开是切目录，
 -- cmd 型（浏览器/微信）点开是起外部进程。
-local function app_items(cfg)
+--
+-- limit：只摊一行（首页）。超过一行时末位换成「更多」，点开进 apps: 全摊开。
+-- 数由 ui/grid:layout 回写（列数跟窗口宽度/字号走），所以 home_cols 是「当前
+-- 这一屏够放几格」，不是硬编码的 9 —— 768p 小屏和大屏都能刚好一个。
+local function app_items(cfg, limit)
 	local out = {}
 
 	local used = {}
@@ -293,6 +304,19 @@ local function app_items(cfg)
 	for _, a in ipairs(apps) do
 		if a.last then push(a) end
 	end
+	-- 只摊一行：放不下就把末位让给「更多」。判定用 limit（= 当前屏的列数），
+	-- 首页最后一格永远是「更多」，用户不用学「下一页」这种指令。
+	limit = tonumber(limit) or 0
+	if limit > 0 and #out > limit then
+		for i = #out, limit, -1 do out[i] = nil end
+		out[limit] = {
+			name = (cfg and cfg.more_label) or "更多",
+			path = "app://more/all", dir = false, kind = "more", ext = "",
+			size = 0, mtime = 0, app = true, icon = "more", meta = "全部应用",
+			-- goto 型：launcher 看到就直接切目录，不起进程
+			goto = (cfg and cfg.apps_dir) or "apps:",
+		}
+	end
 	return out
 end
 
@@ -305,6 +329,19 @@ function M:scan(dir, keep)
 	if dav.is_dav(dir) then dir = dav.norm(dir) end
 	-- 首页不读盘：只有 app 图标，别人（NAS/本机）在图标后面
 	if M.is_home(self.cfg, dir) then
+		local prev = keep
+		-- 首页只摊一行：limit = 当前屏列数（grid:layout 回写），超出就出「更多」
+		self.dir, self.items = dir, app_items(self.cfg, self.cfg.home_cols)
+		self.scanned, self.err, self.sel = os.time(), nil, 1
+		if prev then
+			for i, it in ipairs(self.items) do
+				if it.name == prev then self.sel = i; break end
+			end
+		end
+		return true
+	end
+	-- 全部应用页：同样不读盘，但不截断（「更多」点进来的就是这一页）
+	if M.is_apps(self.cfg, dir) then
 		local prev = keep
 		self.dir, self.items = dir, app_items(self.cfg)
 		self.scanned, self.err, self.sel = os.time(), nil, 1
@@ -413,6 +450,13 @@ function M:up()
 	local cfg = self.cfg
 
 	if M.is_home(cfg, self.dir) then return nil, "at home" end
+	-- 全部应用页：返回键直接回首页（不再往下掉进真实目录）
+	if M.is_apps(cfg, self.dir) then
+		local ok, err = self:scan(cfg.home_dir)
+
+		if not ok then return nil, err end
+		return cfg.home_dir
+	end
 	-- 任何一个「根」（NAS 共享根、本机 home）往上都回首页，别再爬到 / 或共享列表
 	for _, r in ipairs(cfg.roots or {}) do
 		if r.path == self.dir then
