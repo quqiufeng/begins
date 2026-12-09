@@ -460,7 +460,7 @@ local function capture(path)
 	local W, H = win.W, win.H
 	local buf = ffi.new("uint8_t[?]", W * H * 4)
 
-	if sdl.lib.SDL_RenderReadPixels(win.ren, nil, sdl.PIXELFORMAT_ARGB8888, buf, W * 4) ~= 0 then
+	if sdl.lib.SDL_RenderReadPixels(win.ren, nil, sdl.PIXELFORMAT_ABGR8888, buf, W * 4) ~= 0 then
 		return nil, "readpixels: " .. tostring(sdl.err())
 	end
 	local ok, err = png.save(path, W, H, buf, W * 4)
