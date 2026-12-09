@@ -51,8 +51,9 @@ heal_login() {
 	cur=0; ref=0
 	[ -s "$KEY2" ] && cur=$(stat -c %s "$KEY2" 2>/dev/null || echo 0)
 	[ -s "$SNAPKEY2" ] && ref=$(stat -c %s "$SNAPKEY2" 2>/dev/null || echo 0)
-	# ref -gt 180：快照是 180 字节的坏文件时不能拿来还原，否则等于拿坏的换坏的
-	if [ "$ref" -gt 180 ] && [ "$cur" -lt "$ref" ]; then
+	# 正常 key_info.dat 实测 180 字节（完整 protobuf，非坏文件）；坏文件是截断的、更小。
+	# 所以判据是「快照足够大(>64) 且当前比快照小」，不能再写死 >180（那会让正常快照永不还原）。
+	if [ "$ref" -gt 64 ] && [ "$cur" -lt "$ref" ]; then
 		say "登录态过小($cur < 快照 $ref)，重启前按快照还原"
 		mkdir -p "$HOME/.xwechat/login"
 		cp -a "$SNAP2/login/." "$HOME/.xwechat/login/" 2>/dev/null

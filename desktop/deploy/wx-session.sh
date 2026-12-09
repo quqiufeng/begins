@@ -61,8 +61,10 @@ fi
 
 # --- 3b) 运行期守望：登录成功后 key_info.dat 会长大，随时把最大的那份存成快照 ---
 # 这样即使下一次被强杀写坏，也有干净的一份可以还原。
-# 守卫：坏文件固定 ~180 字节，绝不把 ≤180 存成快照（否则等于把坏的当基线，永远自愈不了）。
-MINKEY=200
+# 守卫：坏文件是「被截断」的，只会比好文件小；正常 key_info.dat 实测就是 180 字节
+# （完整 protobuf：0a a8 01 = field1 len=168，3+168=171 ≤ 180，两份 md5 一致）。
+# 所以判据不能硬编码"大于 180 才对"，只能：不缩水、且不是空/近空。MINKEY 只挡 0 和截断残渣。
+MINKEY=64
 ( while :; do
 	sleep 15
 	pgrep -x wechat >/dev/null 2>&1 || break
@@ -70,7 +72,7 @@ MINKEY=200
 	c=$(stat -c %s "$KEY" 2>/dev/null || echo 0)
 	r=0
 	[ -s "$SNAPKEY" ] && r=$(stat -c %s "$SNAPKEY" 2>/dev/null || echo 0)
-	if [ "$c" -gt "$MINKEY" ] && [ "$c" -gt "$r" ]; then
+	if [ "$c" -ge "$MINKEY" ] && [ "$c" -gt "$r" ]; then
 		mkdir -p "$SNAP/login/quqiufeng272097579"
 		cp -a "$KEY" "$SNAPKEY" 2>/dev/null && printf '%s 快照 %s 字节\n' "$(date +%H:%M:%S)" "$c" >>"$LOG"
 	fi
@@ -108,13 +110,16 @@ kill "$WATCH" 2>/dev/null
 # 守卫同上：被强杀后 KEY 可能已被截成 ~180 字节，这种不许覆盖好快照。
 if [ -s "$KEY" ]; then
 	k=$(stat -c %s "$KEY" 2>/dev/null || echo 0)
-	if [ "$k" -gt "$MINKEY" ]; then
+	r=0
+	[ -s "$SNAPKEY" ] && r=$(stat -c %s "$SNAPKEY" 2>/dev/null || echo 0)
+	# 不小于基线才覆盖：被强杀截小（180 → 几十字节）时绝不拿小的盖掉好的
+	if [ "$k" -ge "$MINKEY" ] && [ "$k" -ge "$r" ]; then
 		mkdir -p "$SNAP"
 		cp -a "$HOME/.xwechat/login" "$SNAP/" 2>/dev/null
 		cp -a "$HOME/.xwechat/config" "$SNAP/" 2>/dev/null
 		say "已快照登录态 ($k 字节)"
 	else
-		say "退出时登录态仅 $k 字节，跳过快照（不覆盖好基线）"
+		say "退出时登录态 $k 字节 < 基线 $r 或过小，跳过快照（不覆盖好基线）"
 	fi
 fi
 say "会话结束"
