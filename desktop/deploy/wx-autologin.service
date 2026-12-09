@@ -1,0 +1,14 @@
+[Unit]
+Description=WeChat auto-login (click the green Log In button when stuck on login page)
+After=desktop.service
+PartOf=desktop.service
+
+[Service]
+Type=simple
+ExecStart=/opt/desktop/bin/wx-autologin.sh
+Restart=always
+RestartSec=3
+StartLimitIntervalSec=0
+
+[Install]
+WantedBy=multi-user.target
