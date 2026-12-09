@@ -724,6 +724,11 @@ local function stats(buf, W, H, base, rect)
 
   local n = TW * TH
   local white, green, dark, gn, gx, gy = 0, 0, 0, 0, 0, 0
+  -- 绿像素的包围盒。green_xy 是**算术平均**，散落在整屏的绿点（在线绿点、
+  -- 未读圆点、绿头像）平均出来的点没有任何意义，2026-12-09 23:44 就是拿
+  -- 这个平均值点到 (638,824) 把登录好的微信点出「退出登录」。
+  -- 真正的登录按钮是一块**聚在一起**的矩形，散点包围盒会铺满整屏。
+  local gx0, gx1, gy0, gy1 = nil, nil, nil, nil
 
   local bw, bh = 80, 80
   local bx0 = math.floor((TW - bw) / 2)
@@ -747,6 +752,10 @@ local function stats(buf, W, H, base, rect)
         gx = gx + tx
         gy = gy + ty
         gn = gn + 1
+        if not gx0 or tx < gx0 then gx0 = tx end
+        if not gx1 or tx > gx1 then gx1 = tx end
+        if not gy0 or ty < gy0 then gy0 = ty end
+        if not gy1 or ty > gy1 then gy1 = ty end
       end
       if r < 60 and g < 60 and b < 60 then dark = dark + 1 end
 
@@ -772,6 +781,7 @@ local function stats(buf, W, H, base, rect)
     cw = cw, ch = ch,                                -- 裁框尺寸 = 微信窗口尺寸
     green_n = gn,
     green_xy = gn > 0 and { round(gx / gn, 1), round(gy / gn, 1) } or nil,
+    green_bb = gx0 and { gx0, gy0, gx1, gy1 } or nil,
   }
 end
 
@@ -788,14 +798,30 @@ end
 -- 以为已登录，既不点也不报错，人就一直等。主界面由 wx-layout fullscreen，
 -- 裁框高度顶满屏幕；登录页 280x380。用尺寸分流，像素只用于分辨登录/扫码。
 local function classify(f, H)
-  if f.green > T_GREEN then return "LOGIN" end
+  -- 只能「绿 + 不白 + 小窗 + 聚团」才算登录页。2026-12-09 23:44 事故：已登录的主界面
+  -- 也有绿色像素（在线绿点/未读圆点/绿头像），green=0.0036 刚过 T_GREEN 0.0025，
+  -- 而 white 是 0.992 —— 登录页实测 white 只有 0.380。判成 LOGIN 后脚本按
+  -- green_xy 去点，落在左下角头像区，**把已经登录好的微信点出「退出登录」**。
+  -- 四道闸，少一条都可能把主界面当登录页去点：
+  --   green   有绿色像素（按钮）
+  --   white   不够白 —— 登录页 near-white 只有 ~0.38，主界面 0.72~0.99
+  --   small   窗口是登录卡片（280x380），主界面由 wx-layout fullscreen 高度顶满
+  --   cluster 绿像素挤在一小块 —— 散点平均出来的坐标不能点
+  local small = (H and f.ch and f.ch < H * 0.6) and true or false
+  local cluster = false
+  if f.green_bb then
+    local x0, y0, x1, y1 = f.green_bb[1], f.green_bb[2], f.green_bb[3], f.green_bb[4]
+    cluster = ((x1 - x0) < TW * 0.45) and ((y1 - y0) < TH * 0.55)
+  end
+  if f.green > T_GREEN and f.white < 0.85 and small and cluster then return "LOGIN" end
   if f.c_black > T_QR and f.trans > 400 then return "QR" end
   if f.trans > 300 or f.c_black > 0.10 then return "QR" end
   -- 小窗里只有"看得见绿按钮"才算登录页：过渡帧/别的弹窗可能既无绿色也无二维码，
   -- 那条要判 WAIT 继续等，不能塞进 LOGIN（LOGIN 分支要去点 green_xy，
   -- 2026-12-09 17:25 就是 nil 下标崩在 click_login）。
   if H and f.ch and f.ch < H * 0.6 then
-    if (f.green_n or 0) > 0 then return "LOGIN" end
+    -- 小窗也照样要聚团：过渡帧里零散绿像素平均出来的坐标同样不能点。
+    if (f.green_n or 0) > 0 and cluster then return "LOGIN" end
     return "WAIT"
   end
   if f.white > 0.5 and f.trans < 100 and f.c_black < 0.05 then return "MAIN" end
