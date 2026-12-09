@@ -339,6 +339,29 @@ function rescan()
 	dirty = true
 end
 
+local APPS_VERB = { hide = true, show = true, toggle = true }
+
+-- 图标注册表的写操作：hide / show / toggle 一格。
+-- call 和 click 两条路都走这里，免得两处各写一套（隐藏后不重扫首页、
+-- 或名字拼错也回 ok 这种毛病只会在其中一处出现）。
+local function apps_verb(verb, name)
+	local reg = cfg.appreg
+
+	name = tostring(name or "")
+	if name == "" then return { ok = false, error = "缺 name" } end
+
+	local ok, err
+
+	if verb == "hide" then ok, err = reg.hide(name)
+	elseif verb == "show" then ok, err = reg.show(name)
+	else ok, err = reg.toggle(name) end
+
+	if not ok then return { ok = false, error = err } end
+	rescan()
+	return { ok = true, name = name, visible = not reg.is_hidden(name),
+		hidden = reg.hidden_names(), state = fs:state() }
+end
+
 -- 遥控键名 → 动作。返回 true 表示已消费
 local function on_key(name)
 	name = tostring(name or ""):upper()
@@ -451,7 +474,11 @@ local CAPS = {
 		ping = true, list = true, state = true, brief = true, digest = true,
 		click = true, key = true, call = true,
 	},
-	click = { "^nav%.[a-z]+$", "^select%.", "^open%.", "^view%.yield$", "^view%.restore$" },
+	click = {
+		"^nav%.[a-z]+$", "^select%.", "^open%.", "^view%.yield$", "^view%.restore$",
+		-- 一句话收起/放出某格：click "app.hide.音乐"
+		"^app%.hide%.", "^app%.show%.", "^app%.toggle%.",
+	},
 	keys = {
 		LEFT = true, RIGHT = true, UP = true, DOWN = true,
 		PAGEUP = true, PAGEDOWN = true, HOME = true, END = true,
@@ -465,6 +492,8 @@ local CAPS = {
 	calls = {
 		"^app%.capture$", "^app%.goto$", "^app%.rescan$", "^app%.size$",
 		"^app%.key$", "^app%.yield$", "^app%.restore$",
+		-- 图标注册表：谁在架上、谁被藏了、藏/显示（注册式，见 core/appreg.lua）
+		"^app%.apps$", "^app%.hide$", "^app%.show$", "^app%.toggle$",
 		"^reader%.[%w_.]+$", "^player%.[%w_.]+$",
 	},
 }
@@ -672,6 +701,13 @@ local function on_click(id)
 		end
 		return { ok = false, error = "没有 " .. name }
 	end
+	-- app.hide.<名字> / app.show.<名字> / app.toggle.<名字>：把 call 的四个参数
+	-- 压成一句 click，遥控/脚本/agent 都能直接发（名字里带点也不怕，贪婪匹配）
+	-- 注意：Lua pattern 没有 "|" 交替，(hide|show|toggle) 永远不匹配。
+	-- 先抓一个纯字母动词，再查表。
+	local verb, who = id:match("^app%.(%a+)%.(.+)$")
+
+	if verb and APPS_VERB[verb] then return apps_verb(verb, who) end
 	local fn = action_map()[id]
 
 	if fn then
@@ -789,6 +825,16 @@ auto = automation.start(cfg.sock, {
 			return { ok = true, state = fs:state() }
 		elseif fn == "app.size" then
 			return { ok = true, w = win.W, h = win.H, cols = g.cols, rows = g.rows }
+		elseif fn == "app.apps" then
+			-- 注册表全貌（含已隐藏项）。agent 想知道"能不能点某格"先问这个，
+			-- 不用截屏猜；隐藏项也在列表里，visible=false。
+			local st = cfg.appreg.state()
+
+			st.ok = true
+			return st
+		elseif fn == "app.hide" or fn == "app.show" or fn == "app.toggle" then
+			-- 隐藏/显示一格（名字没注册过会明确报错，不静默成功）
+			return apps_verb(fn:match("%.(%w+)$"), args.name)
 		elseif fn == "app.quit" then
 			running = false
 			return { ok = true }
