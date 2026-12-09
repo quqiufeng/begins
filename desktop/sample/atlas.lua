@@ -1,4 +1,4 @@
--- atlas.lua — 梯子（digilink / mihomo）状态卡 + 开关（直出全屏）
+-- atlas.lua — 小白云（digilink / mihomo）状态卡 + 开关（直出全屏）
 --
 -- 五层接入（照 /root/AGENTS-newapp.md）：
 --   keybd   /opt/keybord/apps/atlas.lua（OK 开关 / 1 刷新 / BACK 退出）
@@ -172,7 +172,7 @@ local function draw()
 	sdl.clear(ren, C.bg)
 
 	-- 顶栏
-	text("梯子 · digilink", mid, pad, math.floor(H * 0.09), C.text)
+	text("小白云 · digilink", mid, pad, math.floor(H * 0.09), C.text)
 	sdl.fill(ren, pad, math.floor(H * 0.09) + mid + 10, W - pad * 2, 2, C.line)
 
 	-- 状态灯 + 大字

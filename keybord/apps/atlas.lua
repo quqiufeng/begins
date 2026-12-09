@@ -1,4 +1,4 @@
--- apps/atlas.lua — 梯子状态卡（/opt/atlas，SDl 直出）
+-- apps/atlas.lua — 小白云状态卡（/opt/atlas，SDl 直出）
 --
 -- 契约见 keybord/AGENTS 与 /root/AGENTS-newapp.md §1。
 -- app 自己挂 /tmp/atlas-automation.sock（ping/list/state/click/key/call），
@@ -12,7 +12,7 @@ local proc = require("proc")
 
 local M = {
 	name = "atlas",
-	desc = "梯子状态卡（/tmp/atlas-automation.sock）",
+	desc = "小白云状态卡（/tmp/atlas-automation.sock）",
 	order = 23,
 }
 
