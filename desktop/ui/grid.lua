@@ -47,6 +47,9 @@ function M:layout(W, H)
 	-- 上限 10 列：2560 宽的大屏首页 9 个应用 + 以后多一个也能一行放下
 	cols = max(3, min(10, cols))
 	self.cols = cols
+	-- 回写「这一屏一行能放几格」：首页只摊一行，core/fs.lua 按它决定在哪里
+	-- 换成「更多」（cfg.home_cols 是数据源，别在这里另算一遍列数）
+	if self.cfg then self.cfg.home_cols = cols end
 	self.cell_w = floor((self.aw - t.gap * (cols - 1)) / cols)
 	-- 卡片高度：图标区占 52%，下面要放两行文件名 + 右下角小字；
 	-- 下限跟着字号走（三行字 + 图标余量），大屏放大字号时卡片跟着长高，

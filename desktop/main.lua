@@ -172,10 +172,19 @@ local need_scan = true
 -- local 赋值，写成 "local function toast" 会让 on_change 里的 toast 变成全局 nil
 toast = function(msg, sec, color) bar:toast(msg, sec, color); dirty = true end
 
+local last_cols
+
 local function layout()
 	if not win.ren then return end
 	g:layout(win.W, win.H)
 	sem.info = { theme = theme.name, cols = g.cols, rows = g.rows }
+	-- 列数变了（首次布局 / 换分辨率）→ 首页那一行「能放几格」也变了，
+	-- 必须重扫：app_items 是按 cfg.home_cols 截断并贴「更多」的，
+	-- 不重扫就会停在上一屏列数算出来的旧截断上（9 格 vs 10 格差一格）。
+	if g.cols ~= last_cols then
+		last_cols = g.cols
+		if fs.dir == cfg.home_dir or FS.is_apps(cfg, fs.dir) then need_scan = true end
+	end
 	dirty = true
 end
 
