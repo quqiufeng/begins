@@ -44,6 +44,7 @@
 |---|---|
 | 盒子作战手册（socket/截屏/坑） | `docs/x98h-AGENTS.md`（247 行 / 17.4KB，注入上限 `LITE_INSTRUCTIONS_CHARS=20000`，**刚好整份装下**，再加就可能被切） |
 | 盒上新增一个 app（遥控/书架/socket/HTTP/部署五层） | `docs/x98h-newapp.md`（盒上 `/root/AGENTS-newapp.md`；**故意拆出** AGENTS.md，否则被 20000 截掉） |
+| 浏览器自动化的调试口（CDP：爬虫/网页自动化测试/抓图抓请求） | `docs/x98h-newapp.md` **§9** |
 | lite 自身怎么改 | `~/.local/share/lite/AGENTS.md` |
 | 内核 7.2.12 从零编/装/回滚 | `x98h.md` §9（9.0 源码从 NAS、9.3 config、9.5 编译、9.6 安装、9.8 回滚） |
 | arm64 缺件/部署/装包 | `arm64fix.md` |

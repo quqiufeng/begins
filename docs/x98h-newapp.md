@@ -248,6 +248,10 @@ sleep 2; curl -s localhost:8080/api/box | head -c 300
 | 手势/键能到但动作错 | `keys/<name>.lua` 的键码表覆盖了 `M.map`（keys 优先级更高），改 keys 不改 app |
 | 重启后消失 | 没进 `MANIFEST` / 没 `enable` unit → 只在当前会话现推的那份 |
 | 直出 app 起来了、进程在、`driver=KMSDRM`、CRTC 上也是它的 fb，但屏全黑 | ①主循环里没有 `SDL_PumpEvents()` → KMSDRM 的页翻永远不推进，画的那帧到不了扫描输出；②全屏用了 `FULLSCREEN_DESKTOP`（不 modeset）而桌面 yield 后没留下可用 CRTC 状态 → 必须 `real_mode=true`，且请求尺寸取 `SDL_GetCurrentDisplayMode(0)`；③**静态画面只 `draw()` 一次 / 只补两帧就停手**——前几帧的 present 可能落在还没接上扫描输出的窗口里，停手就永远停在空白帧。**主循环每帧都画**（`game.lua` 这么活下来的；静态页多画几个 quad 代价可忽略） |
+| `connect 127.0.0.1:9222 失败` | 浏览器 app 没开或在退出中——CDP 口是 chromium 进程自己开的，**不是常驻服务**，没有浏览器就没有 9222 |
+| `/json/list` 里净是 `browser_ui` | 遍历 target 漏了 `if t.type == "page"`（kiosk 下还有 Omnibox Popup 等 target），见 §9.1 |
+| `@shot` 跑成功了但你要的文件没生成 | `cdp_do.lua` 第 3 位是**端口**、第 4 位才是输出文件；写成 `- @shot /tmp/x.png` 会静默落到 `/tmp/shot.png`，见 §9.2 |
+| 开发机直连盒子 9222 连不上 | 它只 `listen 127.0.0.1`（故意）；远程走 `ssh -L 9222:127.0.0.1:9222`，别把它挂进 bridge |
 | 抓图判"全黑"但其实有字 | 判据别只看 PNG 头部：`clear` 成黑底后顶部几十行本来全是 0。要整帧统计（`raw[::3]` 的 nonzero / distinct / max），文字色会作为 `max` 露出来 |
 
 ### 8 可抄的骨架（都在仓库 `desktop/sample/`，整链验收过）
@@ -260,3 +264,132 @@ sleep 2; curl -s localhost:8080/api/box | head -c 300
 
 三个都自带离屏自检（`*_ONCE=/tmp/x.png SDL_VIDEODRIVER=dummy`），不需要屏也能验「我画出来了」。
 俄罗斯方块的 keybd 转发层 `keybord/apps/tetris.lua` 是 `M.inproc + M.repeatable` 的现场样子。
+
+### 9 浏览器的调试口：CDP（爬虫 / 自动化 / 回归测试的底座）
+
+浏览器 app 是 `cage → chromium --kiosk`，启动行里已经带了
+`--remote-debugging-port=9222`（`desktop/config.lua:394`，只 `listen 127.0.0.1`）。
+有这个口，盒子上的浏览器就能被**程序**驱动：读页面、点按钮、抓截图、抓网络请求、跑爬虫、给网站做回归测试。
+
+**别把它挂到 bridge / openresty 上**：CDP 等于「任意 JS 执行 + 读全部 cookie」，只留 127.0.0.1，远程走 ssh 隧道。
+
+#### 9.1 三个端点，curl 就能看
+
+```sh
+curl -s 127.0.0.1:9222/json/version   # 版本 + 浏览器级 webSocketDebuggerUrl
+curl -s 127.0.0.1:9222/json/list      # 所有 target（页面、iframe、browser_ui）
+```
+
+实测（盒上 chromium 156.0.8078.129，Protocol-Version 1.3）：
+
+```json
+{"Browser":"Chrome/156.0.8078.129","Protocol-Version":"1.3",
+ "webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/browser/dfd3..."}
+```
+
+`/json/list` 里**不只是页面**：kiosk 下还有 `"type": "browser_ui"`（`Omnibox Popup`
+→ `chrome://omnibox-popup.top-chrome/`）。每页一条 `webSocketDebuggerUrl`
+（`ws://127.0.0.1:9222/devtools/page/<32位id>`）。遍历 target 必须过滤：
+
+```lua
+if t.type == "page" and t.webSocketDebuggerUrl then ... end
+```
+
+少这个判断 → 拿到 browser_ui 那条，eval 全是空/报错，你会以为 CDP 坏了。
+
+#### 9.2 现成执行器 `cdp_do.lua`（盒上就有，别重写）
+
+`tools/cdp/cdp_do.lua` → 盒 `/opt/desktop/deploy/cdp_do.lua`（+ `cdplib.lua`），
+`tools/deploy-opt.sh:98-99` 已在 MANIFEST。纯 LuaJIT FFI 零依赖（自己拼
+`/json/list` 的 chunked HTTP、WS 握手、SHA1/base64、JSON）。
+
+```sh
+# ① 导航 + 取 JS 结果（awaitPromise=true，可以直接 await fetch）
+luajit /opt/desktop/deploy/cdp_do.lua https://www.bing.com \
+  "document.title+' | links='+document.links.length"
+#   [load] readyState=complete  0.0s  https://www.bing.com
+#   [js] 搜索 - Microsoft 必应 | links=42
+
+# ② url 给 "-" = 不导航，在当前页执行（读现状 / 点按钮 / 填表单）
+luajit /opt/desktop/deploy/cdp_do.lua - "document.querySelector('#login').click()"
+
+# ③ 截图：参数位是 <url> <js|@shot> [port] [输出文件]
+luajit /opt/desktop/deploy/cdp_do.lua - @shot 9222 /tmp/page.png    # 4.1MB @2560x1440
+```
+
+**坑（实测）**：写成 `- @shot /tmp/page.png` → 路径被当**端口**（`tonumber` 失败回落 9222，
+所以「看起来成功了」），文件静默落到默认 `/tmp/shot.png`，你以为的路径没有东西。端口位不能省。
+
+- 不给 js：打印 `title/href/readyState/视口/正文前 200 字`（`[info] {...JSON...}`）。
+- 导航后轮询 `document.readyState == "complete"`（最多 30s）再 eval；`-` 只等 0.2s。
+- 单次调用实测量级秒级（含 WS 握手）；长活儿拆成多次调用，别一条 eval 里死等。
+- `@shot` 拿的是 `Page.captureScreenshot` 的 base64 → `base64 -d` 落盘（盒上没有 `xxd`）。
+  这条比 `app.capture` 抓 framebuffer 稳：**浏览器独占屏时 `app.capture` 抓不到**，CDP 照抓。
+
+#### 9.3 自己写脚本（爬虫/测试）：复用 `cdplib`
+
+别再抄一遍 WS/JSON。`dofile("/opt/desktop/deploy/cdplib.lua")` 得到
+`ws_open / http_get_json_list / jenc / jdec / jesc`。
+**它加载时读全局 `arg[3]` 定端口**，所以先塞再 dofile（`navinject.lua` 头就是这么写的）：
+
+```lua
+arg = { [3] = "9222" }                        -- 端口
+local lib = dofile(os.getenv("CDPLIB") or "/opt/desktop/deploy/cdplib.lua")
+local _, body = lib.http_get_json_list()      -- body 是原始 JSON 字符串
+local t = lib.jdec(body)[1]                  -- 第一个 target
+local ws = assert(lib.ws_open(t.webSocketDebuggerUrl:match("/devtools/page/.*")))
+ws.send_frame(lib.jenc({ id = 1, method = "Runtime.evaluate",
+  params = { expression = "location.href", returnByValue = true } }))
+-- 循环 ws.recv_frame()，挑 f.op == 1 且 msg.id == 1 的那条
+```
+
+常驻脚本骨架照 `tools/chrome3/navinject.lua`（→ `/opt/desktop/deploy/navinject.lua`，
+浏览器启动时被拉起来，日志 `/tmp/navinject.log`）：每 2s `http_get_json_list()`
+→ 每个 `type=="page"` 开一条 ws → `Page.addScriptToEvaluateOnNewDocument`
+（之后每次导航自动注入）+ `Runtime.evaluate`（当前页立即生效）；target id 变了
+（浏览器重启/新标签）就重连重注。单实例靠 `/run/navinject.pid`，
+**别在启动命令里 `pkill -f navinject`**——那条命令行本身含 `navinject.lua`，会把自己连坐杀掉。
+
+常用方法（`rpc(method, params)` 一行；`cdp_do.lua` 只包了前三个，其余自己起 ws）：
+
+| 想干什么 | CDP 方法 |
+|---|---|
+| 打开网页 | `Page.navigate {url}` |
+| 执行 JS / 拿返回值 | `Runtime.evaluate {expression, returnByValue=true, awaitPromise=true}` |
+| 截视口 / 全页长图 | `Page.captureScreenshot {format="png"}` / 加 `captureBeyondViewport=true` |
+| 抓请求（爬虫对账、看接口） | `Network.enable` 后收 `Network.requestWillBeSent`、`Network.responseReceived` |
+| 看/写 cookie（登没登录） | `Network.getAllCookies` / `Network.setCookie` |
+| 伪装 UA、语言（反反爬） | `Network.setUserAgentOverride` / `Emulation.setUserAgentOverride` |
+| 测响应式/手机版 | `Emulation.setDeviceMetricsOverride` |
+| 等元素出现 | 轮询 `Runtime.evaluate "!!document.querySelector(...)"`，或 `Page.enable` 后等 `Page.loadEventFired` |
+
+#### 9.4 headless 第二份：爬虫别抢那唯一的 DRM 主平面
+
+桌面浏览器是直出全屏 app——它起来桌面就得 yield。**爬虫/回归测试不要走它**：
+另起一份无头 chromium，另一个端口、另一个 profile，跟桌面上那份完全隔离，屏不黑：
+
+```sh
+chromium --headless=new --no-sandbox --remote-debugging-port=9223 \
+  --user-data-dir=/tmp/cdp-hl --disable-dev-shm-usage \
+  --proxy-server=http://127.0.0.1:2080 about:blank &
+curl -s 127.0.0.1:9223/json/version            # 实测同样 156，可用
+luajit /opt/desktop/deploy/cdp_do.lua https://example.com "document.title" 9223
+#   [js] Example Domain
+```
+
+- `--proxy-server` 要给 `M.proxy`（mihomo 2080），否则 youtube/github 白页（写死 7890 的坑见 `config.lua` 注释）。
+- headless 的 `--user-data-dir` 是空 profile，**没有登录态**。要带登录态：用桌面那份 9222，
+  或复制默认 profile——**先停浏览器再 cp**，别拷正在写的 sqlite（拿到半截库）。
+- 端口一律只 127.0.0.1；远程看页面走 `ssh -L 9222:127.0.0.1:9222 root@192.168.1.125`。
+
+#### 9.5 和「第五层」里那套 IPC/HTTP 面的关系
+
+两套并存，**不要拿一个替代另一个**：
+
+| 方向 | 走什么 |
+|---|---|
+| 人按遥控 → 页面 | keybd → desktop → navinject 注入的 `browser-nav.js`（方向键移光标、OK 进 URL） |
+| 程序 → 页面（爬虫/测试/自动化） | CDP 9222（桌面那份）/ 9223（headless 那份） |
+
+写爬虫别去加 `M.map` 按键、别往桌面 socket 里塞 JS：那是给遥控用的，翻不了页面 DOM。
+反过来，别指望 CDP 去改桌面格子——格子归 `appreg`（§2）。

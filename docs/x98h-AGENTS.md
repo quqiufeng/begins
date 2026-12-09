@@ -217,7 +217,7 @@ grabplane 自带 zlib 直出 PNG，`pitch` 用它打印的真值逐行裁，**�
 | 你以为有 | 实际 |
 |---|---|
 | X11 / xdotool / D-Bus | 没有。窗口、点击、截图全走 §3 的 socket |
-| 浏览器 / chromium | **没有**（`/usr/bin/cage` 在、`chromium` 不在）→ 书架无「浏览器」格 |
+| 浏览器 / chromium | **有**：`/usr/bin/chromium` 156.0.8078.129 + `/usr/bin/cage`，书架有「浏览器」格；调试口见 `x98h-newapp.md` §9（CDP 9222） |
 | 微信 | **没有** `/opt/wechat` → 书架无「微信」格；别指望 `wechat_watch` |
 | 代理 mihomo | **没有**该单元/二进制 → 盒上**不能直连外网**，别 curl 公网 |
 | 语音三件套 | `bin/asrd/ttsd/ocrd` 在，但**服务未起、`/opt/models` 不在** → 不能用 `voice` |
