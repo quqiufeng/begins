@@ -101,6 +101,7 @@ int closedir(DIR *d);
 int usleep(unsigned int usec);
 
 int open(const char *path, int flags, ...);
+ssize_t readlink(const char *path, char *buf, size_t bufsiz);
 ssize_t read(int fd, void *buf, size_t n);
 ssize_t write(int fd, const void *buf, size_t n);
 int ioctl(int fd, unsigned long request, unsigned long arg);
@@ -474,54 +475,96 @@ local function wechat_win()
   return { rect = hit.rect, title = hit.name }
 end
 
--- grim 要 WAYLAND_DISPLAY；从 sway socket 反推运行目录，再在目录里挑最大的
--- wayland-N（微信跑在 wayland-1，桌面自己在 wayland-2 也有，取真实的那个由
--- 微信进程环境决定，这里给个稳妥兜底：优先借用微信进程的 environ）。
-local function ensure_wl()
-  if os.getenv("XDG_RUNTIME_DIR") and os.getenv("WAYLAND_DISPLAY") then return true end
+-- grim 要 WAYLAND_DISPLAY。这里只有一条规矩：**连接一次验活**，不猜顺序、
+-- 不看时间戳、不信任继承来的 env。
+--
+-- 为什么：socket 文件在属主进程死后会留在原地。125 上 /run/user/1000/wayland-0
+-- 是 13:22 某个早已退出的合成器留下的，那之后再起的 sway 都是 wayland-1。谁按
+-- glob / 目录顺序取第一个，grim 就每轮 rc=1，状态机永远判不出 LOGIN，一个键都
+-- 不点 —— 2026-12-09 17:15「微信卡在登录页」卡的就是这个。
+--
+-- 权威顺序：① 给的 env（验活）→ ② sway 自己握着哪个 .lock → ③ 微信的
+-- environ → ④ 目录里活着的、N 最大的。
+local function wl_live(dir, name)
+  local fd = C.socket(1, 1, 0)                -- AF_UNIX, SOCK_STREAM
+  if fd < 0 then return false end
+  local a = ffi.new("struct sockaddr_un")
+  a.sun_family = 1
+  local p = dir .. "/" .. name
+  ffi.copy(a.sun_path, p)
+  local ok = C.connect(fd, a, #p + 3) == 0    -- offsetof(sun_path) = 2
+  C.close(fd)
+  return ok
+end
 
-  -- 1) 从微信进程的 /proc/<pid>/environ 里抄（最准）
-  local pids = {}
+-- sway 进程自己握着 <dir>/wayland-N.lock 的 fd：它说哪个就是哪个
+local function wl_of_pid(pid)
+  if not pid then return nil end
+  local buf = ffi.new("char[?]", 4096)
+  for fd = 0, 255 do
+    local n = C.readlink("/proc/" .. pid .. "/fd/" .. fd, buf, 4096)
+    if n > 0 then
+      local w = ffi.string(buf, n):match("/(wayland%-%d+)%.lock$")
+      if w then return w end
+    end
+  end
+  return nil
+end
+
+local function ensure_wl()
+  -- 1) 外面的 env 先验活，活着才认（旧版无条件 return true，正是那个坑）
+  local ed, en = os.getenv("XDG_RUNTIME_DIR"), os.getenv("WAYLAND_DISPLAY")
+  if ed and en and wl_live(ed, en) then return true end
+
+  local path = swaypath or os.getenv("SWAYSOCK") or scan_sock()
+  local dir = path and path:match("^(.*)/[^/]+$")
+  if not dir then return false end
+  C.setenv("XDG_RUNTIME_DIR", dir, 1)
+
+  -- 2) 权威：SWAYSOCK 名里带 pid，它持着哪个 wayland-N.lock 就是哪个
+  local pid = path and path:match("sway%-ipc%.[%d]+%.(%d+)%.sock$")
+  local w = wl_of_pid(pid and tonumber(pid))
+  if w and wl_live(dir, w) then
+    C.setenv("WAYLAND_DISPLAY", w, 1)
+    return true
+  end
+
+  -- 3) 抄微信自己的 environ（同样验活）
   local d = C.opendir("/proc")
   if d ~= nil then
     while true do
       local e = C.readdir(d)
       if e == nil then break end
-      local n = ffi.string(e.d_name)
-      if n:match("^%d+$") then pids[#pids + 1] = n end
-    end
-    C.closedir(d)
-  end
-  for _, pid in ipairs(pids) do
-    local f = io.open("/proc/" .. pid .. "/comm", "r")
-    if f then
-      local comm = f:read("*l") or ""
-      f:close()
-      if comm == "wechat" then
-        local ef = io.open("/proc/" .. pid .. "/environ", "rb")
-        if ef then
-          local blob = ef:read("*a") or ""
-          ef:close()
-          local env = {}
-          for kv in blob:gmatch("[^%z]+") do   -- LuaJIT 的模式里不能放 NUL，用 %z
-            local k, v = kv:match("^([^=]+)=(.*)$")
-            if k then env[k] = v end
-          end
-          if env.XDG_RUNTIME_DIR and env.WAYLAND_DISPLAY then
-            C.setenv("XDG_RUNTIME_DIR", env.XDG_RUNTIME_DIR, 1)
-            C.setenv("WAYLAND_DISPLAY", env.WAYLAND_DISPLAY, 1)
-            return true
+      local q = ffi.string(e.d_name)
+      if q:match("^%d+$") then
+        local f = io.open("/proc/" .. q .. "/comm", "r")
+        local comm = f and f:read("*l") or ""
+        if f then f:close() end
+        if comm == "wechat" then
+          local ef = io.open("/proc/" .. q .. "/environ", "rb")
+          if ef then
+            local blob = ef:read("*a") or ""
+            ef:close()
+            local env = {}
+            for kv in blob:gmatch("[^%z]+") do  -- LuaJIT 模式里不能放 NUL，用 %z
+              local k, v = kv:match("^([^=]+)=(.*)$")
+              if k then env[k] = v end
+            end
+            if env.XDG_RUNTIME_DIR and env.WAYLAND_DISPLAY
+              and wl_live(env.XDG_RUNTIME_DIR, env.WAYLAND_DISPLAY) then
+              C.setenv("XDG_RUNTIME_DIR", env.XDG_RUNTIME_DIR, 1)
+              C.setenv("WAYLAND_DISPLAY", env.WAYLAND_DISPLAY, 1)
+              C.closedir(d)
+              return true
+            end
           end
         end
       end
     end
+    C.closedir(d)
   end
 
-  -- 2) 兜底：sway socket 所在目录 + 目录里最大的 wayland-N
-  local path = swaypath or os.getenv("SWAYSOCK") or scan_sock()
-  local dir = path and path:match("^(.*)/[^/]+$")
-  if not dir then return false end
-  C.setenv("XDG_RUNTIME_DIR", dir, 1)
+  -- 4) 兜底：目录里活着的 wayland-N，N 最大的
   local best, bestn = nil, -1
   local dd = C.opendir(dir)
   if dd ~= nil then
@@ -532,7 +575,7 @@ local function ensure_wl()
       local num = n:match("^wayland%-(%d+)$")
       if num then
         num = tonumber(num)
-        if num > bestn then best, bestn = n, num end
+        if num > bestn and wl_live(dir, n) then best, bestn = n, num end
       end
     end
     C.closedir(dd)
@@ -651,11 +694,30 @@ end
 
 -- 直接把 PPM 抽样成 320x180（最近邻）并统计，等价老版 ffmpeg 的 crop+scale。
 -- 老版走 ffmpeg 的双线性，这里最近邻：四态分离度差一个量级，这点差异不影响判定。
-local function stats(buf, W, H, base)
-  local cw = math.min(1280, W)
-  local ch = math.min(720, H)
+-- 裁框：优先跟着微信窗口的 rect 走，没有窗口才退回"整屏正中"。
+-- 为什么必须按 rect：主界面把微信放在左半屏（MAIN_SPLIT=0.5），右侧是 lite。
+-- 裁正中 = 裁在分界线上，黑像素恒 50%，classify 就永远说 QR —— 2026-12-09
+-- 17:16「已经登录还在等扫码」就是这个。跟窗口走，缩略图和点击坐标也才对得上。
+local EX_CW, EX_CH = 1280, 720
+local last_crop = nil                        -- { ox, oy, cw, ch } 屏幕坐标
+
+local function crop_of(W, H, rect)
+  local cw = math.min(EX_CW, W)
+  local ch = math.min(EX_CH, H)
   local ox = math.floor((W - cw) / 2)
   local oy = math.floor((H - ch) / 2)
+  if rect and (rect.width or 0) >= 200 and (rect.height or 0) >= 200 then
+    cw = math.min(rect.width, W)
+    ch = math.min(rect.height, H)
+    ox = math.max(0, math.min(W - cw, math.floor(rect.x or 0)))
+    oy = math.max(0, math.min(H - ch, math.floor(rect.y or 0)))
+  end
+  return ox, oy, cw, ch
+end
+
+local function stats(buf, W, H, base, rect)
+  local ox, oy, cw, ch = crop_of(W, H, rect)
+  last_crop = { ox = ox, oy = oy, cw = cw, ch = ch }
   local px = ffi.cast("const uint8_t *", buf) + (base - 1)
 
   local n = TW * TH
@@ -705,17 +767,37 @@ local function stats(buf, W, H, base)
     c_black = round(cb / math.max(ct, 1), 4),
     c_white = round(cwhite / math.max(ct, 1), 4),
     trans = trans,
+    cw = cw, ch = ch,                                -- 裁框尺寸 = 微信窗口尺寸
     green_n = gn,
     green_xy = gn > 0 and { round(gx / gn, 1), round(gy / gn, 1) } or nil,
   }
 end
 
 -- feature -> 状态名。顺序有意义：绿色按钮比白色更专属，放最前判。
-local function classify(f)
+-- MAIN 的判据不能再是 white > 0.95：那是"整屏正中裁"时期的数。现在按微信窗口
+-- 裁，主界面里会话列表/头像/输入区各占一块，白只有 ~0.70。真正的区分点是
+-- **没有二维码那种黑白翻转**：c_black≈0（中心 80x80 纯白）且 trans≈0。
+-- 二维码页即使二维码很小，中心方块也必然压着它，c_black/trans 都高，所以
+-- 放在 QR 之后判也拦得住。
+-- 小窗 = 登录页/扫码页，永远不是主界面。这条只能靠几何：登录卡片本身就是
+-- 一张纯白底（white≈0.71）、绿色按钮只占 0.0008（低于 T_GREEN 0.0025）、
+-- 中心又没有二维码（c_black=0 trans=0）——三个像素条件同时命中老的 MAIN
+-- 规则，于是 2026-12-09 17:17 日志里明明停在登录页却报 state=MAIN，脚本
+-- 以为已登录，既不点也不报错，人就一直等。主界面由 wx-layout fullscreen，
+-- 裁框高度顶满屏幕；登录页 280x380。用尺寸分流，像素只用于分辨登录/扫码。
+local function classify(f, H)
   if f.green > T_GREEN then return "LOGIN" end
-  if f.white > T_MAIN then return "MAIN" end
   if f.c_black > T_QR and f.trans > 400 then return "QR" end
   if f.trans > 300 or f.c_black > 0.10 then return "QR" end
+  -- 小窗里只有"看得见绿按钮"才算登录页：过渡帧/别的弹窗可能既无绿色也无二维码，
+  -- 那条要判 WAIT 继续等，不能塞进 LOGIN（LOGIN 分支要去点 green_xy，
+  -- 2026-12-09 17:25 就是 nil 下标崩在 click_login）。
+  if H and f.ch and f.ch < H * 0.6 then
+    if (f.green_n or 0) > 0 then return "LOGIN" end
+    return "WAIT"
+  end
+  if f.white > 0.5 and f.trans < 100 and f.c_black < 0.05 then return "MAIN" end
+  if f.white > T_MAIN then return "MAIN" end
   return "WAIT"
 end
 
@@ -744,8 +826,10 @@ local function probe_frame(W0, H0, ppm_in)
   local buf, W, H, base = read_ppm(path)
   if not buf then return { state = "ERROR", error = W } end     -- 失败时 W 是错误串
   last_frame = buf
-  local f = stats(buf, W, H, base)
-  return { state = classify(f), features = f, W = W, H = H }
+  -- 有微信窗口就按它的 rect 裁（主界面在左半屏，裁正中必误判），没有才退回正中
+  local win = wechat_win()
+  local f = stats(buf, W, H, base, win and win.rect or nil)
+  return { state = classify(f, H), features = f, W = W, H = H }
 end
 
 --------------------------------------------------------------------- uinput 键盘
@@ -842,9 +926,13 @@ end
 
 -- 缩略图 tw x th 对应屏幕上的 crop 区域 (ox,oy,cw,ch)
 local function click_login(W, H, f, dry)
+  if not f.green_xy then return nil, "没找到绿色登录按钮" end
   local gx, gy = f.green_xy[1], f.green_xy[2]
-  local cw, ch = math.min(1280, W), math.min(720, H)
-  local ox, oy = math.floor((W - cw) / 2), math.floor((H - ch) / 2)
+  -- 必须用 stats 那一帧存下的裁框，否则窗口不在正中时点偏
+  local c = last_crop or { ox = math.floor((W - math.min(1280, W)) / 2),
+                           oy = math.floor((H - math.min(720, H)) / 2),
+                           cw = math.min(1280, W), ch = math.min(720, H) }
+  local ox, oy, cw, ch = c.ox, c.oy, c.cw, c.ch
   local sx = ox + gx * cw / TW
   local sy = oy + gy * ch / TH
   if not dry then
@@ -915,11 +1003,16 @@ local function main(argv)
     end
   end
 
-  -- 单实例：另一个 wx-login 在跑会串帧，只警告不阻塞（同老版）
+  -- 单实例：另一个 wx-login 在跑会串帧，**真点击时直接退出**。
+  -- 2026-12-09 事故：锁失败只警告，两个实例对着同一光标各点一下，
+  -- 把已登录的微信连点回「登录页」（17:15:23 click x=680 y=824）。
+  -- dry/only_state 不点屏幕，放行。
   local lk = C.open(LOCKFILE, O_WRONLY + O_CREAT, 384)      -- 0600
-  if lk >= 0 then
+  if lk >= 0 and not (dry or only_state) then
     if C.flock(lk, LOCK_EX + LOCK_NB) ~= 0 then
-      log("warning: 另一个 wx-login 正在跑，仍然继续（抓图可能串）")
+      log("error: 另一个 wx-login 正在跑，退出（双实例互点会掉登录）")
+      emit("result", { ok = false, code = 4, state = "BUSY", msg = "另一个 wx-login 在跑" })
+      return 4
     end
   end
 
