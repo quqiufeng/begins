@@ -42,7 +42,7 @@ g:layout(W, H)
 g:draw(ren, f, W, H)
 
 local buf = ffi.new("uint8_t[?]", W * H * 4)
-local r = sdl.lib.SDL_RenderReadPixels(ren, nil, sdl.PIXELFORMAT_ARGB8888, buf, W * 4)
+local r = sdl.lib.SDL_RenderReadPixels(ren, nil, sdl.PIXELFORMAT_ABGR8888, buf, W * 4)
 
 if r ~= 0 then error("readpixels: " .. tostring(sdl.err())) end
 
