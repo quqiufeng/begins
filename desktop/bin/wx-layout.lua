@@ -60,6 +60,9 @@ local AF_UNIX, SOCK_STREAM = 1, 1
 
 local OUT = os.getenv("WX_LAYOUT_OUT") or "HDMI-A-1"
 local SMALL_W, SMALL_H = 800, 600
+-- 主界面占屏宽比例：右边那一窄条留给 lite 侧栏（foot，app_id=lite）。
+-- wechat.conf 里对应一条 `[app_id=lite] ... 50 ppt ...`，两边必须是同一个数。
+local MAIN_SPLIT = tonumber(os.getenv("WX_MAIN_SPLIT") or "") or 0.5
 
 -- 参数
 local DRY, DEADLINE = false, tonumber(os.getenv("WX_LAYOUT_DEADLINE") or "") or 300
@@ -337,13 +340,14 @@ local function sway_cmd(cmd)
   return type(r) == "table" and type(r[1]) == "table" and r[1].success == true
 end
 
--- 找 (output rect, 微信 con)
+-- 找 (output rect, 微信 con, 有没有 lite 侧栏)
 local function find(tree)
-  local irect, hit
+  local irect, hit, has_lite
   local function walk(n)
     if type(n) ~= "table" then return end
     if n.type == "output" and n.name == OUT and not irect then irect = n.rect end
     if n.app_id == "wechat" and not hit then hit = n end
+    if n.app_id == "lite" then has_lite = true end
     if type(n.nodes) == "table" then
       for _, c in ipairs(n.nodes) do walk(c) end
     end
@@ -352,7 +356,7 @@ local function find(tree)
     end
   end
   walk(tree)
-  return irect, hit
+  return irect, hit, has_lite
 end
 
 local end_at = os.time() + DEADLINE
@@ -361,8 +365,11 @@ local next_send = 0       -- 命令节流：最多每 2 秒下一次，别像老
 
 while os.time() < end_at do
   local tree = get_tree()
-  local orect, con = find(tree or {})
+  local orect, con, has_lite = find(tree or {})
   local ow, oh = orect and orect.width, orect and orect.height
+  -- 只有 lite 侧栏真在的时候才让出右边那一窄条；没有侧栏（没装 foot、或者侧栏
+  -- 已经退出）微信照旧铺满全屏，别白留一条黑边。
+  local colw = (has_lite and ow) and math.floor(ow * MAIN_SPLIT) or ow
   if con and con.rect and ow and oh then
     local r = con.rect
     local fs = (con.fullscreen_mode or 0) ~= 0
@@ -370,7 +377,7 @@ while os.time() < end_at do
 
     if r.width < SMALL_W and r.height < SMALL_H then
       -- 登录页：按自己的尺寸待在正中，不 resize
-      local tx = math.floor((ow - r.width) / 2)
+      local tx = math.floor((colw - r.width) / 2)
       local ty = math.floor((oh - r.height) / 2)
       if r.x ~= tx or r.y ~= ty or fs then
         if fs then cmds[#cmds + 1] = "[app_id=wechat] fullscreen disable" end
@@ -385,16 +392,22 @@ while os.time() < end_at do
         last = "center"
       end
     else
-      -- 主界面：铺满 output 且 fullscreen_mode 真为 1
-      if r.x ~= 0 or r.y ~= 0 or r.width ~= ow or r.height ~= oh or not fs then
-        cmds[#cmds + 1] = "[app_id=wechat] fullscreen enable"
-        if last ~= "fs" then
-          log("%smain-fullscreen %dx%d (was %dx%d @ %d,%d)", DRY and "dry: " or "",
-              ow, oh, r.width, r.height, r.x, r.y)
-          last = "fs"
+      -- 主界面：左栏铺满高度，右侧 MAIN_SPLIT 之外留给 lite 侧栏
+      -- （/opt/desktop/bin/lite-pane.sh 起的 foot，wechat.conf 里定位到右边）。
+      -- 为什么不再 fullscreen：微信独占屏幕时 lite 无处可去 —— 桌面被挂起，
+      -- VT1 又被 sway 的主 plane 盖着，消息只能投给看不见的 pty。
+      local ww = colw
+      if r.x ~= 0 or r.y ~= 0 or r.width ~= ww or r.height ~= oh or fs then
+        if fs then cmds[#cmds + 1] = "[app_id=wechat] fullscreen disable" end
+        cmds[#cmds + 1] = string.format("[app_id=wechat] resize set %d %d", ww, oh)
+        cmds[#cmds + 1] = "[app_id=wechat] move absolute position 0 0"
+        if last ~= "main" then
+          log("%smain-split %dx%d @0,0 (was %dx%d @ %d,%d, out %dx%d)", DRY and "dry: " or "",
+              ww, oh, r.width, r.height, r.x, r.y, ow, oh)
+          last = "main"
         end
       else
-        last = "fs"
+        last = "main"
       end
     end
 

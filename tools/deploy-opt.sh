@@ -170,6 +170,11 @@ desktop/bin/wx.lua                              /opt/desktop/bin/wx.lua         
 desktop/bin/wx-detect.lua                       /opt/wechat/bin/wx-detect.lua                     755
 # 微信新消息 -> 桌面 lite TUI（pty 注入，TUI 未开时退回 serve /prompt）
 desktop/bin/wx-bridge.lua                       /opt/wechat/bin/wx-bridge.lua                     755
+# 微信侧栏：sway 里跟微信并排跑 lite TUI（root 身份，box 读不到 /root 下的 lite）
+desktop/deploy/lite-pane.sh                     /opt/desktop/bin/lite-pane.sh                     755
+desktop/deploy/lite-pane.service                /etc/systemd/system/lite-pane.service             644
+# 微信会话唯一入口：单实例 / 清 sway 死后的孤儿微信 / 登录态快照与自愈
+desktop/deploy/wx-session.sh                    /opt/desktop/bin/wx-session.sh                    755
 desktop/bin/wxmouse.lua                         /opt/desktop/bin/wxmouse.lua                      755
 desktop/bin/wx-pin.lua                          /opt/desktop/bin/wx-pin.lua                       644
 # 目录同步：本地目录/  远端目录/  默认权限  find -name 模式（省略=*.lua）

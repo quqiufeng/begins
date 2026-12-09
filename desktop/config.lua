@@ -405,7 +405,15 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 		add_app({
 			name = "微信", kind = "wechat", meta = "聊天",
 			cmd = env("DESKTOP_WECHAT_CMD",
-				AS_BOX .. "dbus-run-session -- sway -c /opt/desktop/wechat.conf"),
+				-- lite 侧栏必须先起：微信开屏时桌面被挂起、VT1 又被 sway 盖住，
+				-- 收到消息时唯一能被看见的 lite 就是 sway 里这个 foot 窗口。
+				-- 脚本自己等 wayland-1 出现，所以放在 sway 之前没问题。
+				-- 会话本体一律走 wx-session.sh，不要在这里直接起 sway：
+				-- 那脚本负责单实例、清 sway 死后留下的孤儿微信、优雅退出后快照
+				-- 登录态（/home/box/.xwechat-snap）。直接起 sway 就会出现
+				-- 「sway=0 但 wechat=1」的孤儿，下次启动撞掉登录态、掉扫码页。
+				"systemctl restart lite-pane.service >/dev/null 2>&1; "
+				.. AS_BOX .. "/opt/desktop/bin/wx-session.sh"),
 		})
 	elseif exists("/opt/wechat/wechat") then
 		add_app({
