@@ -23,7 +23,10 @@ local WX     = os.getenv("WX_LUA") or "luajit /opt/desktop/bin/wx.lua"
 local CHAT   = os.getenv("WX_CHAT") or "File Transfer"
 local SERVE  = os.getenv("LITE_SERVE_URL") or "http://127.0.0.1:8765"
 local TICK   = tonumber(os.getenv("WX_BRIDGE_TICK") or "1")
-local DEDUPE = tonumber(os.getenv("WX_BRIDGE_DEDUPE") or "60")
+-- 不做去重（用户口径 2026-12-10）：有新消息就 open 文件传输助手 → copy 最新一条
+-- → 投给 lite。判断「是不是已经发过」是微信检测机制自己的事，这里再比一次
+-- last_text 只会把「同一条内容发两遍」的合法消息吞掉（实测：连发两句一样的，
+-- 第二句被 60s 窗口当重复跳过，用户以为 bridge 死了）。
 
 local ffi = require("ffi")
 ffi.cdef [[
@@ -136,13 +139,12 @@ local function copy_last()
 end
 
 local function grab_body()
-	local body = copy_last()
-	if body then return body end
-	-- 不在目标会话里（或气泡没认到）：进会话再来一次
+	-- 用户口径：新消息一律「先打开文件传输助手，再复制最新一条」。
+	-- 先 copy 一遍再 open 的老路子会读到「上一轮留在屏幕上的别的会话」，
+	-- 而且多花一次 grim+OCR；直接进会话更确定。
 	sh(WX .. " open " .. shq(CHAT), false)
 	sleep(0.4)
-	body = copy_last()
-	return body
+	return copy_last()
 end
 
 -- ---- 投递零：先让桌面把 lite 摆到 VT 前台（用户要「在电视上看见」）----
@@ -463,21 +465,25 @@ end
 
 logf("启动：events=%s chat=%q serve=%s", EVENTS, CHAT, SERVE)
 local seen_n, last_text = load_state()
-local last_time = 0
 while true do
 	local n = last_n()
+	-- detect 每随微信会话重启一次，jsonl 的 n 就从 1 重新数（它的基线是本次启动）。
+	-- 而 bridge 是常驻的、state 里存着上一轮的 n（比如 56），于是新消息 n=1、2 永远
+	-- 不大于 56 → 一条日志都不打、消息静默丢失（2026-12-10 00:37 实测：
+	-- detect 记了 new message #1/#2，bridge 全吞，用户发消息没人回）。
+	-- n 回退只可能是「detect 重启了」，把基准归零重新对齐，而不是当成旧消息跳过。
+	if n < seen_n then
+		logf("detect 重启过（n=%d < 上一轮 %d），重置基准", n, seen_n)
+		seen_n = 0
+	end
+	-- n 变大 = 有新消息（检测机制给判据），拿到就 open→copy→投，不再比对内容。
 	if n > seen_n then
 		sleep(0.6) -- 让微信把 WAL 落完、画面稳定
 		local body = grab_body()
 		if body and body ~= "" then
-			local t = os.time()
-			if body == last_text and t - last_time < DEDUPE then
-				logf("跳过重复（%.0fs 内同一条）", t - last_time)
-			else
-				logf("新消息 n=%d %dB", n, #body)
-				deliver(body)
-				last_text, last_time = body, t
-			end
+			logf("新消息 n=%d %dB", n, #body)
+			deliver(body)
+			last_text = body
 		else
 			logf("新消息 n=%d，但取不到正文（copy 未命中）", n)
 		end

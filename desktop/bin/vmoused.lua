@@ -41,6 +41,8 @@ int inotify_add_watch(int fd, const char *path, unsigned int mask);
 long read(int fd, void *buf, size_t n);
 int unlink(const char *path);
 int access(const char *path, int mode);
+int chmod(const char *path, unsigned int mode);
+int open(const char *path, int flags, unsigned int mode);
 ]]
 
 local W        = tonumber(os.getenv("VM_W") or "") or 2560
@@ -308,8 +310,19 @@ end
 
 --------------------------------------------------------------------- 常驻循环
 
--- 队列文件：不存在就建，存在就清空（残留指令不该被这轮吃掉）
-local f = io.open(CMD, "w"); if f then f:close() end
+-- 队列文件：不存在就建，存在就清空（残留指令不该被这轮吃掉）。
+--
+-- 必须 **0666**：往队列里写指令的是 wxmouse.lua，而它常常以 box 身份跑
+-- （wx-session.sh 就是 runuser -u box）。2026-12-10 00:25 事故：root 建的 0644
+-- → box 追加 EACCES → wxmouse 以为派活失败 → 回落自建设备 → 又打不开
+-- /dev/uinput（要 root）→ 点击一个都没发出去，日志里却只有
+-- 「点了 3 次仍是 LOGIN」。io.open 建文件受 umask 影响，所以显式 chmod。
+local function ensure_cmd()
+  local fd = C.open(CMD, 1 + 64 + 512, 438)   -- O_WRONLY|O_CREAT|O_TRUNC, 0666
+  if fd >= 0 then C.close(fd) end
+  C.chmod(CMD, 438)                            -- 438 = 0666，绕开 umask
+end
+ensure_cmd()
 log("vmouse ready（%dx%d，队列 %s，唤醒 inotify+poll）", W, H, CMD)
 
 local ifd = C.inotify_init1(O_NONBLOCK)
@@ -338,7 +351,7 @@ while true do
   end
   drain()
   if ifd >= 0 and C.access(CMD, 0) ~= 0 then
-    local g = io.open(CMD, "w"); if g then g:close() end
+    ensure_cmd()          -- 重建后权限也要拉回 0666，别退化成 root-only
     rewatch()
   end
 end
