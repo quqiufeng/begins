@@ -20,7 +20,7 @@ local EVENTS = os.getenv("WX_EVENTS") or "/home/box/.cache/wx-newmsg.jsonl"
 local STATE  = os.getenv("WX_BRIDGE_STATE") or "/home/box/.cache/wx-bridge.state"
 local LOG    = os.getenv("WX_BRIDGE_LOG") or "/home/box/.cache/wx-bridge.log"
 local WX     = os.getenv("WX_LUA") or "luajit /opt/desktop/bin/wx.lua"
-local CHAT   = os.getenv("WX_CHAT") or "File Transfer"
+local CHAT   = os.getenv("WX_CHAT") or "文件传输助手"   -- 盒子上是中文界面，别再写英文
 local SERVE  = os.getenv("LITE_SERVE_URL") or "http://127.0.0.1:8765"
 local TICK   = tonumber(os.getenv("WX_BRIDGE_TICK") or "1")
 -- 不做去重（用户口径 2026-12-10）：有新消息就 open 文件传输助手 → copy 最新一条
