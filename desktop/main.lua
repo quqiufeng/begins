@@ -771,6 +771,8 @@ auto = automation.start(cfg.sock, {
 	-- 能力白名单：nav.* 随便按，call 只到 reader/player 的 API，关桌面要显式开
 	caps = CAPS,
 	click = function(id) return on_click(id) end,
+	-- busy 期间自报家门：现在是哪个外部 app 占着屏幕（lite / 播放器 / 浏览器…）
+	busy_app = function() return launcher_.label end,
 	-- 外部 app（播放器/阅读器）独占屏幕期间唯一放行的操作：「返回」= 收掉它。
 	-- 播放电影时按返回要能退出播放，而不是回一句 busy 让遥控器看着像失灵。
 	-- keybd 打过来的是 nav.back（click）或 BACK/ESC（key），两种都认。

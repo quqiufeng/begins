@@ -1,0 +1,379 @@
+#!/usr/bin/env luajit
+-- wx-bridge.lua —— 微信新消息 → 桌面「lite」app（VT1 上的 TUI）
+--
+-- 三段结构（缺一段就断链）：
+--   1. /opt/wechat/bin/wx-detect.lua 已经在写 /home/box/.cache/wx-newmsg.jsonl
+--      （只记 n 和 WAL 文件名，不带正文）。
+--   2. 本脚本：发现 n 变大 → wx.lua copy 取正文（必须先 open 进会话，
+--      否则 copy 拿到的是用户当前所在会话的最末一条）。
+--   3. 投递：往桌面 lite TUI 的终端写（等效用户打字），TUI 没开时退回
+--      POST http://127.0.0.1:8765/prompt（lite-serve 常驻）。
+--
+-- 为什么是「写终端」而不是别的：桌面 lite 是 kind=term 外部程序
+-- （deploy/lite.sh：fbterm + openvt 摆到 VT1），没有 automation socket；
+-- 用户要的就是在电视上看见它跑。写 pty 的细节见 tui_writer()。
+--
+-- root 跑（写 /proc/<fbterm>/fd 要权限）；wx.lua 自己会切到 box 的
+-- wayland socket，root 能进 /run/user/1000。
+
+local EVENTS = os.getenv("WX_EVENTS") or "/home/box/.cache/wx-newmsg.jsonl"
+local STATE  = os.getenv("WX_BRIDGE_STATE") or "/home/box/.cache/wx-bridge.state"
+local LOG    = os.getenv("WX_BRIDGE_LOG") or "/home/box/.cache/wx-bridge.log"
+local WX     = os.getenv("WX_LUA") or "luajit /opt/desktop/bin/wx.lua"
+local CHAT   = os.getenv("WX_CHAT") or "File Transfer"
+local SERVE  = os.getenv("LITE_SERVE_URL") or "http://127.0.0.1:8765"
+local TICK   = tonumber(os.getenv("WX_BRIDGE_TICK") or "1")
+local DEDUPE = tonumber(os.getenv("WX_BRIDGE_DEDUPE") or "60")
+
+local ffi = require("ffi")
+ffi.cdef [[
+int usleep(unsigned int usec);
+long readlink(const char *path, char *buf, unsigned long bufsiz);
+int open(const char *path, int flags, ...);
+int close(int fd);
+int ioctl(int fd, unsigned long req, void *arg);
+typedef struct { unsigned short sun_family; char sun_path[108]; } wx_sockaddr_un;
+int socket(int domain, int type, int protocol);
+int connect(int fd, const wx_sockaddr_un *addr, unsigned int len);
+long send(int fd, const void *buf, size_t len, int flags);
+long recv(int fd, void *buf, size_t len, int flags);
+int shutdown(int fd, int how);
+]]
+local C = ffi.C
+local TIOCSTI = 0x5412   -- 把字节塞进该 tty 的输入队列（等同于键盘敲入）
+
+local function sleep(s) C.usleep(math.floor(s * 1e6)) end
+
+local function logf(fmt, ...)
+	local line = string.format("[wx-bridge %s] " .. fmt, os.date("%m-%d %H:%M:%S"), ...)
+	local f = io.open(LOG, "a")
+	if f then f:write(line, "\n"); f:close() end
+end
+
+local function readfile(p)
+	local f = io.open(p, "rb")
+	if not f then return nil end
+	local s = f:read("*a")
+	f:close()
+	return s
+end
+
+local function sh(cmd)
+	local p = io.popen(cmd .. " 2>&1")
+	if not p then return nil, false end
+	local out = p:read("*a")
+	local ok = p:close()
+	return out, ok
+end
+
+local function shq(s) return "'" .. tostring(s):gsub("'", "'\\''") .. "'" end
+
+local function json_escape(s)
+	return (s:gsub('[%c"\\]', function(c)
+		if c == '"' then return '\\"'
+		elseif c == "\\" then return "\\\\"
+		elseif c == "\n" then return "\\n"
+		elseif c == "\r" then return "\\r"
+		elseif c == "\t" then return "\\t" end
+		return string.format("\\u%04x", c:byte())
+	end))
+end
+
+-- ---- 事件：只认 n 变大 ----------------------------------------------------
+local function last_n()
+	local s = readfile(EVENTS)
+	if not s then return 0, "" end
+	local n, src = 0, ""
+	for nn, ss in s:gmatch('"n":(%d+),[^\n]-"src":"([^"]*)"') do
+		n = tonumber(nn) or 0
+		src = ss
+	end
+	-- 事件行里 files 在 src 前面，兜底再抓一次最后一个 n
+	if n == 0 then
+		for nn in s:gmatch('"n":(%d+)') do n = tonumber(nn) or 0 end
+	end
+	return n, src
+end
+
+local function load_state()
+	local s = readfile(STATE) or ""
+	local n = tonumber(s:match("n=(%d+)") or "0") or 0
+	local txt = s:match("\ntext=(.*)$") or ""
+	return n, txt
+end
+
+local function save_state(n, txt)
+	local f = io.open(STATE, "w")
+	if not f then return end
+	f:write(string.format("n=%d\ntext=%s\n", n, (txt or ""):gsub("\n", " ")))
+	f:close()
+end
+
+-- ---- 取正文：先 open 进会话再 copy ---------------------------------------
+local function copy_last()
+	local out = sh(WX .. " copy")
+	if not out then return nil end
+	out = out:gsub("\n$", "")
+	if out == "" then return nil end
+	-- copy 失败时脚本打的是提示句，不是正文
+	if out:find("没找到", 1, true) or out:find("失败", 1, true)
+		or out:find("没生效", 1, true) then
+		return nil
+	end
+	return out
+end
+
+local function grab_body()
+	local body = copy_last()
+	if body then return body end
+	-- 不在目标会话里（或气泡没认到）：进会话再来一次
+	sh(WX .. " open " .. shq(CHAT))
+	sleep(0.4)
+	body = copy_last()
+	return body
+end
+
+-- ---- 投递零：先让桌面把 lite 摆到 VT 前台（用户要「在电视上看见」）----
+-- 桌面持 DRM master 时，fbterm 虽然照样往 /dev/fb0 画，主 plane 归桌面，屏上
+-- 看到的还是桌面 → 光往 pty 里塞字，用户什么也看不见。走桌面自动化口
+-- click "open.lite"：launcher:run 会 fbcon.hold + screen:suspend（放掉 master）
+-- + chvt VT1，lite 就真上屏；已经在跑时走 prev 分支只切回去。
+-- 口子挂的时候（桌面没起）返回 false，交给下面直接拉 lite.sh 的老路。
+local DSOCK = os.getenv("DESKTOP_SOCK") or "/tmp/desktop-automation.sock"
+
+local function desk_click(id)
+	if #DSOCK > 100 then return false, "" end
+	local fd = C.socket(1, 1, 0)                     -- AF_UNIX, SOCK_STREAM
+	if fd < 0 then return false, "" end
+	local addr = ffi.new("wx_sockaddr_un")
+	addr.sun_family = 1
+	ffi.copy(addr.sun_path, DSOCK)
+	if C.connect(fd, addr, ffi.sizeof(addr)) ~= 0 then C.close(fd); return false, "" end
+	local line = string.format('{"cmd":"click","id":"%s"}\n', id)
+	C.send(fd, line, #line, 0)
+	C.shutdown(fd, 1)
+	local buf = ffi.new("char[?]", 65536)
+	local out = ""
+	while true do
+		local r = C.recv(fd, buf, 65536, 0)
+		if r <= 0 then break end
+		out = out .. ffi.string(buf, r)
+		if out:find("\n", 1, true) then break end
+	end
+	C.close(fd)
+	return out:find('"ok":true', 1, true) ~= nil, out
+end
+
+-- 三态：
+--   "front"   桌面照着办了（从首页起 lite，或把它从后台切回 VT1）
+--   "lite"    桌面回 busy 且自报家门是 lite —— 它本来就在前台，直接塞字
+--   "other"   别的东西占着屏幕（微信/播放器…），塞进 lite 的 pty 也看不见
+--   false     桌面没跑 / 口子不通
+local function desk_open_lite()
+	local ok, raw = desk_click("open.lite")
+	-- 桌面可能停在 NAS/本机目录里（重启后回到上次的目录），那儿没有 lite 这格
+	-- —— 先回首页再点一次。回首页是一次 nav.home，不带副作用。
+	if not ok and raw:find("没有", 1, true) then
+		desk_click("nav.home")
+		sleep(0.4)
+		ok, raw = desk_click("open.lite")
+	end
+	if ok then
+		logf("桌面口 open.lite → 已在/已摆到前台")
+		return "front"
+	end
+	if raw:find("busy:", 1, true) then
+		if raw:find("busy: lite", 1, true) then
+			logf("桌面口 open.lite → busy(lite)，它就在前台")
+			return "lite"
+		end
+		logf("桌面口 open.lite → busy(其它 app)：%s", raw:sub(1, 80))
+		return "other"
+	end
+	logf("桌面口 open.lite → 不可用")
+	return false
+end
+
+-- ---- 投递一：桌面 lite TUI 的终端 ---------------------------------------
+-- 终端语义：输入必须进 **master → slave 的输入队列**，写 slave 只是往屏幕
+-- 输出。以前的写法是从 /proc/<fbterm>/fd 里 open master，实测 fbterm 的
+-- master 不在 0..15 号 fd 上（它把 slave dup 到 0/1/2 = /dev/tty1），这条路
+-- 走不通。改用 TIOCSTI：对 slave（= lite 的 stdin，/dev/pts/N）逐字节
+-- ioctl，内核直接把它当按键塞进输入队列 —— 正是「有人在键盘上打字」。
+-- 前提是 dev.tty/legacy_tiocsti=1（盒上实测就是 1）。
+local function readlink(p)
+	local buf = ffi.new("char[512]")
+	local n = C.readlink(p, buf, 511)
+	if n <= 0 then return nil end
+	return ffi.string(buf, n)
+end
+
+local function scan_procs()
+	-- 返回 { {pid=, cmdline=, ppid=}, ... }
+	local list = {}
+	-- 用 shell 跑一次 ps（1s 一次，成本可忽略）；不引 posix 依赖。
+	local out = sh("ps -eo pid=,ppid=,args=")
+	if not out then return list end
+	for line in out:gmatch("[^\n]+") do
+		local pid, ppid, cmd = line:match("^%s*(%d+)%s+(%d+)%s+(.*)$")
+		if pid then
+			list[#list + 1] = { pid = tonumber(pid), ppid = tonumber(ppid), cmd = cmd }
+		end
+	end
+	return list
+end
+
+local function find_tui(procs)
+	-- lite TUI（不是 serve）：命令行里有 lua/main.lua、没有 " serve "。
+	for _, p in ipairs(procs) do
+		if p.cmd:find("lua/main%.lua", 1) and not p.cmd:find(" serve ", 1, true) then
+			return p
+		end
+	end
+end
+
+-- 返回 { pts = "/dev/pts/N", pid = <tui pid> } 或 nil
+local function tui_writer()
+	local tui = find_tui(scan_procs())
+	if not tui then return nil end
+	local pts = readlink(string.format("/proc/%d/fd/0", tui.pid))
+	if not pts or not pts:find("/dev/pts/", 1, true) then return nil end
+	return { pts = pts, pid = tui.pid }
+end
+
+local function tick(fd, byte)
+	-- LuaJIT 不给 char 左值赋字符串（cannot convert 'string' to 'char'），
+	-- 只能每个字节现造一个 char[1]。
+	local c = ffi.new("char[1]", byte)
+	return C.ioctl(fd, TIOCSTI, c) == 0
+end
+
+local function inject(t, text)
+	-- Ctrl+U 清掉编辑行残留，再逐字节 TIOCSTI，最后回车。多行压成一行：
+	-- lite 的输入行只认回车提交，消息里的换行会把一句话拆成两次提交。
+	text = text:gsub("[\r\n]+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+	if text == "" then return false end
+	local fd = C.open(t.pts, 2)          -- O_RDWR
+	if fd < 0 then return false end
+	local ok = tick(fd, 21)              -- Ctrl+U：清编辑行
+	for i = 1, #text do
+		ok = tick(fd, text:byte(i)) and ok
+	end
+	ok = tick(fd, 13) and ok             -- CR 提交
+	C.close(fd)
+	return ok
+end
+
+-- ---- 投递二：把桌面 lite 拉起来（VT1 占屏）------------------------------
+-- 用户要的是「在电视上看见」：TUI 没开就等于没有观众。lite.sh 已是现成的
+-- 入口（fbterm + openvt + VT1），脱离桌面直接起，它会自己 chvt 过去。
+local TUI_SH = os.getenv("LITE_TUI_SH") or "/opt/desktop/deploy/lite.sh"
+
+local function spawn_tui()
+	-- LITE_KEEP_KEYBD=1：lite.sh 默认会把 keybd 停掉（键盘交还 tty），可 spwan
+	-- 这条路是「桌面还活着」时用的，停了 keybd 遥控器就再也回不到桌面。
+	sh(string.format("setsid env LITE_KEEP_KEYBD=1 sh %s >>/tmp/lite-tty.log 2>&1 &",
+		shq(TUI_SH)))
+	logf("拉起桌面 lite（%s）", TUI_SH)
+end
+
+-- ---- 投递三：lite-serve --------------------------------------------------
+local function post_prompt(text)
+	local body = string.format('{"prompt":"%s"}', json_escape(
+		"微信收到消息，正文如下（来自 wx-bridge）：\n" .. text))
+	local out = sh(string.format(
+		"curl -s -m 8 -o /dev/null -w '%%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary %s %s/prompt",
+		shq(body), SERVE))
+	return out and out:match("^2%d%d") ~= nil
+end
+
+local function deliver(text)
+	-- 一、先让 lite 真的在 VT1 前台（用户要「在电视上看见」）。
+	local st = desk_open_lite()
+	if st == "other" then
+		-- 屏幕上现在是别人的 app：塞进看不见的 pty 毫无意义，交 serve 保消息不丢。
+		if post_prompt(text) then
+			logf("投递 serve（屏幕被其它 app 占着）")
+			return true
+		end
+		logf("投递失败：屏幕被其它 app 占着，serve 也不收")
+		return false
+	end
+	if st == "front" then sleep(1.2) end     -- suspend + chvt + fbterm 画首屏要时间
+	-- 二、把字塞进它的终端（TIOCSTI；VT 上是谁在画都无所谓）。
+	local t = tui_writer()
+	if t and inject(t, text) then
+		logf("投递 TUI（pid %s, %s）", tostring(t.pid), t.pts)
+		return true
+	end
+	if st then
+		for _ = 1, 30 do                     -- fbterm 起字慢，等 pty 出来
+			sleep(0.5)
+			local t2 = tui_writer()
+			if t2 and inject(t2, text) then
+				logf("投递新起的 TUI（pid %s, %s）", tostring(t2.pid), t2.pts)
+				return true
+			end
+		end
+	end
+	-- 三、桌面没起：直接拉 lite.sh（这时屏归 VT 管，看得见）。
+	spawn_tui()
+	for _ = 1, 60 do
+		sleep(0.5)
+		local t2 = tui_writer()
+		if t2 and inject(t2, text) then
+			logf("投递新起的 TUI（pid %s, %s）", tostring(t2.pid), t2.pts)
+			return true
+		end
+	end
+	if post_prompt(text) then
+		logf("投递 serve（TUI 起不来）")
+		return true
+	end
+	logf("投递失败：TUI 起不来且 serve 不收")
+	return false
+end
+
+-- ---- 排错入口：--probe 只看不投；--deliver "文本" 直接投一条 ---------------
+local argv = { ... }
+if argv[1] == "--probe" then
+	local procs = scan_procs()
+	local tui = find_tui(procs)
+	print("tui: " .. (tui and (tui.pid .. " " .. tui.cmd) or "未运行"))
+	if tui then
+		print("stdin: " .. tostring(readlink(string.format("/proc/%d/fd/0", tui.pid))))
+		print("tiocsti: " .. tostring(readfile("/proc/sys/dev/tty/legacy_tiocsti") or "?"))
+	end
+	return
+elseif argv[1] == "--deliver" then
+	local text = argv[2] or ""
+	print(deliver(text) and "deliver ok" or "deliver 失败")
+	return
+end
+
+-- ---- 主循环 --------------------------------------------------------------
+logf("启动：events=%s chat=%q serve=%s", EVENTS, CHAT, SERVE)
+local seen_n, last_text = load_state()
+local last_time = 0
+while true do
+	local n = last_n()
+	if n > seen_n then
+		sleep(0.6) -- 让微信把 WAL 落完、画面稳定
+		local body = grab_body()
+		if body and body ~= "" then
+			local t = os.time()
+			if body == last_text and t - last_time < DEDUPE then
+				logf("跳过重复（%.0fs 内同一条）", t - last_time)
+			else
+				logf("新消息 n=%d %dB", n, #body)
+				deliver(body)
+				last_text, last_time = body, t
+			end
+		else
+			logf("新消息 n=%d，但取不到正文（copy 未命中）", n)
+		end
+		seen_n = n
+		save_state(seen_n, last_text)
+	end
+	sleep(TICK)
+end

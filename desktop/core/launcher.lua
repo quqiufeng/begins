@@ -169,6 +169,9 @@ function M:run(label, cmd, opts)
 	local cfg, screen = self.cfg, self.screen
 
 	opts = opts or {}
+	-- 正在独占屏幕的是谁：自动化口在 busy 期间要能自报家门（wx-bridge 靠
+	-- 「busy: lite …」判断前台就是它、可以照常往里塞字）。
+	self.label = label
 	self.bgable = opts.bg and true or nil
 	-- keep_kbd：这个 app 跑在 VTx 上（lite 终端），keybd 不能停 —— 停了遥控器
 	-- 就没有任何入口回桌面（返回/主页全靠桌面 busy 口子）。跟 bg 无关。

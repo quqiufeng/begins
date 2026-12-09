@@ -247,7 +247,12 @@ function M:handle(line)
 
 					if ok2 and type(r2) == "table" then return r2 end
 				end
-				return { ok = false, error = "busy: 外部 app 正在独占屏幕" }
+				do
+					local who = H.busy_app and H.busy_app()
+
+					return { ok = false,
+						error = "busy: " .. tostring(who or "外部 app") .. " 正在独占屏幕" }
+				end
 			end
 			return H.click(id)
 		end)
@@ -262,7 +267,12 @@ function M:handle(line)
 
 					if ok2 and type(r2) == "table" then return r2 end
 				end
-				return { ok = false, error = "busy: 外部 app 正在独占屏幕" }
+				do
+					local who = H.busy_app and H.busy_app()
+
+					return { ok = false,
+						error = "busy: " .. tostring(who or "外部 app") .. " 正在独占屏幕" }
+				end
 			end
 			local ok, r = pcall(H.key, name)
 
