@@ -61,6 +61,8 @@ fi
 
 # --- 3b) 运行期守望：登录成功后 key_info.dat 会长大，随时把最大的那份存成快照 ---
 # 这样即使下一次被强杀写坏，也有干净的一份可以还原。
+# 守卫：坏文件固定 ~180 字节，绝不把 ≤180 存成快照（否则等于把坏的当基线，永远自愈不了）。
+MINKEY=200
 ( while :; do
 	sleep 15
 	pgrep -x wechat >/dev/null 2>&1 || break
@@ -68,7 +70,7 @@ fi
 	c=$(stat -c %s "$KEY" 2>/dev/null || echo 0)
 	r=0
 	[ -s "$SNAPKEY" ] && r=$(stat -c %s "$SNAPKEY" 2>/dev/null || echo 0)
-	if [ "$c" -gt "$r" ]; then
+	if [ "$c" -gt "$MINKEY" ] && [ "$c" -gt "$r" ]; then
 		mkdir -p "$SNAP/login/quqiufeng272097579"
 		cp -a "$KEY" "$SNAPKEY" 2>/dev/null && printf '%s 快照 %s 字节\n' "$(date +%H:%M:%S)" "$c" >>"$LOG"
 	fi
@@ -103,11 +105,17 @@ say "收尾完成 wechat=$(pgrep -c -x wechat) wxl=$(pgrep -cf "wx-layout[.]lua"
 
 kill "$WATCH" 2>/dev/null
 # --- 6) 干净退出后再快照，下次被搞坏还能自愈 ---
+# 守卫同上：被强杀后 KEY 可能已被截成 ~180 字节，这种不许覆盖好快照。
 if [ -s "$KEY" ]; then
-	mkdir -p "$SNAP"
-	cp -a "$HOME/.xwechat/login" "$SNAP/" 2>/dev/null
-	cp -a "$HOME/.xwechat/config" "$SNAP/" 2>/dev/null
-	say "已快照登录态"
+	k=$(stat -c %s "$KEY" 2>/dev/null || echo 0)
+	if [ "$k" -gt "$MINKEY" ]; then
+		mkdir -p "$SNAP"
+		cp -a "$HOME/.xwechat/login" "$SNAP/" 2>/dev/null
+		cp -a "$HOME/.xwechat/config" "$SNAP/" 2>/dev/null
+		say "已快照登录态 ($k 字节)"
+	else
+		say "退出时登录态仅 $k 字节，跳过快照（不覆盖好基线）"
+	fi
 fi
 say "会话结束"
 exit 0
