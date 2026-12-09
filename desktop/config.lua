@@ -40,6 +40,11 @@ M.icons_dir = env("DESKTOP_ICONS", M.assets_dir .. "/icons")
 M.remote_qr_url = env("DESKTOP_REMOTE_QR_URL", "http://127.0.0.1:8081/qr.png")
 M.remote_qr_path = env("DESKTOP_REMOTE_QR_PATH", "/tmp/desktop-qr-remote.png")
 
+-- 本机代理口（chromium 的 --proxy-server 用）。
+-- 不是 7890：盒上的 mihomo 是 digilink 装的 Mihomo Meta，混合口听 2080
+-- （clash 老默认才是 7890）。要换口用 DESKTOP_PROXY 覆盖。
+M.proxy = env("DESKTOP_PROXY", "http://127.0.0.1:2080")
+
 -- ---------- NAS（WebDAV）----------
 -- 桌面开机就显示 NAS 上的文件，所以默认目录 = NAS。
 -- 路径是虚拟的：dav:/<远端绝对路径>，由 core/dav.lua 用 curl 走 PROPFIND。
@@ -338,6 +343,17 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 		app = true,
 		cmd = env("DESKTOP_MUSIC_APP_CMD", "/opt/player/music.sh"),
 	})
+	-- ---------- 合成器一律 runuser 到 box ----------
+	-- cage.c:158 / sway 都是「Unable to drop root ... refusing to start」：这两个
+	-- 合成器要求调用者不是 root（它们要 setuid 回原用户来跑客户端）。桌面本身必须
+	-- 是 root（DRM master + /dev/input 独占），所以合成器这一层单独降权：box
+	-- (uid 1000, 在 video/render/input 组) 只为跑 cage/sway/chromium/微信而存在。
+	-- AS_BOX 里带 exec，后面直接接 `dbus-run-session -- ...`；
+	-- XDG_RUNTIME_DIR 必须存在且属 box，开机 /run/user/1000 不会自己冒出来，故前置 install -d。
+	-- WLR_XWAYLAND=/bin/true：盒上没有 /usr/bin/Xwayland，cage 不设它会起不来。
+	local AS_BOX = "install -d -m 700 -o box -g box /run/user/1000; "
+		.. "exec runuser -u box -- env HOME=/home/box "
+		.. "XDG_RUNTIME_DIR=/run/user/1000 WLR_XWAYLAND=/bin/true "
 	-- 浏览器：cage 独占 DRM + chromium kiosk。这台盒子上 cog/WPE 已经不在系统里了
 	-- （dpkg 无 cog、全盘无 cog 二进制），cage+chromium 是还能跑通的直出路线。
 	if exists("/usr/bin/cage") and exists("/usr/bin/chromium") then
@@ -349,15 +365,21 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 				-- /opt/desktop/deploy/browser-nav.js 注入每个 page target，见该脚本头注释）
 				"(setsid nohup luajit /opt/desktop/deploy/navinject.lua "
 				.. ">>/tmp/navinject.log 2>&1 </dev/null &); "
-				.. "exec dbus-run-session -- cage -- chromium --kiosk --no-sandbox "
+				-- cage 和 sway 都拒绝以 root 起（"Unable to drop root ... refusing to
+				-- start"，cage.c:158）：它们是给多用户桌面用的，要 setuid 回调用者。
+				-- 所以合成器一律 runuser 到 box（uid 1000，video/render/input 组），
+				-- 桌面本身仍是 root（它要 DRM master 和 /dev/input 独占）。
+				.. AS_BOX
+				.. "dbus-run-session -- cage -- chromium --kiosk --no-sandbox "
 				-- lang/translate：cage 直接起没有 locale，chromium 会判定页面是外语，
 				-- 右上角弹「翻译成英语」气泡盖住页面，一并关掉
 				.. "--lang=zh-CN --accept-lang=zh-CN,zh "
 				.. "--disable-features=Translate,TranslateUI "
 				.. "--disable-dev-shm-usage --ozone-platform=wayland "
-				-- 代理：盒上 mihomo(127.0.0.1:7890) 在跑，走它才能开 youtube/github；
-				-- 不加这段 chromium 是直连，连 SYN-SENT 卡死 → 用户看到「点了打不开」
-				.. "--proxy-server=http://127.0.0.1:7890 "
+				-- 代理：盒上 mihomo 的混合口在跑，走它才能开 youtube/github；
+				-- 端口别写死 7890：digilink 的 mihomo 实际听 2080（ss -ltnp 实测），
+				-- 写错的后果是 chromium 往一个没人的端口发 CONNECT，页面卡死白屏。
+				.. "--proxy-server=" .. M.proxy .. " "
 				-- keybd 的 browser app 要读当前 url 才能判断「回首页 / 退出」：
 				-- 只监听 127.0.0.1，不对外网暴露
 				.. "--remote-debugging-port=9222 "
@@ -374,13 +396,13 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 		add_app({
 			name = "微信", kind = "wechat", meta = "聊天",
 			cmd = env("DESKTOP_WECHAT_CMD",
-				"exec dbus-run-session -- sway -c /opt/desktop/wechat.conf"),
+				AS_BOX .. "dbus-run-session -- sway -c /opt/desktop/wechat.conf"),
 		})
 	elseif exists("/opt/wechat/wechat") then
 		add_app({
 			name = "微信", kind = "wechat", meta = "聊天",
 			cmd = env("DESKTOP_WECHAT_CMD",
-				"exec dbus-run-session -- cage -- /opt/wechat/wechat --no-sandbox "
+				AS_BOX .. "dbus-run-session -- cage -- /opt/wechat/wechat --no-sandbox "
 				.. "--ozone-platform=wayland --disable-dev-shm-usage "
 				.. "--window-size=1280,720 --start-maximized"),
 		})
