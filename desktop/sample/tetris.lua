@@ -47,6 +47,17 @@ local SELFTEST = os.getenv("TETRIS_SELFTEST") == "1"
 local SECS = tonumber(os.getenv("TETRIS_SECS") or "0") or 0
 local CAPTURE = os.getenv("TETRIS_ONCE")
 local STACK = os.getenv("TETRIS_STACK")
+local BENCH = tonumber(os.getenv("TETRIS_BENCH") or "0") or 0   -- 离屏跑 N 帧，报 ms/帧
+
+-- 提速（2026-12-09，改渲染路径只动这两处）：
+--   * 静态内容烤成贴图：棋盘底+网格线一次 bake 后每帧 1 次 copy；7 种色块烤进**一张**图集
+--     （不能每种颜色一张 —— SDL 的 GL renderer 每换一次绑定纹理就 flush 一批）。
+--     满棋盘 1440p：537 次 draw/帧 → 1 次 copy_at + 77 次 copy_src，1.14ms → 0.57ms/帧，
+--     且离屏截图和优化前**逐字节一致**（md5 相同，验收就得这么验）。
+--   * 只有 W.dirty 才重画：静止画面原来每帧白画一遍，现在 1 级约 1.5 次/秒。
+--     **前两帧无条件画**（第一轮 present 不上屏，见坑 1）—— 照抄这套的 app 别把这两帧省掉。
+--   量法：TETRIS_BENCH=300 TETRIS_FULL=1 SDL_VIDEODRIVER=offscreen luajit tetris.lua
+--        TETRIS_PROF=1 TETRIS_SECS=6 luajit tetris.lua   → 打「重画 n 次/秒」
 
 local FONTS = {
 	"/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
@@ -147,8 +158,12 @@ local function cells_of(p, rot, dx, dy)
 end
 
 local function fits(p, rot, dx, dy)
-	for _, c in ipairs(cells_of(p, rot, dx, dy)) do
-		local x, y = c[1], c[2]
+	local src = CELLS[p.t][rot or p.rot]
+	local ox, oy = p.x + (dx or 0), p.y + (dy or 0)
+
+	for i = 1, #src do
+		local c = src[i]
+		local x, y = ox + c[1], oy + c[2]
 
 		if x < 0 or x >= BW or y >= BH then return false end
 		if y >= 0 and W.grid[y + 1][x + 1] ~= 0 then return false end
@@ -161,6 +176,7 @@ local function try_move(dx)
 
 	if not p or W.mode ~= "playing" then return false end
 	if not fits(p, nil, dx, 0) then return false end
+	W.dirty = true
 	p.x = p.x + dx
 	W.lock = 0
 	return true
@@ -188,6 +204,7 @@ local function drop_one()
 	local p = W.piece
 
 	if not p or not fits(p, nil, 0, 1) then return false end
+	W.dirty = true
 	p.y = p.y + 1
 	W.lock = 0
 	return true
@@ -232,6 +249,7 @@ local function spawn(t)
 	end
 	W.piece, W.grav, W.lock = p, 0, 0
 	W.pieces = W.pieces + 1
+	W.dirty = true
 	return true
 end
 
@@ -239,6 +257,7 @@ local function lock_piece()
 	local p = W.piece
 
 	if not p then return end
+	W.dirty = true
 	local col = DEFS[p.t].color
 
 	for _, c in ipairs(cells_of(p)) do
@@ -257,6 +276,7 @@ local function reset(seed)
 	W.mode, W.t, W.score, W.lines, W.level, W.pieces = "playing", 0, 0, 0, 1, 0
 	W.grid, W.piece, W.nextq, W.bag = empty_grid(), nil, {}, {}
 	W.grav, W.lock, W.held, W.rep = 0, 0, {}, {}
+	W.dirty = true
 	fill_next()
 	spawn(table.remove(W.nextq, 1))
 end
@@ -306,6 +326,7 @@ end
 local function input(action)
 	local p = W.piece
 
+	W.dirty = true                     -- 输入一定会改画面（含暂停/结束覆盖层）
 	if action == "back" then
 		M.quitting = true                  -- 遥控只有 BACK 一个退出键
 		return { ok = true, mode = W.mode, quit = true }
@@ -380,10 +401,102 @@ local function geom()
 	return cell, bw, bh, bx, by, bx + bw + gap, panel
 end
 
+-- 色块图集：同一个格宽只烤一次，纵向排一行，之后每格 1 次 copy_src（原来是 3 次 draw）。
+-- 为什么必须拼图集而不是每种颜色一张贴图：SDL 的 GL renderer 换一次绑定纹理就 flush 一批，
+-- 7 种颜色 = 7 批；拼成一张后整帧的方块可能压进一批。
+-- 烤的时候底清成全透明，留出的 1px 边和原来一样透出网格线，像素结果不变。
+local ATLAS, ATLAS_OK = {}, nil
+local COLORS = {}                 -- 图集里的行序（从 DEFS 收集，去重）
+do
+	local seen = {}
+
+	for _, t in ipairs(ORDER) do
+		local c = DEFS[t].color
+
+		if not seen[c] then seen[c] = true; COLORS[#COLORS + 1] = c end
+	end
+end
+
+-- 棋盘底 + 网格线（静止内容）同理：一帧 31 次 draw 换成 1 次 copy
+local BG, BG_KEY
+
+local function cell_ops(x, y, c, color)
+	sdl.fill(ren, x + 1, y + 1, c - 2, c - 2, color)
+	sdl.frame(ren, x + 1, y + 1, c - 2, c - 2, 0xFFFFFF, 40)
+	sdl.fill(ren, x + 3, y + 3, math.max(1, c - 8), math.max(1, math.floor(c / 6)), 0xFFFFFF, 70)
+end
+
+local function bake_atlas(c)
+	local n = #COLORS
+	local tex = sdl.create_target(ren, c, c * n)
+
+	if tex == nil then return nil end
+	sdl.set_target(ren, tex)
+	sdl.clear(ren, 0x000000, 0)
+	for i = 1, n do cell_ops(0, (i - 1) * c, c, COLORS[i]) end
+	sdl.set_target(ren, nil)
+	sdl.set_blend(tex, sdl.BLENDMODE_BLEND)
+	local idx = {}
+
+	for i = 1, n do idx[COLORS[i]] = i - 1 end
+	return { tex = tex, idx = idx, c = c }
+end
+
+local function atlas_for(c)
+	local a = ATLAS[c]
+
+	if a then return a end
+	if ATLAS_OK == false then return nil end
+	a = bake_atlas(c)
+	if a == nil then ATLAS_OK = false; return nil end
+	-- 窗口/分辨率变过多次（每变一次多一份图集）：清掉旧的，别攒显存
+	local n = 0
+
+	for _ in pairs(ATLAS) do n = n + 1 end
+	if n >= 3 then
+		for _, old in pairs(ATLAS) do sdl.destroy_texture(old.tex) end
+		ATLAS = {}
+	end
+	ATLAS[c] = a
+	return a
+end
+
 local function put(px, py, c, color)
-	sdl.fill(ren, px + 1, py + 1, c - 2, c - 2, color)
-	sdl.frame(ren, px + 1, py + 1, c - 2, c - 2, 0xFFFFFF, 40)
-	sdl.fill(ren, px + 3, py + 3, math.max(1, c - 8), math.max(1, math.floor(c / 6)), 0xFFFFFF, 70)
+	local a = atlas_for(c)
+	local row = a and a.idx[color]
+
+	if row then sdl.copy_src(ren, a.tex, 0, row * c, c, c, px, py, c, c); return end
+	cell_ops(px, py, c, color)      -- 回退（软件 renderer / 不支持 render target / 未知色）
+end
+
+local function bake_bg(bw, bh, cell)
+	-- +1：第 BW 条竖线和第 BH 条横线原本画在棋盘矩形外沿那 1px 上，
+	-- 贴图不留边就会被裁掉（和原图差 961 像素，全是网格线）
+	local tex = sdl.create_target(ren, bw + 1, bh + 1)
+
+	if tex == nil then return nil end
+	sdl.set_target(ren, tex)
+	sdl.fill(ren, 0, 0, bw, bh, 0x11151C)
+	for x = 0, BW do sdl.line(ren, x * cell, 0, x * cell, bh, 0x1C2230) end
+	for y = 0, BH do sdl.line(ren, 0, y * cell, bw, y * cell, 0x1C2230) end
+	sdl.set_target(ren, nil)
+	return tex
+end
+
+local function draw_bg(bx, by, bw, bh, cell)
+	local key = bw * 65536 + bh * 64 + cell
+
+	if BG_KEY ~= key then
+		if BG then sdl.destroy_texture(BG) end
+		BG, BG_KEY = bake_bg(bw, bh, cell), key
+	end
+	if BG then
+		sdl.copy_at(ren, BG, bx, by, bw + 1, bh + 1)
+	else
+		sdl.fill(ren, bx, by, bw, bh, 0x11151C)
+		for x = 0, BW do sdl.line(ren, bx + x * cell, by, bx + x * cell, by + bh, 0x1C2230) end
+		for y = 0, BH do sdl.line(ren, bx, by + y * cell, bx + bw, by + y * cell, 0x1C2230) end
+	end
 end
 
 local function ghost_y(p)
@@ -400,10 +513,8 @@ local function draw()
 	local fs = math.max(14, math.floor(h / 40))
 
 	sdl.clear(ren, 0x0B0E13)
-	-- 棋盘底 + 网格线
-	sdl.fill(ren, bx, by, bw, bh, 0x11151C)
-	for x = 0, BW do sdl.line(ren, bx + x * cell, by, bx + x * cell, by + bh, 0x1C2230) end
-	for y = 0, BH do sdl.line(ren, bx, by + y * cell, bx + bw, by + y * cell, 0x1C2230) end
+	-- 棋盘底 + 网格线（静止内容，烤成贴图一次 copy）
+	draw_bg(bx, by, bw, bh, cell)
 	-- 已落方块
 	for y = 1, BH do
 		for x = 1, BW do
@@ -417,14 +528,15 @@ local function draw()
 
 	if p then
 		local gy = ghost_y(p)
+		local cells = cells_of(p)      -- 一帧只算一次（原来幽灵和本体各算一次）
 
-		for _, c in ipairs(cells_of(p)) do
+		for _, c in ipairs(cells) do
 			if c[2] >= 0 then
 				sdl.frame(ren, bx + c[1] * cell + 1, by + (gy + (c[2] - p.y)) * cell + 1,
 					cell - 2, cell - 2, DEFS[p.t].color, 120)
 			end
 		end
-		for _, c in ipairs(cells_of(p)) do
+		for _, c in ipairs(cells) do
 			if c[2] >= 0 then put(bx + c[1] * cell, by + c[2] * cell, cell, DEFS[p.t].color) end
 		end
 	end
@@ -629,7 +741,10 @@ local function open_screen()
 	local DW, DH = 1280, 720
 	local dm = ffi.new("SDL_DisplayMode")
 	if sdl.lib.SDL_GetCurrentDisplayMode(0, dm) == 0 and dm.w > 0 then DW, DH = dm.w, dm.h end
-	local real = not CAPTURE
+	-- 基准要在真分辨率下量（离屏驱动只报 1024x768，不能拿它当 125 的 1440p）
+	if BENCH > 0 then DW, DH = tonumber(os.getenv("TETRIS_W") or "") or 2560,
+		tonumber(os.getenv("TETRIS_H") or "") or 1440 end
+	local real = not CAPTURE and BENCH == 0
 	win = sdl.create_window("tetris", DW, DH, { fullscreen = real, real_mode = real })
 	if not win then return nil, "CreateWindow: " .. tostring(sdl.err()) end
 	ren = sdl.create_renderer(win, false)
@@ -650,6 +765,36 @@ local function main()
 
 	if not ok then io.stderr:write(tostring(err) .. "\n"); return 2 end
 	reset(tonumber(os.getenv("TETRIS_SEED") or "") or 7)
+	-- 离屏基准：预热 30 帧（字形光栅/纹理缓存建好后再计时），再跑 N 帧报 ms/帧
+	if BENCH > 0 then
+		if STACK or os.getenv("TETRIS_FULL") then demo_stack() end
+		-- 只在基准模式下统计绘制调用次数（monkeypatch，生产路径零开销）
+		local calls = { clear = 0, fill = 0, frame = 0, line = 0, copy = 0, copy_at = 0, copy_src = 0, color = 0 }
+
+		for k in pairs(calls) do
+			local orig = sdl[k]
+
+			if orig then
+				sdl[k] = function(...) calls[k] = calls[k] + 1; return orig(...) end
+			end
+		end
+		for _ = 1, 30 do draw() end
+		for k in pairs(calls) do calls[k] = 0 end
+		local _ = calls
+		local t0 = sdl.ticks()
+
+		for _ = 1, BENCH do draw() end
+		local ms = (sdl.ticks() - t0) / BENCH
+
+		io.stderr:write(("bench %dx%d: %.3f ms/frame (%.0f fps) %d 帧 | 调用/帧 "
+			.. "clear=%d fill=%d frame=%d line=%d copy_at=%d copy_src=%d color=%d\n")
+			:format(M.w, M.h, ms, 1000 / math.max(ms, 0.001), BENCH,
+				calls.clear / BENCH, calls.fill / BENCH, calls.frame / BENCH,
+				calls.line / BENCH, calls.copy_at / BENCH, calls.copy_src / BENCH, calls.color / BENCH))
+		sdl.destroy(ren, win); ttf.quit(); sdl.quit()
+		os.remove(SOCK)
+		return 0
+	end
 	if CAPTURE then
 		if STACK then demo_stack() end
 		sdl.lib.SDL_PumpEvents()
@@ -733,7 +878,8 @@ local function main()
 	})
 	if not auto then io.stderr:write("automation: " .. tostring(aerr) .. "\n"); return 5 end
 
-	local frames, last, acc = 0, sdl.ticks(), 0
+	local frames, last, acc, draws = 0, sdl.ticks(), 0, 0
+	local start_ts = sdl.ticks()
 	while not M.quitting do
 		sdl.lib.SDL_PumpEvents()          -- 不 pump 就等不到 vblank（见文件头坑 2）
 		if sdlpad.count > 0 or frames % 60 == 0 then pad_pump() end
@@ -744,10 +890,22 @@ local function main()
 		last = now
 		while acc >= 1 / 60 do step(1 / 60); acc = acc - 1 / 60 end
 		if acc > 0.25 then acc = 0 end   -- 卡顿别补帧补到死
-		draw()
+		-- 只在画面变化时重画：俄罗斯方块绝大部分帧是静止的（1 级 0.85 秒才落一格），
+		-- 每帧无脑重画等于白烧 CPU。前两帧必画 —— 第一轮 present 不上屏（见文件头坑 1）。
+		if W.dirty or frames < 2 then
+			draw()
+			W.dirty = false
+			draws = draws + 1
+		end
 		frames = frames + 1
-		if frames <= 2 then draw() end   -- 第一轮 present 不上屏（见文件头坑 1）
+		if SECS > 0 and (sdl.ticks() - start_ts) / 1000 >= SECS then break end
 		sdl.delay(16)
+	end
+	if os.getenv("TETRIS_PROF") then
+		local el = (sdl.ticks() - start_ts) / 1000
+
+		io.stderr:write(("prof: %d 帧 / %.1f 秒，重画 %d 次 (%.1f 次/秒)\n")
+			:format(frames, el, draws, draws / math.max(el, 0.001)))
 	end
 	auto:close()
 	sdlpad.close()

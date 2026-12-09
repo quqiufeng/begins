@@ -97,6 +97,7 @@ SDL_Texture *SDL_CreateTextureFromSurface(SDL_Renderer *r, SDL_Surface *s);
 void SDL_DestroyTexture(SDL_Texture *t);
 int SDL_UpdateTexture(SDL_Texture *t, const SDL_Rect *rect, const void *pixels, int pitch);
 int SDL_QueryTexture(SDL_Texture *t, uint32_t *format, int *access, int *w, int *h);
+int SDL_SetRenderTarget(SDL_Renderer *r, SDL_Texture *t);
 
 SDL_RWops *SDL_RWFromFile(const char *file, const char *mode);
 SDL_Surface *SDL_LoadBMP_RW(SDL_RWops *src, int freesrc);
@@ -141,6 +142,7 @@ M.RENDERER_PRESENTVSYNC = 0x4
 
 M.TEXTUREACCESS_STATIC = 0
 M.TEXTUREACCESS_STREAMING = 1
+M.TEXTUREACCESS_TARGET = 2
 M.BLENDMODE_NONE = 0
 M.BLENDMODE_BLEND = 1
 
@@ -283,7 +285,7 @@ function M.destroy(ren, win)
 end
 
 -- ---- 画 ----
-local rect = ffi.new("SDL_Rect")
+local rect, rect2 = ffi.new("SDL_Rect"), ffi.new("SDL_Rect")
 
 local function set(r, x, y, w, h)
 	r.x, r.y, r.w, r.h = x, y, w, h
@@ -292,16 +294,23 @@ end
 M.rect = set
 M._tmp = rect
 
-function M.color(ren, rgb, a)
-	local r = math.floor(rgb / 65536) % 256
-	local g = math.floor(rgb / 256) % 256
-	local b = rgb % 256
+-- 绘制状态缓存：矩阵里同色连续成片（棋盘底 30 条线同色、色块 3 笔里有 2 笔白），
+-- 每帧 200+ 次 SDL_SetRenderDrawColor 里绝大半是重复值，直接吃掉。
+-- 只按 renderer 记一份，且只由本模块写 —— 外部没人直接碰 lib.SDL_SetRenderDrawColor。
+local last_color = setmetatable({}, { __mode = "k" })
 
-	return lib.SDL_SetRenderDrawColor(ren, r, g, b, a or 255)
+function M.color(ren, rgb, a)
+	a = a or 255
+	local key = rgb * 256 + a
+
+	if last_color[ren] == key then return 0 end
+	last_color[ren] = key
+	return lib.SDL_SetRenderDrawColor(ren, math.floor(rgb / 65536) % 256,
+		math.floor(rgb / 256) % 256, rgb % 256, a)
 end
 
-function M.clear(ren, rgb)
-	M.color(ren, rgb)
+function M.clear(ren, rgb, a)
+	M.color(ren, rgb, a)
 	return lib.SDL_RenderClear(ren)
 end
 
@@ -334,6 +343,17 @@ function M.copy(ren, tex, dst)
 	lib.SDL_RenderCopy(ren, tex, nil, set(rect, dst.x, dst.y, dst.w, dst.h))
 end
 
+-- 同 M.copy，但不让调用方每格 new 一张表（满棋盘一帧 200 次，GC 不划算）
+function M.copy_at(ren, tex, x, y, w, h)
+	lib.SDL_RenderCopy(ren, tex, nil, set(rect, x, y, w, h))
+end
+
+-- 带源矩形的 copy（图集取块）：SDL 的 GL renderer 每换一次绑定纹理就要 flush 一批，
+-- 把同尺寸的小图拼成一张图集再切，整帧才可能压成一次批处理。
+function M.copy_src(ren, tex, sx, sy, sw, sh, dx, dy, dw, dh)
+	lib.SDL_RenderCopy(ren, tex, set(rect, sx, sy, sw, sh), set(rect2, dx, dy, dw, dh))
+end
+
 function M.copy_ex(ren, tex, dst, angle)
 	lib.SDL_RenderCopyEx(ren, tex, nil, set(rect, dst.x, dst.y, dst.w, dst.h),
 		angle or 0, nil, 0)
@@ -350,6 +370,17 @@ end
 function M.create_texture(ren, w, h)
 	return lib.SDL_CreateTexture(ren, M.PIXELFORMAT_ABGR8888,
 		M.TEXTUREACCESS_STREAMING, w, h)
+end
+
+-- 渲染目标纹理：先画一次，之后每帧一次 RenderCopy 贴回来。
+-- 静态内容（棋盘底/网格线/色块）用它把几百次 draw 换成几次 copy。
+function M.create_target(ren, w, h)
+	return lib.SDL_CreateTexture(ren, M.PIXELFORMAT_ABGR8888,
+		M.TEXTUREACCESS_TARGET, w, h)
+end
+
+function M.set_target(ren, tex)
+	return lib.SDL_SetRenderTarget(ren, tex)
 end
 
 function M.texture_from_surface(ren, surf)
