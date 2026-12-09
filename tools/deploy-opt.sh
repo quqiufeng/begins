@@ -165,6 +165,8 @@ desktop/bin/wx-calib.lua                        /opt/desktop/bin/wx-calib.lua   
 desktop/bin/wx-layout.lua                       /opt/desktop/bin/wx-layout.lua                    755
 desktop/bin/wx-login.lua                        /opt/desktop/bin/wx-login.lua                     755
 desktop/bin/wx.lua                              /opt/desktop/bin/wx.lua                           755
+# 新消息检测器（inotify + WAL body 哈希，不 OCR）：125 由 box 用户跑，装到 /opt/wechat/bin
+desktop/bin/wx-detect.lua                       /opt/wechat/bin/wx-detect.lua                     755
 desktop/bin/wxmouse.lua                         /opt/desktop/bin/wxmouse.lua                      755
 desktop/bin/wx-pin.lua                          /opt/desktop/bin/wx-pin.lua                       644
 # 目录同步：本地目录/  远端目录/  默认权限  find -name 模式（省略=*.lua）
