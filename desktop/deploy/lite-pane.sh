@@ -9,6 +9,12 @@
 # 为什么必须是 root 起 foot：lite 的代码、模型、记忆都在 root 家目录，box 用户读
 # 不了；而 root 连 box 的 wayland socket 没问题（CAP_DAC_OVERRIDE 绕过 /run/user/
 # 1000 的 0700）。所以这个脚本由 lite-pane.service（root）拉起，不写进 wechat.conf。
+#
+# 2026-12-09 19:42 修：这里以前判「mem.lock 被占 → 加 --readonly」，那是**错的**。
+#   serve 常驻持锁，于是侧栏永运只读，收进来的每一轮 turns/remember 全被丢掉。
+#   正解是 lite 自带的 attach（lua/main.lua:23 `lite attach --port 8765`）：
+#   侧栏只是 serve 的前端，agent 只有 serve 一个，记忆正常落盘。
+#   只有 serve 没在跑时才自己起独立 TUI（那时锁是空的，抢得到）。
 set -u
 
 WL=${WL_DISPLAY_SOCK:-/run/user/1000/wayland-1}
@@ -21,13 +27,16 @@ while [ ! -S "$WL" ] && [ "$i" -lt 40 ]; do sleep 0.5; i=$((i + 1)); done
 if [ ! -S "$WL" ]; then say "wayland socket 没出现（$WL），退出"; exit 0; fi
 
 LITE=${LITE_BIN:-/root/.local/share/lite/tools/lite}
-MEMLOCK=${MEMLOCK_PATH:-/opt/lite/mem.lock}
+SERVE_PORT=${LITE_SERVE_PORT:-8765}
 ARGS=${LITE_ARGS:-}
-# mem.lock 被常驻 serve 抱着 → TUI 必须 --readonly，否则 rc=3 当场自退
-# （跟 deploy/lite.sh 同一套判据）。
-if [ -e "$MEMLOCK" ] && ! flock -n "$MEMLOCK" -c true 2>/dev/null; then
-	ARGS="$ARGS --readonly"
-	say "mem.lock 被占用（$(cat "$MEMLOCK" 2>/dev/null)）→ --readonly"
+
+# serve 在线 → attach（唯一 agent 在 serve，记忆正常写）。
+# serve 不在 → 独立 TUI；此时 mem.lock 理论上空着，抢得到。
+if curl -sf -m 2 -o /dev/null "http://127.0.0.1:$SERVE_PORT/health" 2>/dev/null; then
+	ARGS="$ARGS attach --port $SERVE_PORT"
+	say "serve 在线(:$SERVE_PORT) → attach（不再 --readonly）"
+else
+	say "serve 不在线(:$SERVE_PORT) → 起独立 TUI"
 fi
 
 mkdir -p /root/.local/share/lite/ws
