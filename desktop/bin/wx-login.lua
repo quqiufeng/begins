@@ -115,19 +115,27 @@ int dup2(int oldfd, int newfd);
 void _exit(int code);
 int setenv(const char *name, const char *value, int overwrite);
 int access(const char *path, int mode);
+
+/* 解码 grabplane 出的 PNG：只用 libz.so.1 的 uncompress（IDAT 是 zlib 流） */
+int uncompress(unsigned char *dest, unsigned long *destLen,
+               const unsigned char *source, unsigned long sourceLen);
 ]]
 
 local AF_UNIX, SOCK_STREAM = 1, 1
 local O_RDONLY, O_WRONLY, O_CREAT = 0, 1, 64
 local LOCK_EX, LOCK_NB = 2, 4
 
-local GRAB = os.getenv("WX_GRAB") or "/usr/bin/grim"
-local OUTPUT = os.getenv("WX_OUTPUT") or "HDMI-A-1"
+-- 抓屏一律走盒子的**系统截图** /root/shot.sh（它自己按「屏幕归谁」分档：
+-- desktop 在跑走 app.capture，没人占屏走 grabplane 抓主平面）。微信起来后
+-- desktop 已交出显示器，shot.sh 落到 grabplane 那档，抓到的就是 sway 合成结果。
+-- 2026-12-09 23:59 事故：原来这儿写死 `grim -o HDMI-A-1`，那个输出名在微信的
+-- sway 里根本不存在 → 每帧 rc=1 → 状态机永远 ERROR → 一个键都不发。
+local SHOT = os.getenv("WX_SHOT") or "/root/shot.sh"
 local LOG = os.getenv("WX_LOG") or "/tmp/wx-login.log"
 local LOCKFILE = "/tmp/wx-login.lock"
 -- 同目录的兄弟脚本（wxmouse.lua）：真点击要借它，见 click_login
 local SCRIPT = (arg and arg[0] or "wx-login.lua"):match("^(.*)/") or "/opt/desktop/bin"
-local PPM_TMP = "/tmp/wx-login.ppm"
+local FRAME_TMP = os.getenv("WX_TMP") or "/tmp/wx-login.png"
 
 --------------------------------------------------------------------- 日志
 
@@ -628,9 +636,86 @@ local function spawn(argv)
   return pid
 end
 
+--------------------------------------------------------------------- PNG 读入
+
+-- shot.sh / grabplane 出的是 PNG，且是 **color type 2 (RGB)、filter 0 (None)、
+-- 非交错**（见 tools/chrome3/grabplane.c：每行首字节 filter=0，compress2 一次）。
+-- 所以不用实现完整 PNG 解码：拼 IDAT → uncompress 一次 → 每行砍掉头 1 字节，
+-- 剩下的就是连续 RGB。真遇到别的类型直接报错，不猜。
+local zlib = nil
+local function read_png(path)
+  local fd = C.open(path, O_RDONLY)
+  if fd < 0 then return nil, "open " .. path .. " failed" end
+  local cap = 64 * 1024 * 1024
+  local buf = ffi.new("uint8_t[?]", cap)
+  local total = 0
+  while total < cap do
+    local n = tonumber(C.read(fd, buf + total, cap - total))
+    if n <= 0 then break end
+    total = total + n
+  end
+  C.close(fd)
+  if total < 8 then return nil, "PNG 太小" end
+  if not (buf[0] == 0x89 and buf[1] == 0x50 and buf[2] == 0x4E and buf[3] == 0x47) then
+    return nil, "不是 PNG"
+  end
+
+  local be32 = function(o)      -- 大端 32 位
+    return buf[o] * 16777216 + buf[o+1] * 65536 + buf[o+2] * 256 + buf[o+3]
+  end
+
+  local W, H, depth, ctype, interlace = nil, nil, nil, nil, nil
+  local idat, idatn = ffi.new("uint8_t[?]", cap), 0
+  local pos = 8
+  while pos + 8 <= total do
+    local len = be32(pos)
+    local typ = ffi.string(buf + pos + 4, 4)
+    local data = pos + 8
+    if typ == "IHDR" then
+      W, H = be32(data), be32(data + 4)
+      depth, ctype, interlace = buf[data+8], buf[data+9], buf[data+12]
+    elseif typ == "IDAT" then
+      ffi.copy(idat + idatn, buf + data, len)
+      idatn = idatn + len
+    elseif typ == "IEND" then
+      break
+    end
+    pos = data + len + 4
+  end
+  if not W then return nil, "PNG 没有 IHDR" end
+  if depth ~= 8 or ctype ~= 2 or interlace ~= 0 then
+    return nil, string.format("PNG 类型不支持（depth=%s ctype=%s interlace=%s）",
+      tostring(depth), tostring(ctype), tostring(interlace))
+  end
+  if idatn == 0 then return nil, "PNG 没有 IDAT" end
+
+  -- 盒上只有运行时库 libz.so.1（没有 -dev 的 libz.so 软链），先试带版本号的名字
+  if not zlib then
+    zlib = ffi.load("libz.so.1")
+  end
+  local stride = W * 3
+  local rawsz = (stride + 1) * H
+  local raw = ffi.new("uint8_t[?]", rawsz)
+  local dlen = ffi.new("unsigned long[1]", rawsz)
+  local rc = zlib.uncompress(raw, dlen, idat, idatn)
+  if rc ~= 0 then return nil, "inflate 失败 rc=" .. rc end
+  if tonumber(dlen[0]) ~= rawsz then
+    return nil, string.format("解压长度不符：要 %d 得 %d", rawsz, tonumber(dlen[0]))
+  end
+
+  -- 每行头 1 字节是 filter，必须是 0（None）；不是就说明盒子上的 grabplane 变了
+  local px = ffi.new("uint8_t[?]", stride * H)
+  for y = 0, H - 1 do
+    local src = raw + y * (stride + 1)
+    if src[0] ~= 0 then return nil, "PNG 出现 filter=" .. src[0] .. "（grabplane 改过？）" end
+    ffi.copy(px + y * stride, src + 1, stride)
+  end
+  return px, W, H, 1
+end
+
 --------------------------------------------------------------------- PPM 读入
 
--- grim -t ppm 出的是 P6：魔数、宽、高、maxval，各自以空白分隔，可能有 # 注释。
+-- 只有测试钩子（--ppm 喂文件）还走这条路：grim -t ppm 出的是 P6。
 -- 像素紧跟 maxval 后那一个空白字节。字节序 RGB，每像素 3 字节，行间无 padding。
 local function read_ppm(path)
   local fd = C.open(path, O_RDONLY)
@@ -824,9 +909,61 @@ local function classify(f, H)
     if (f.green_n or 0) > 0 and cluster then return "LOGIN" end
     return "WAIT"
   end
+  -- 启动白屏闸：微信刚起来那一两帧整屏近纯白（实测 white=0.9962）且色彩抖动大
+  -- （trans=82）—— 那是窗口还没绘制。2026-12-09 23:53 就是这一帧被下面那条
+  -- 判成 MAIN 直接退出，等登录页真正画出来脚本已经走人，现象就是「点微信不自动
+  -- 点登录」。主界面实测 white≈0.72 且 trans≈0，白屏和主界面靠 white 上界分开。
+  if f.white > 0.99 and f.trans > 40 then return "WAIT" end
   if f.white > 0.5 and f.trans < 100 and f.c_black < 0.05 then return "MAIN" end
   if f.white > T_MAIN then return "MAIN" end
   return "WAIT"
+end
+
+------------------------------------------------------------------- 绿色按钮
+
+-- 抓屏原图里直接找**微信绿实心按钮**（登录按钮 #07C160 / #1AAD19 一族），
+-- 返回它在屏幕上的矩形中心。不走"先裁窗口再统计占比"那套：
+-- 2026-12-10 00:08 明明停在登录页（绿按钮就在 (617,546)），窗口裁框算出
+-- white=0.992 直接把 `white < 0.85` 那道闸卡死 → 判 WAIT → 一个键都不点。
+-- 判据只看几何：绿像素连成一块**实心矩形**（填充率 > 0.45、宽高比 1.5~8），
+-- 散落的绿点（在线圆点、绿头像、终端里的绿字）填充率极低，一律不算。
+local function find_green_btn(px, W, H)
+  local step = W > 1600 and 2 or 1
+  local x0, y0, x1, y1, n = nil, nil, nil, nil, 0
+  for y = 0, H - 1, step do
+    local row = y * W
+    for x = 0, W - 1, step do
+      local p = (row + x) * 3
+      local r, g, b = px[p], px[p + 1], px[p + 2]
+      -- 微信绿：G 明显高，R 很低，B 中低（#07C160 = 7,193,96）
+      if g > 140 and r < 130 and b < 190 and (g - r) > 60 and (g - b) > 30 then
+        n = n + 1
+        if not x0 or x < x0 then x0 = x end
+        if not x1 or x > x1 then x1 = x end
+        if not y0 or y < y0 then y0 = y end
+        if not y1 or y > y1 then y1 = y end
+      end
+    end
+  end
+  if not x0 then return nil end
+  local bw, bh = x1 - x0 + 1, y1 - y0 + 1
+  local cells = math.ceil(bw / step) * math.ceil(bh / step)
+  local fill = n / math.max(cells, 1)
+  local ratio = bw / math.max(bh, 1)
+  -- 按钮尺寸随缩放变，给宽区间；纯色块所以填充率高
+  if bw < 40 or bh < 14 or bw > W * 0.5 or bh > H * 0.18 then
+    return nil, string.format("绿块尺寸不像按钮 %dx%d fill=%.2f", bw, bh, fill)
+  end
+  if fill < 0.45 then
+    return nil, string.format("绿像素不成块 fill=%.2f %dx%d", fill, bw, bh)
+  end
+  if ratio < 1.5 or ratio > 9 then
+    return nil, string.format("绿块宽高比不像按钮 %.1f (%dx%d)", ratio, bw, bh)
+  end
+  return {
+    x = math.floor((x0 + x1) / 2), y = math.floor((y0 + y1) / 2),
+    w = bw, h = bh, x0 = x0, y0 = y0, x1 = x1, y1 = y1, fill = round(fill, 2),
+  }
 end
 
 local function fmt(f)
@@ -838,26 +975,50 @@ end
 
 local last_frame = nil       -- 复用缓冲，别每帧 new 32MB
 
-local function grab_ppm(dest)
-  if not ensure_wl() then return nil, "找不到 WAYLAND_DISPLAY / XDG_RUNTIME_DIR" end
-  local rc = run({ GRAB, "-t", "ppm", "-o", OUTPUT, dest }, true)
-  if rc ~= 0 then return nil, "grim 失败 rc=" .. tostring(rc) end
+-- 抓屏一律走**系统默认截图**：grim 不带 -o，抓合成器当前默认输出。
+-- 2026-12-09 23:59 事故：写死 `-o HDMI-A-1`，lite-pane 那个 sway 起来之后
+-- 每帧都 rc=1（登录页明明画好了），状态机永远拿到 ERROR，一个键都不发 ——
+-- 现象就是「点微信不自动点登录」。默认输出名/输出集随合成器变，交给 grim 自己挑。
+-- 只有默认抓失败时才退回点名抓一次（单输出场景两者等价，留着兼容老环境）。
+local function grab_frame(dest)
+  local rc = run({ SHOT, dest }, true)
+  if rc ~= 0 then return nil, SHOT .. " 失败 rc=" .. tostring(rc) end
+  -- shot.sh 出错时也可能留下半张图；它对成功是 echo 路径 + rc=0，这层再判一次
+  local fd = C.open(dest, O_RDONLY)
+  if fd < 0 then return nil, SHOT .. " 没产出 " .. dest end
+  C.close(fd)
   return true
 end
 
 local function probe_frame(W0, H0, ppm_in)
-  local path = ppm_in or PPM_TMP
+  local path = ppm_in or FRAME_TMP
   if not ppm_in then
-    local ok, err = grab_ppm(path)
+    local ok, err = grab_frame(path)
     if not ok then return { state = "ERROR", error = err } end
   end
-  local buf, W, H, base = read_ppm(path)
+  -- 抓屏是 PNG，喂进来的测试文件可能是 P6：按魔数分派
+  local fh = io.open(path, "rb")
+  local magic = fh and fh:read(4) or ""
+  if fh then fh:close() end
+  local buf, W, H, base
+  if magic:sub(1, 1) == "\137" then
+    buf, W, H, base = read_png(path)
+  else
+    buf, W, H, base = read_ppm(path)
+  end
   if not buf then return { state = "ERROR", error = W } end     -- 失败时 W 是错误串
   last_frame = buf
   -- 有微信窗口就按它的 rect 裁（主界面在左半屏，裁正中必误判），没有才退回正中
   local win = wechat_win()
   local f = stats(buf, W, H, base, win and win.rect or nil)
-  return { state = classify(f, H), features = f, W = W, H = H }
+  -- 绿按钮直接在**原图**上找，坐标就是屏幕坐标，不经过裁框缩放
+  local px = ffi.cast("const uint8_t *", buf) + (base - 1)
+  f.btn = find_green_btn(px, W, H)
+  local st = classify(f, H)
+  -- 找到实心绿按钮 = 登录页，这条压过一切像素占比判定（占比那套在 1440p 上
+  -- 已经被窗口白底带偏过一次：white=0.992 卡住 white<0.85 的闸）
+  if f.btn then st = "LOGIN" end
+  return { state = st, features = f, W = W, H = H }
 end
 
 --------------------------------------------------------------------- uinput 键盘
@@ -954,15 +1115,21 @@ end
 
 -- 缩略图 tw x th 对应屏幕上的 crop 区域 (ox,oy,cw,ch)
 local function click_login(W, H, f, dry)
-  if not f.green_xy then return nil, "没找到绿色登录按钮" end
-  local gx, gy = f.green_xy[1], f.green_xy[2]
-  -- 必须用 stats 那一帧存下的裁框，否则窗口不在正中时点偏
-  local c = last_crop or { ox = math.floor((W - math.min(1280, W)) / 2),
-                           oy = math.floor((H - math.min(720, H)) / 2),
-                           cw = math.min(1280, W), ch = math.min(720, H) }
-  local ox, oy, cw, ch = c.ox, c.oy, c.cw, c.ch
-  local sx = ox + gx * cw / TW
-  local sy = oy + gy * ch / TH
+  local sx, sy
+  if f.btn then
+    -- 原图实心绿块的中心，已经是屏幕坐标，不用再换算
+    sx, sy = f.btn.x, f.btn.y
+  else
+    if not f.green_xy then return nil, "没找到绿色登录按钮" end
+    local gx, gy = f.green_xy[1], f.green_xy[2]
+    -- 必须用 stats 那一帧存下的裁框，否则窗口不在正中时点偏
+    local c = last_crop or { ox = math.floor((W - math.min(1280, W)) / 2),
+                             oy = math.floor((H - math.min(720, H)) / 2),
+                             cw = math.min(1280, W), ch = math.min(720, H) }
+    local ox, oy, cw, ch = c.ox, c.oy, c.cw, c.ch
+    sx = ox + gx * cw / TW
+    sy = oy + gy * ch / TH
+  end
   if not dry then
     -- 真点击。2026-12-09 实测：微信 4.x 的「登录」按钮不吃 sway 的
     -- 「光标悬停 + uinput ENTER」那套（swaymsg cursor press 也无效），
@@ -1051,7 +1218,8 @@ local function main(argv)
 
   -- 等 sway 起来：这条链路被「点微信」在 wx-session.sh 之前就拉起了，
   -- 那时 wayland-1/sway-ipc 还不存在，早退就是 code=5 NOAPP（实测踩过）。
-  local wait_s = tonumber(os.getenv("WX_WAIT") or "90")
+  -- --ppm 是离线自验（喂一张现成图，本机没有 sway）：不等待
+  local wait_s = ppm_in and 0 or tonumber(os.getenv("WX_WAIT") or "90")
   local sway_ok = sway_connect()
   local waited = 0
   while not sway_ok and waited < wait_s do
@@ -1068,13 +1236,17 @@ local function main(argv)
   -- 立刻判 NOAPP 就白跑（同 sway 那条，实测踩过）。
   local win = wechat_win()
   local wwaited = 0
-  while not win and wwaited < 60 do
+  local win_wait = ppm_in and 0 or 60
+  while not win and wwaited < win_wait do
     sleep(1)
     wwaited = wwaited + 1
     win = wechat_win()
   end
   if wwaited > 0 and win then log("wechat 窗口等了 %d 秒", wwaited) end
-  if not win then
+  if not win and ppm_in then
+    log("--ppm 离线自验：没有 sway 窗口，按整屏正中裁剪统计")
+  end
+  if not win and not ppm_in then
     if do_launch then
       emit("launch")
       if not launch() then
@@ -1112,6 +1284,7 @@ local function main(argv)
     return ok and 0 or 4
   end
   local last, st, W, H = nil, nil, nil, nil
+  local main_hits = 0
   local deadline = os.time() + timeout
   local clicked = 0
 
@@ -1123,6 +1296,7 @@ local function main(argv)
       sleep(1.0)
     else
       st, W, H = s.state, s.W, s.H
+      if st ~= "MAIN" then main_hits = 0 end
       local f = s.features
       if st ~= last then
         emit("state", { state = st, feat = f })
@@ -1131,9 +1305,15 @@ local function main(argv)
       end
 
       if st == "MAIN" then
-        emit("result", { ok = true, code = 0, state = "MAIN", msg = "已进入主界面" })
-        key:close()
-        return 0
+        -- 单帧 MAIN 不算数：过渡帧（白屏/淡入）也会命中主界面判据。连中两帧
+        -- 才收工，中间隔 1 秒，真主界面稳得住，过渡帧会掉回 WAIT。
+        main_hits = main_hits + 1
+        if main_hits >= 2 or only_state then
+          emit("result", { ok = true, code = 0, state = "MAIN", msg = "已进入主界面" })
+          key:close()
+          return 0
+        end
+        sleep(1.0)
       elseif st == "LOGIN" then
         if only_state then
           emit("result", { ok = true, code = 0, state = "LOGIN", msg = "可一键登录（未执行）" })

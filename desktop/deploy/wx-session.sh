@@ -33,6 +33,19 @@ fi
 # -> wechat / wx-layout）继承。会话结束后残留进程一直攥着锁，下一次启动就被上面的
 # flock -n 判成"已有会话在跑"直接 exit 0 —— 现象是点微信毫无反应（2026-12-09 22:39 实测）。
 say "会话启动"
+
+# --- 1b) 后台点掉登录页的绿色按钮（用户口径：点微信 = 登录自动点） ---
+# 放在这里而不是 config.lua 的 cmd 里：launcher 会把 cmd 包成
+# `sh -c '<cmd>; echo $? >rc'`，末尾挂 `&` 就成了 `& ; echo` →
+# `sh: Syntax error: ";" unexpected`，会话根本起不来（2026-12-09 23:57）。
+# wx-login.lua 自己等 wayland / 微信窗口出现，点了就退，不常驻不轮询；
+# 它只在**原图上找到一块实心绿矩形**（填充率>0.45、167x35 那种）时才点，
+# 散落的绿点（在线圆点/绿头像）不成块，fill 过不了闸，一个像素都不碰。
+# 必须用 /opt/desktop/bin 这份：/opt/wechat/bin 那份是 12-09 的旧版（46KB），
+# 抓屏还写死 `grim -o HDMI-A-1` + 靠白色占比分类，每帧 rc=1 从不生效。
+( sleep 4; exec luajit /opt/desktop/bin/wx-login.lua --timeout 180 ) \
+	</dev/null >>/tmp/wx-login-auto.log 2>&1 9>&- &
+
 dbus-run-session -- sway -c /opt/desktop/wechat.conf 9>&-
 RC=$?
 say "sway 已退出 (rc=$RC)；不做 kill，wechat=$(pgrep -c -x wechat) wxl=$(pgrep -cf "wx-layout[.]lua")"
