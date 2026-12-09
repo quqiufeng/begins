@@ -125,6 +125,8 @@ local GRAB = os.getenv("WX_GRAB") or "/usr/bin/grim"
 local OUTPUT = os.getenv("WX_OUTPUT") or "HDMI-A-1"
 local LOG = os.getenv("WX_LOG") or "/tmp/wx-login.log"
 local LOCKFILE = "/tmp/wx-login.lock"
+-- 同目录的兄弟脚本（wxmouse.lua）：真点击要借它，见 click_login
+local SCRIPT = (arg and arg[0] or "wx-login.lua"):match("^(.*)/") or "/opt/desktop/bin"
 local PPM_TMP = "/tmp/wx-login.ppm"
 
 --------------------------------------------------------------------- 日志
@@ -936,8 +938,13 @@ local function click_login(W, H, f, dry)
   local sx = ox + gx * cw / TW
   local sy = oy + gy * ch / TH
   if not dry then
-    move_pointer(W, H, sx, sy)
-    sleep(0.35)
+    -- 真点击。2026-12-09 实测：微信 4.x 的「登录」按钮不吃 sway 的
+    -- 「光标悬停 + uinput ENTER」那套（swaymsg cursor press 也无效），
+    -- 只有 vmouse 的绝对坐标指针 + BTN_LEFT 能点进去。走 wxmouse.lua：
+    -- 常驻 vmoused 在跑就直接投指令（热设备，立刻生效），没在跑它自建。
+    spawn({ "/usr/local/bin/luajit", SCRIPT .. "/wxmouse.lua",
+            "click", tostring(math.floor(sx + 0.5)), tostring(math.floor(sy + 0.5)) })
+    sleep(0.6)
   end
   return sx, sy
 end
@@ -1016,11 +1023,31 @@ local function main(argv)
     end
   end
 
-  if not sway_connect() then
+  -- 等 sway 起来：这条链路被「点微信」在 wx-session.sh 之前就拉起了，
+  -- 那时 wayland-1/sway-ipc 还不存在，早退就是 code=5 NOAPP（实测踩过）。
+  local wait_s = tonumber(os.getenv("WX_WAIT") or "90")
+  local sway_ok = sway_connect()
+  local waited = 0
+  while not sway_ok and waited < wait_s do
+    sleep(1)
+    waited = waited + 1
+    sway_ok = sway_connect()
+  end
+  if waited > 0 then log("sway: 等了 %d 秒才连上", waited) end
+  if not sway_ok then
     log("sway: 连不上（SWAYSOCK 找不到），微信窗口与抓屏都做不了")
   end
 
+  -- 窗口再等一等：sway 刚起来的那 1 秒 wechat 还没 map 完，
+  -- 立刻判 NOAPP 就白跑（同 sway 那条，实测踩过）。
   local win = wechat_win()
+  local wwaited = 0
+  while not win and wwaited < 60 do
+    sleep(1)
+    wwaited = wwaited + 1
+    win = wechat_win()
+  end
+  if wwaited > 0 and win then log("wechat 窗口等了 %d 秒", wwaited) end
   if not win then
     if do_launch then
       emit("launch")
@@ -1101,7 +1128,8 @@ local function main(argv)
           key:close()
           return 0
         end
-        key:press("ENTER")
+        -- 真点击已经在 click_login 里发完（wxmouse 绝对指针 + BTN_LEFT），
+        -- 这里只等画面刷新再看状态；不再补 ENTER（补了就是两次输入）。
         sleep(2.0)
         local s2 = probe_frame(W, H, ppm_in)
         if s2.state and s2.state ~= "LOGIN" and s2.state ~= "ERROR" then
@@ -1166,6 +1194,14 @@ local function main(argv)
         return 0
       end
     end
+  end
+
+  -- 点了按钮、画面已到 MAIN：这就是成功，别报「超时」。
+  -- （2026-12-09 实测踩过：break 出循环后 last=MAIN 却走到这里，ok=false 骗人）
+  if st == "MAIN" then
+    emit("result", { ok = true, code = 0, state = "MAIN", msg = "已进入主界面" })
+    key:close()
+    return 0
   end
 
   local codes = { MAIN = 0, QR = 2, WAIT = 3 }
