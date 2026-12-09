@@ -409,10 +409,18 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 				-- 收到消息时唯一能被看见的 lite 就是 sway 里这个 foot 窗口。
 				-- 脚本自己等 wayland-1 出现，所以放在 sway 之前没问题。
 				-- 会话本体一律走 wx-session.sh，不要在这里直接起 sway：
-				-- 那脚本负责单实例、清 sway 死后留下的孤儿微信、优雅退出后快照
+				-- 那一版负责单实例、清 sway 死后留下的孤儿微信、优雅退出后快照
 				-- 登录态（/home/box/.xwechat-snap）。直接起 sway 就会出现
 				-- 「sway=0 但 wechat=1」的孤儿，下次启动撞掉登录态、掉扫码页。
+				--
+				-- 自动点「登录」就在这里，一次性、不常驻（2026-12-09 用户口径：
+				-- 用户点「微信」= 那条代码链路负责把登录点掉，不要另起守护进程）。
+				-- 后台跑 wx-login.lua：认画面 -> 绿按钮 -> vmouse 真点击 -> 退出；
+				-- 非 LOGIN 状态（已登录/等扫码）一个键都不发。放在 wx-session.sh
+				-- 之前，它会自己等 sway 起来；root 身份是因为 /dev/uinput 是 root 600。
 				"systemctl restart lite-pane.service >/dev/null 2>&1; "
+				.. "( /usr/local/bin/luajit /opt/desktop/bin/wx-login.lua --timeout 180"
+				.. " >/tmp/wx-login-auto.log 2>&1 & ) ; "
 				.. AS_BOX .. "/opt/desktop/bin/wx-session.sh"),
 		})
 	elseif exists("/opt/wechat/wechat") then
