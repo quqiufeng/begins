@@ -205,6 +205,33 @@ end
 local VM_CMD  = os.getenv("VM_CMD") or "/tmp/vmouse.cmd"
 local TMP     = os.getenv("WX_TMP") or "/tmp/wx-lua.ppm"
 
+-- 发出去的回信要留一笔账：这条消息下一秒会出现在微信库里，wx-detect 会把它当成
+-- 「新消息 n+1」，wx-bridge 再把它当指令投给自己 → 回复自己的回复，无限套娃。
+-- 光靠「内容相同就去重」不行（用户明确要求连发两句一样的话不能吞），必须由
+-- 发送方记账、接收方认领：只有「我方刚发出去的那一句」才丢，别的照收。
+local SENT = os.getenv("WX_SENT") or "/home/box/.cache/wx-sent.jsonl"
+
+local function record_out(text)
+  local f = io.open(SENT, "a")
+  if not f then return end
+  -- 一行一笔：<epoch>\t<正文>；正文里的换行/回车折成字面 \n，读回时还原。
+  f:write(string.format("%d\t%s\n", os.time(), (text:gsub("[\r\n]", "\n"):gsub("\n", "\\n"))))
+  f:close()
+  -- 只留最近 40 笔，文件不会长到要排序才认得出来。
+  local g = io.open(SENT, "r")
+  if not g then return end
+  local lines = {}
+  for line in g:lines() do lines[#lines + 1] = line end
+  g:close()
+  if #lines > 40 then
+    local h = io.open(SENT, "w")
+    if h then
+      for i = #lines - 39, #lines do h:write(lines[i], "\n") end
+      h:close()
+    end
+  end
+end
+
 -- 坐标表：优先读 wx-calib.lua 生成的 wx-map.lua（屏幕换了就重跑校准）。
 -- 下面这组是 2026-12-01T13:54 那次校准在 2560x1440 上的快照，故意跟 wx-map.lua
 -- 完全一致 —— 它只是「校准表丢了/读不到」时的等价替身，不是另一套手量数。
@@ -872,8 +899,8 @@ local function menu_first_item(x, y)
   return menu_first_item_px(x, y)
 end
 
--- 返回正文（失败返回 nil）。多行消息保留原样，不做 trim 之外的改动。
-function M.copy_last()
+-- 单次尝试。返回正文（失败返回 nil）。多行消息保留原样，不做 trim 之外的改动。
+local function copy_once()
   if not main_ok() then trace("%s", not_main()) return nil end
   local x, y = last_bubble()
   if not x then
@@ -910,6 +937,27 @@ function M.copy_last()
     return nil
   end
   return (t:gsub("\n$", ""))
+end
+
+-- 取正文：单次失败就整条丢消息（bridge 只会记「copy 未命中」），而失败多半是
+-- 右键菜单那一下 OCR 没认出 Copy 行、或剪贴板还没落 —— 都是重试一次就好的偶发。
+-- 所以整体重试 3 次，中间把可能残留的菜单 ESC 掉再等一拍。
+-- 注意别把「确实没新消息」当成失败重试：那条路径是 last_bubble 返回 nil，
+-- 重试只会多花 1 秒，然后照样返回 nil，不冤枉。
+function M.copy_last()
+  for i = 1, 3 do
+    local t = copy_once()
+    if t ~= nil then
+      if i > 1 then trace("第 %d 次取正文成功", i) end
+      return t
+    end
+    if i < 3 then
+      M.key("ESC")            -- 收掉可能还挂着的右键菜单
+      ffi.C.usleep(400000)
+      trace("取正文第 %d 次失败，重试", i)
+    end
+  end
+  return nil
 end
 
 -- 进会话。2026-12-01 16:40 实测（别再改回去）：
@@ -1040,7 +1088,11 @@ local function send_here(text)
   -- 被 wx-layout 摆成左侧分栏（1280x1440），那个点整个落在窗口外 —— 点在 lite
   -- 侧栏上，WAL 不动，于是恒报「send 未确认」，而屏幕上看不出任何异常。
   -- 回车没有坐标，窗口多大都对：输入框有焦点时 Enter 就是发送。
-  return act_and_wal(function() M.key("ENTER") end, 4000, "发消息")
+  local ok = act_and_wal(function() M.key("ENTER") end, 4000, "发消息")
+  -- 成功与否都要记账：WAL 没确认不等于没发出去（历史上真发生过「报未确认但
+  -- 消息已落地」），漏记一笔就会让 bridge 把自己的回信当指令，套娃从这里开始。
+  record_out(text)
+  return ok
 end
 
 -- 发消息 = 先搜索进会话，再打开发。没有「当前会话直接发」这条捷径：
