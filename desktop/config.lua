@@ -413,14 +413,13 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 				-- 登录态（/home/box/.xwechat-snap）。直接起 sway 就会出现
 				-- 「sway=0 但 wechat=1」的孤儿，下次启动撞掉登录态、掉扫码页。
 				--
-				-- 自动点「登录」就在这里，一次性、不常驻（2026-12-09 用户口径：
-				-- 用户点「微信」= 那条代码链路负责把登录点掉，不要另起守护进程）。
-				-- 后台跑 wx-login.lua：认画面 -> 绿按钮 -> vmouse 真点击 -> 退出；
-				-- 非 LOGIN 状态（已登录/等扫码）一个键都不发。放在 wx-session.sh
-				-- 之前，它会自己等 sway 起来；root 身份是因为 /dev/uinput 是 root 600。
+				-- 这里**不许**自动点登录。2026-12-09 23:44 事故：桌面点「微信」时
+				-- 后台跑 wx-login.lua 自动点绿按钮，脚本把已登录的主界面误判成
+				-- 登录页（在线绿点凑够 green>阈值），按绿像素平均坐标点了 (638,824)
+				-- ——落在头像区，直接把已经登录好的微信点出「退出登录」。
+				-- 结论：点微信 = 只起会话，一个像素都不许替用户点。登录要么用户
+				-- 自己在手机上确认，要么手动跑 wx-login.lua（已加小窗+聚团双闸）。
 				"systemctl restart lite-pane.service >/dev/null 2>&1; "
-				.. "( /usr/local/bin/luajit /opt/desktop/bin/wx-login.lua --timeout 180"
-				.. " >/tmp/wx-login-auto.log 2>&1 & ) ; "
 				.. AS_BOX .. "/opt/desktop/bin/wx-session.sh"),
 		})
 	elseif exists("/opt/wechat/wechat") then
