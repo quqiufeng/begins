@@ -115,6 +115,40 @@ local function save_state(n, txt)
 	f:close()
 end
 
+-- ---- 认领「自己刚发出去的回信」 ------------------------------------------
+-- 套娃的根源不在 bridge：lite 收到指令后用 wx.lua send 回一句话，这句话立刻
+-- 进了微信库，wx-detect 记成「新消息 n+1」，bridge 下一轮照投 —— 于是自己回复
+-- 自己的回复。以前的挡法是「正文与上一条相同就跳过」，但那是内容去重，用户连发
+-- 两句一样的话会被吞（2026-12-10 明确要求不许这样）。
+-- 现在的口径：发送方（wx.lua send）记账，这里只认领「我方发出去的那一笔」。
+-- 认领到的这一条丢弃并消费掉；用户发的其它消息（哪怕逐字相同）一条不少。
+local SENT = os.getenv("WX_SENT") or "/home/box/.cache/wx-sent.jsonl"
+local ECHO_TTL = tonumber(os.getenv("WX_BRIDGE_ECHO_TTL") or "300")
+
+local function claim_out(text)
+	local raw = readfile(SENT) or ""
+	if raw == "" then return false end
+	local keep, hit, now = {}, false, os.time()
+	for line in (raw .. "\n"):gmatch("([^\n]*)\n") do
+		if line ~= "" then
+			local ts, txt = line:match("^(%d+)\t(.*)$")
+			local match = nil
+			if ts and txt then
+				txt = txt:gsub("\\n", "\n")
+				if not hit and txt == text and (now - (tonumber(ts) or 0)) <= ECHO_TTL then
+					hit, match = true, true
+				end
+			end
+			if not match then keep[#keep + 1] = line end
+		end
+	end
+	if hit then
+		local f = io.open(SENT, "w")
+		if f then f:write(#keep > 0 and (table.concat(keep, "\n") .. "\n") or ""); f:close() end
+	end
+	return hit
+end
+
 -- ---- 取正文：先 open 进会话再 copy ---------------------------------------
 -- copy 必须带超时：wx.lua 里每次 grim 都套了 2s，但整串流程（open→等重绘→
 -- OCR→像素双路）在微信大重绘时会超过一分钟，bridge 是同步 popen，一旦不返回
@@ -318,10 +352,24 @@ end
 
 local function post_prompt(text)
 	local body = string.format('{"prompt":"%s"}', json_escape(text))
-	local out = sh(string.format(
-		"curl -s -m 8 -o /dev/null -w '%%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary %s %s/prompt",
-		shq(body), SERVE))
-	return out and out:match("^2%d%d") ~= nil
+	-- -m 8 太短：lite serve 在处理上一条长指令时会把新连接排在 listen 队列里，
+	-- 8 秒一到 curl 自己掐断，deliver 就报「serve 也不收」——消息其实没丢，只是
+	-- 我们以为丢了（2026-12-09 真实踩过）。给 30 秒，再给两次重试。
+	local cmd = string.format(
+		"curl -s -m 30 -o /dev/null -w '%%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary %s %s/prompt",
+		shq(body), SERVE)
+	for i = 1, 3 do
+		local out = sh(cmd)
+		if out and out:match("^2%d%d") then
+			if i > 1 then logf("投递 serve 第 %d 次成功", i) end
+			return true
+		end
+		if i < 3 then
+			logf("投递 serve 第 %d 次失败（%s），1s 后重试", i, tostring(out))
+			sleep(1)
+		end
+	end
+	return false
 end
 
 -- ---- sway 会话检测 -------------------------------------------------------
@@ -481,9 +529,14 @@ while true do
 		sleep(0.6) -- 让微信把 WAL 落完、画面稳定
 		local body = grab_body()
 		if body and body ~= "" then
-			logf("新消息 n=%d %dB", n, #body)
-			deliver(body)
-			last_text = body
+			if claim_out(body) then
+				-- 自己刚发的回信（wx.lua send 记的账），不是用户指令
+				logf("新消息 n=%d 认领为我方刚发的回信，丢弃不投递", n)
+			else
+				logf("新消息 n=%d %dB", n, #body)
+				deliver(body)
+				last_text = body
+			end
 		else
 			logf("新消息 n=%d，但取不到正文（copy 未命中）", n)
 		end
