@@ -288,7 +288,15 @@ local function post_prompt(text)
 end
 
 local function deliver(text)
-	-- 一、先让 lite 真的在 VT1 前台（用户要「在电视上看见」）。
+	-- 零、先看有没有现成的 TUI 在跑 —— 微信开着时就是 sway 里的 lite 侧栏
+	-- （lite-pane.service 起的 foot，见 bin/lite-pane.sh）。这条要先试：
+	-- desk_open_lite() 会去动桌面/VT，而 sway 正持着 DRM master，那条路必失败。
+	local t0 = tui_writer()
+	if t0 and inject(t0, text) then
+		logf("投递侧栏 TUI（pid %s, %s）", tostring(t0.pid), t0.pts)
+		return true
+	end
+	-- 一、再让 lite 真的在 VT1 前台（用户要「在电视上看见」）。
 	local st = desk_open_lite()
 	if st == "other" then
 		-- 屏幕上现在是别人的 app：塞进看不见的 pty 毫无意义，交 serve 保消息不丢。

@@ -1,0 +1,14 @@
+[Unit]
+Description=lite TUI pane in WeChat sway (side-by-side with WeChat)
+# 只在微信的 sway 活着时才有意义：wayland-1 由 sway 建，脚本自己等它出现。
+After=wx-detect.service
+# 微信退出（sway 退出）→ foot 断连退出 → 本单元自然 inactive，不设 Restart。
+[Service]
+Type=simple
+ExecStart=/opt/desktop/bin/lite-pane.sh
+# root 起的 foot 要连 box 的 wayland：不设 User（保持 root）。
+KillMode=process
+TimeoutStopSec=5
+
+[Install]
+WantedBy=multi-user.target
