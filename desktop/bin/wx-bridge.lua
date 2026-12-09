@@ -249,6 +249,11 @@ local function tick(fd, byte)
 end
 
 local function inject(t, text)
+	-- WX_BRIDGE_DRY=1：只走判定不写 pty，用来验投递分支（别拿真消息试）。
+	if os.getenv("WX_BRIDGE_DRY") == "1" then
+		logf("DRY：会写 pty（pid %s, %s）", tostring(t.pid), t.pts)
+		return true
+	end
 	-- Ctrl+U 清掉编辑行残留，再逐字节 TIOCSTI，最后回车。多行压成一行：
 	-- lite 的输入行只认回车提交，消息里的换行会把一句话拆成两次提交。
 	text = text:gsub("[\r\n]+", " "):gsub("^%s+", ""):gsub("%s+$", "")
@@ -287,10 +292,61 @@ local function post_prompt(text)
 	return out and out:match("^2%d%d") ~= nil
 end
 
+-- ---- sway 会话检测 -------------------------------------------------------
+-- 微信/浏览器在 sway 里跑时，屏幕上的一切都归 sway：它持着 DRM master。
+-- 这时 desk_open_lite() 会让桌面 fbcon.hold + screen:suspend + chvt VT1，
+-- 等于把 master 从 sway 手里抢走 —— sway 立刻
+--   drmAuthMagic failed: Permission denied / Failed to create allocator
+-- 然后合成器没了，用户看到的就是「发了条消息，微信界面消失」。
+-- 2026-12-09 16:12 那条日志（新消息 → "open.lite → 已在/已摆到前台"
+-- → 之后全是「取不到正文 copy 未命中」）就是这么来的。
+-- 所以 sway 活着时只许写侧栏 pty，一条 VT 相关分支都不许走。
+local function sway_alive()
+	local out = sh("pgrep -x sway")
+	if out and out:match("%d") then return true end
+	-- sway 进程名可能被改（--config 之类不改名，但保险）：有 socket 也算会话在
+	local s = sh("test -S /run/user/1000/wayland-1 && echo y")
+	return s ~= nil and s:find("y", 1, true) ~= nil
+end
+
+-- 侧栏 TUI = 继承 WAYLAND_DISPLAY 的那个 lite TUI（lite-pane.sh 起的 foot）。
+-- VT1 上的 lite 和 serve 都没有这个环境变量，靠它把两者分开。
+local function is_wayland_proc(pid)
+	local s = readfile(string.format("/proc/%d/environ", pid))
+	return s ~= nil and s:find("WAYLAND_DISPLAY=", 1, true) ~= nil
+end
+
+local function pane_tui()
+	for _, p in ipairs(scan_procs()) do
+		if p.cmd:find("lua/main%.lua", 1) and not p.cmd:find(" serve ", 1, true)
+			and is_wayland_proc(p.pid) then
+			local pts = readlink(string.format("/proc/%d/fd/0", p.pid))
+			if pts and pts:find("/dev/pts/", 1, true) then
+				return { pts = pts, pid = p.pid }
+			end
+		end
+	end
+end
+
 local function deliver(text)
-	-- 零、先看有没有现成的 TUI 在跑 —— 微信开着时就是 sway 里的 lite 侧栏
-	-- （lite-pane.service 起的 foot，见 bin/lite-pane.sh）。这条要先试：
-	-- desk_open_lite() 会去动桌面/VT，而 sway 正持着 DRM master，那条路必失败。
+	-- 零、sway 会话在跑（微信开着）：只写侧栏，不动屏幕。
+	if sway_alive() then
+		for _ = 1, 6 do
+			local t = pane_tui()
+			if t and inject(t, text) then
+				logf("投递 sway 侧栏 TUI（pid %s, %s）", tostring(t.pid), t.pts)
+				return true
+			end
+			sleep(0.5)
+		end
+		if post_prompt(text) then
+			logf("投递 serve（sway 会话里侧栏不可用，绝不动屏幕）")
+			return true
+		end
+		logf("投递失败：sway 会话里侧栏不可用，serve 也不收")
+		return false
+	end
+	-- 零点五、先看有没有现成的 TUI 在跑（桌面 VT1 上的 lite）。
 	local t0 = tui_writer()
 	if t0 and inject(t0, text) then
 		logf("投递侧栏 TUI（pid %s, %s）", tostring(t0.pid), t0.pts)
@@ -360,6 +416,19 @@ elseif argv[1] == "--deliver" then
 end
 
 -- ---- 主循环 --------------------------------------------------------------
+-- 自检：只看判据，不投递（改投递逻辑后拿它验，别拿真消息试）
+if arg and arg[1] == "selftest" then
+	print("sway_alive = " .. tostring(sway_alive()))
+	local t = pane_tui()
+	print("pane_tui   = " .. (t and (t.pid .. " " .. t.pts) or "nil"))
+	local w = tui_writer()
+	print("tui_writer = " .. (w and (w.pid .. " " .. w.pts) or "nil"))
+	if arg[2] == "deliver" then
+		print("deliver    = " .. tostring(deliver("投递链路自检")))
+	end
+	os.exit(0)
+end
+
 logf("启动：events=%s chat=%q serve=%s", EVENTS, CHAT, SERVE)
 local seen_n, last_text = load_state()
 local last_time = 0
