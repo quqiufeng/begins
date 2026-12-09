@@ -389,22 +389,64 @@ local function snapshot()
 end
 
 -- ── 5. 渲染：只把世界画出来，不含任何规则 ────────────────────────────────
-local function geom()
-	local cell = math.floor(math.min((M.h * 0.84) / BH, (M.w * 0.52) / BW))
+-- 观感三件事（改这里不动 §3 的规则）：
+--   1) 每格 1 张预烤贴图：外描边 + 顶面高光 + 右/底暗边，格间留 1px 让网格线透出来
+--   2) 整块静止底（竖向渐变 + 棋盘底 + 网格 + 右侧两张卡片）烤成**一张全屏贴图**，
+--      每帧 1 次 copy_at；方块仍然每格 1 次 copy_src —— 和提速前同一套账
+--   3) 右侧面板按列居中排版：卡片 = 下一个 ×3 / 分数（大号）+ 三行小字 + 升级进度条
+local function ch(c, k, to)       -- 往白(to=255)或黑(to=0)混 k 比例
+	local r, g, b = math.floor(c / 65536) % 256, math.floor(c / 256) % 256, c % 256
 
-	if cell < 6 then cell = 6 end
-	local bw, bh = cell * BW, cell * BH
-	local panel = math.floor(M.w * 0.22)
-	local gap = math.floor(M.w * 0.035)
-	local bx = math.floor((M.w - (bw + gap + panel)) / 2)
-	local by = math.floor((M.h - bh) / 2)
-	return cell, bw, bh, bx, by, bx + bw + gap, panel
+	r = math.floor(r + (to - r) * k)
+	g = math.floor(g + (to - g) * k)
+	b = math.floor(b + (to - b) * k)
+	return r * 65536 + g * 256 + b
 end
 
--- 色块图集：同一个格宽只烤一次，纵向排一行，之后每格 1 次 copy_src（原来是 3 次 draw）。
+local function lighten(c, k) return ch(c, k, 255) end
+
+local function darken(c, k) return ch(c, k, 0) end
+
+local function mix(a, b, t)       -- 两色之间线性插值
+	local ar, ag, ab = math.floor(a / 65536) % 256, math.floor(a / 256) % 256, a % 256
+	local br, bg, bb = math.floor(b / 65536) % 256, math.floor(b / 256) % 256, b % 256
+
+	return math.floor(ar + (br - ar) * t) * 65536 + math.floor(ag + (bg - ag) * t) * 256
+		+ math.floor(ab + (bb - ab) * t)
+end
+
+-- 布局一次算全：棋盘居中、右侧面板按格宽定宽，分辨率变了自己适配
+local function geom()
+	-- 0.80 而不是 0.86：给棋盘下面两行操作提示留出真实余量（1440p 下约 57px 底边）
+	local cell = math.floor(math.min((M.h * 0.80) / BH, (M.w * 0.42) / BW))
+
+	if cell < 8 then cell = 8 end
+	local bw, bh = cell * BW, cell * BH
+	local gap = math.floor(cell * 1.1)
+	local panel = math.floor(cell * 7.2)
+	local bx = math.floor((M.w - (bw + gap + panel)) / 2)
+	local by = math.floor((M.h - bh) / 2)
+
+	local cs = math.max(8, math.floor(cell * 0.62))        -- 预览格宽
+	local fs = math.max(14, math.floor(M.h / 42))
+	-- 两张卡片的高度先量出来：下一个（标题 + 3 个预览）/ 分数（大号 + 三行 + 进度条）
+	local next_h = math.floor(fs * 1.6 + 3 * (cs * 3 + fs * 0.5) + fs * 0.7)
+	local stat_h = math.floor(fs * 10.4)        -- 标题+大号分数+三行+进度条，底留 1 行白
+	local gapc = math.max(6, math.floor(cell * 0.7))
+	local y0 = math.floor(by + (bh - (next_h + gapc + stat_h)) / 2)
+
+	if y0 < by then y0 = by end
+	return {
+		cell = cell, bw = bw, bh = bh, bx = bx, by = by, fs = fs,
+		px = bx + bw + gap, pw = panel, pcx = bx + bw + gap + math.floor(panel / 2),
+		cs = cs, next_h = next_h, stat_h = stat_h,
+		gapc = gapc, card_y0 = y0,                 -- 卡片落点：纯算术，缓存命中时也算得出来
+	}
+end
+
+-- 色块图集：同一个格宽只烤一次，纵向排一行，之后每格 1 次 copy_src。
 -- 为什么必须拼图集而不是每种颜色一张贴图：SDL 的 GL renderer 换一次绑定纹理就 flush 一批，
 -- 7 种颜色 = 7 批；拼成一张后整帧的方块可能压进一批。
--- 烤的时候底清成全透明，留出的 1px 边和原来一样透出网格线，像素结果不变。
 local ATLAS, ATLAS_OK = {}, nil
 local COLORS = {}                 -- 图集里的行序（从 DEFS 收集，去重）
 do
@@ -417,13 +459,22 @@ do
 	end
 end
 
--- 棋盘底 + 网格线（静止内容）同理：一帧 31 次 draw 换成 1 次 copy
-local BG, BG_KEY
-
 local function cell_ops(x, y, c, color)
-	sdl.fill(ren, x + 1, y + 1, c - 2, c - 2, color)
-	sdl.frame(ren, x + 1, y + 1, c - 2, c - 2, 0xFFFFFF, 40)
-	sdl.fill(ren, x + 3, y + 3, math.max(1, c - 8), math.max(1, math.floor(c / 6)), 0xFFFFFF, 70)
+	-- c 是格宽：1px 留缝（网格线从缝里透出来）+ 外描边 + 主体 + 顶面高光 + 右下暗边
+	local o = math.max(1, math.floor(c / 16))          -- 描边厚（1440p 约 3px）
+	local sh = math.max(2, math.floor(c * 0.16))        -- 底暗边厚度
+	local lwd = math.max(1, math.floor(c * 0.11))       -- 左缘窄高光宽
+	local hi = lighten(color, 0.34)
+
+	sdl.fill(ren, x + 1, y + 1, c - 2, c - 2, darken(color, 0.55))            -- 描边
+	sdl.fill(ren, x + 1 + o, y + 1 + o, c - 2 - 2 * o, c - 2 - 2 * o, color)  -- 主体
+	local ix, iy, iw = x + 1 + o, y + 1 + o, c - 2 - 2 * o
+
+	sdl.fill(ren, ix, iy, iw, math.max(2, math.floor(c * 0.20)), hi)          -- 顶面高光
+	sdl.fill(ren, ix, iy, lwd, iw, lighten(color, 0.18))                      -- 左缘高光
+	-- 底/右暗边压出体积感（不是纯黑，是同色压暗，免得看着像描了一坨墨）
+	sdl.fill(ren, ix, iy + iw - sh, iw, sh, darken(color, 0.34))
+	sdl.fill(ren, ix + iw - lwd, iy, lwd, iw, darken(color, 0.26))
 end
 
 local function bake_atlas(c)
@@ -469,34 +520,55 @@ local function put(px, py, c, color)
 	cell_ops(px, py, c, color)      -- 回退（软件 renderer / 不支持 render target / 未知色）
 end
 
-local function bake_bg(bw, bh, cell)
-	-- +1：第 BW 条竖线和第 BH 条横线原本画在棋盘矩形外沿那 1px 上，
-	-- 贴图不留边就会被裁掉（和原图差 961 像素，全是网格线）
-	local tex = sdl.create_target(ren, bw + 1, bh + 1)
+-- 整块静止底：竖向渐变 → 棋盘底+网格 → 右侧两张卡片。只在布局变化时重烤。
+local CHROME, CHROME_KEY
+
+local function card(x, y, w, h, accent)
+	sdl.fill(ren, x, y, w, h, 0x141A24)
+	sdl.frame(ren, x, y, w, h, 0x27303F)
+	sdl.fill(ren, x + 1, y + 1, w - 2, math.max(2, math.floor(h / 90)), accent or 0x2F3A4C)
+end
+
+local function bake_chrome(L)
+	local w, h = M.w, M.h
+	local tex = sdl.create_target(ren, w, h)
 
 	if tex == nil then return nil end
 	sdl.set_target(ren, tex)
-	sdl.fill(ren, 0, 0, bw, bh, 0x11151C)
-	for x = 0, BW do sdl.line(ren, x * cell, 0, x * cell, bh, 0x1C2230) end
-	for y = 0, BH do sdl.line(ren, 0, y * cell, bw, y * cell, 0x1C2230) end
+	sdl.clear(ren, 0x090C12)
+	-- 竖向渐变（24 条，bake 时一次，之后零成本）
+	local bands = 24
+
+	for i = 0, bands - 1 do
+		sdl.fill(ren, 0, math.floor(h * i / bands), w, math.ceil(h / bands) + 1,
+			mix(0x0A0E15, 0x171E2B, i / (bands - 1)))
+	end
+	-- 棋盘：外框一圈 + 深底 + 网格（网格线只画在棋盘内，边沿不外溢）
+	local bx, by, bw, bh, cell = L.bx, L.by, L.bw, L.bh, L.cell
+	local pad = math.max(3, math.floor(cell * 0.18))
+
+	sdl.fill(ren, bx - pad, by - pad, bw + pad * 2, bh + pad * 2, 0x111722)
+	sdl.frame(ren, bx - pad, by - pad, bw + pad * 2, bh + pad * 2, 0x2A3446)
+	sdl.fill(ren, bx, by, bw, bh, 0x0C1017)
+	for x = 0, BW do sdl.fill(ren, bx + x * cell, by, 1, bh, 0x1A2130) end
+	for y = 0, BH do sdl.fill(ren, bx, by + y * cell, bw, 1, 0x1A2130) end
+	-- 右侧两张卡片（高度/起点都在 geom 里算好了）
+	card(L.px, L.card_y0, L.pw, L.next_h, 0x2F6D7A)
+	card(L.px, L.card_y0 + L.next_h + L.gapc, L.pw, L.stat_h, 0x7A5E2F)
 	sdl.set_target(ren, nil)
 	return tex
 end
 
-local function draw_bg(bx, by, bw, bh, cell)
-	local key = bw * 65536 + bh * 64 + cell
+local function chrome(L)
+	local key = table.concat({ M.w, M.h, L.cell, L.bx, L.by, L.pw, L.cs }, ":")
 
-	if BG_KEY ~= key then
-		if BG then sdl.destroy_texture(BG) end
-		BG, BG_KEY = bake_bg(bw, bh, cell), key
+	if CHROME_KEY ~= key then
+		if CHROME then sdl.destroy_texture(CHROME) end
+		CHROME_KEY = key
+		CHROME = bake_chrome(L)
 	end
-	if BG then
-		sdl.copy_at(ren, BG, bx, by, bw + 1, bh + 1)
-	else
-		sdl.fill(ren, bx, by, bw, bh, 0x11151C)
-		for x = 0, BW do sdl.line(ren, bx + x * cell, by, bx + x * cell, by + bh, 0x1C2230) end
-		for y = 0, BH do sdl.line(ren, bx, by + y * cell, bx + bw, by + y * cell, 0x1C2230) end
-	end
+	if CHROME then sdl.copy_at(ren, CHROME, 0, 0, M.w, M.h); return true end
+	return false        -- 不支持 render target：退回纯色底（draw 里补棋盘与网格）
 end
 
 local function ghost_y(p)
@@ -506,21 +578,67 @@ local function ghost_y(p)
 	return p.y + dy
 end
 
+local function draw_panel(L, fs)
+	local cs = L.cs
+	local y0 = L.card_y0
+	-- ── 下一个 ×3 ──
+	local ty = y0 + math.floor(fs * 0.8)
+
+	ttf.draw(ren, FONT, "下一个", fs, L.pcx, ty, 0x8F97A6, "center")
+	for i, t in ipairs(W.nextq) do
+		local py = ty + fs * 1.5 + (i - 1) * (cs * 3 + fs * 0.5)
+		local box = DEFS[t].box
+		local ox = L.pcx - math.floor(box * cs / 2)
+
+		-- 第一个最亮，后面两个弱化：一眼看出该处理哪个
+		for _, c in ipairs(CELLS[t][1]) do
+			put(ox + c[1] * cs, py + c[2] * cs, cs, i == 1 and DEFS[t].color or darken(DEFS[t].color, 0.30))
+		end
+	end
+	-- ── 分数 / 消行 / 等级 / 最高 + 升级进度 ──
+	local sy = y0 + L.next_h + L.gapc
+
+	ttf.draw(ren, FONT, "分数", fs, L.pcx, sy + math.floor(fs * 0.5), 0x8F97A6, "center")
+	ttf.draw(ren, FONT, ("%d"):format(W.score), math.floor(fs * 2.7), L.pcx,
+		sy + math.floor(fs * 1.6), 0xF2EEE6, "center")
+	local ry = sy + math.floor(fs * 5.0)
+
+	ttf.draw(ren, FONT, ("消行 %d"):format(W.lines), fs, L.pcx, ry, 0xB9C0CC, "center")
+	ttf.draw(ren, FONT, ("等级 %d"):format(W.level), fs, L.pcx, ry + fs * 1.3, 0xB9C0CC, "center")
+	ttf.draw(ren, FONT, ("最高 %d"):format(W.best), fs, L.pcx, ry + fs * 2.6, 0x7C8492, "center")
+	-- 升级进度条：每 10 行一级
+	local bw2 = math.floor(L.pw * 0.64)
+	local bx2 = L.pcx - math.floor(bw2 / 2)
+	local by2 = ry + math.floor(fs * 4.1)
+	local bar = math.max(4, math.floor(fs * 0.34))
+
+	sdl.fill(ren, bx2, by2, bw2, bar, 0x1C2431)
+	sdl.fill(ren, bx2, by2, math.floor(bw2 * ((W.lines % 10) / 10)), bar, 0x4E8CE8)
+end
+
 local function draw()
 	if not ren then return end
 	local w, h = M.w, M.h
-	local cell, bw, bh, bx, by, px0, panel = geom()
-	local fs = math.max(14, math.floor(h / 40))
+	local L = geom()
+	local cell, bw, bh, bx, by = L.cell, L.bw, L.bh, L.bx, L.by
+	local fs = L.fs
 
-	sdl.clear(ren, 0x0B0E13)
-	-- 棋盘底 + 网格线（静止内容，烤成贴图一次 copy）
-	draw_bg(bx, by, bw, bh, cell)
+	sdl.clear(ren, 0x090C12)
+	if not chrome(L) then                 -- 不支持 render target 时的兜底
+		sdl.fill(ren, bx, by, bw, bh, 0x0C1017)
+		for x = 0, BW do sdl.fill(ren, bx + x * cell, by, 1, bh, 0x1A2130) end
+		for y = 0, BH do sdl.fill(ren, bx, by + y * cell, bw, 1, 0x1A2130) end
+	end
 	-- 已落方块
 	for y = 1, BH do
-		for x = 1, BW do
-			local c = W.grid[y] and W.grid[y][x]
+		local row = W.grid[y]
 
-			if c and c ~= 0 then put(bx + (x - 1) * cell, by + (y - 1) * cell, cell, c) end
+		if row then
+			for x = 1, BW do
+				local c = row[x]
+
+				if c and c ~= 0 then put(bx + (x - 1) * cell, by + (y - 1) * cell, cell, c) end
+			end
 		end
 	end
 	-- 当前方块 + 落点幽灵
@@ -529,56 +647,62 @@ local function draw()
 	if p then
 		local gy = ghost_y(p)
 		local cells = cells_of(p)      -- 一帧只算一次（原来幽灵和本体各算一次）
+		local gc = DEFS[p.t].color
 
+		for _, c in ipairs(cells) do
+			if c[2] >= 0 then                 -- 幽灵：同色压暗 + 描边，比原来的细框更醒目
+				local gx, gyy = bx + c[1] * cell, by + (gy + (c[2] - p.y)) * cell
+
+				sdl.fill(ren, gx + 2, gyy + 2, cell - 4, cell - 4, darken(gc, 0.62), 70)
+				sdl.frame(ren, gx + 2, gyy + 2, cell - 4, cell - 4, lighten(gc, 0.15), 110)
+			end
+		end
 		for _, c in ipairs(cells) do
 			if c[2] >= 0 then
-				sdl.frame(ren, bx + c[1] * cell + 1, by + (gy + (c[2] - p.y)) * cell + 1,
-					cell - 2, cell - 2, DEFS[p.t].color, 120)
+				local px, py = bx + c[1] * cell, by + c[2] * cell
+
+				put(px, py, cell, gc)
+				-- 本体加一圈亮边：和落定块区分开，余光扫一眼就能找到手里的块
+				sdl.frame(ren, px + 1, py + 1, cell - 2, cell - 2, lighten(gc, 0.55), 120)
 			end
-		end
-		for _, c in ipairs(cells) do
-			if c[2] >= 0 then put(bx + c[1] * cell, by + c[2] * cell, cell, DEFS[p.t].color) end
 		end
 	end
-	-- 面板：下一个 + 分数
+	-- 面板
 	if FONT then
-		ttf.draw(ren, FONT, "下一个", fs, px0, by, 0x8A8378, "left")
-		local cs = math.max(6, math.floor(cell * 0.8))
+		draw_panel(L, fs)
+		-- 底部提示：放棋盘正下方居中，按屏幕余量决定画几行
+		local fs2 = math.max(11, math.floor(fs * 0.60))
+		local room = h - (by + bh)                       -- 棋盘下方余量
+		local need = math.floor(fs2 * 3.0)
+		local hy = by + bh + math.max(4, math.floor((room - need) / 2))
+		if hy + need > h then hy = math.max(by + bh + 4, h - need) end
+		local cxx = math.floor((bx + bx + bw) / 2)
 
-		for i, t in ipairs(W.nextq) do
-			local sy = by + fs * 1.4 + (i - 1) * (cell * 3)
-			local box = DEFS[t].box
-			local ox = px0 + math.floor((3 * cs - box * cs) / 2) + cs
-
-			for _, c in ipairs(CELLS[t][1]) do
-				put(ox + c[1] * cs, sy + fs + c[2] * cs, cs, DEFS[t].color)
-			end
-		end
-		local sy = by + fs * 1.4 + 3 * cell * 3 + fs
-		ttf.draw(ren, FONT, ("%d"):format(W.score), fs * 2, px0, sy, 0xE8E4DC, "left")
-		ttf.draw(ren, FONT, ("消行 %d"):format(W.lines), fs, px0, sy + fs * 2, 0x8A8378, "left")
-		ttf.draw(ren, FONT, ("等级 %d"):format(W.level), fs, px0, sy + fs * 3, 0x8A8378, "left")
-		ttf.draw(ren, FONT, ("方块 %d"):format(W.pieces), fs, px0, sy + fs * 4, 0x8A8378, "left")
-		-- 底部提示：fs2 放小、按屏幕余量决定画几行（棋盘底部到屏幕底只有 0.08h）
-		local fs2 = math.max(11, math.floor(fs * 0.62))
-		local hy = math.min(by + bh + fs2 * 0.3, h - fs2 * 2.4)
-
-		ttf.draw(ren, FONT, "←/→ 移动 · ↑ 旋转 · ↓ 软降 · OK 直落", fs2,
-			math.floor((bx + bx + bw) / 2), hy, 0x6A655C, "center")
-		ttf.draw(ren, FONT, "X 反转 · 1 暂停 · BACK 退出", fs2,
-			math.floor((bx + bx + bw) / 2), hy + fs2 * 1.35, 0x6A655C, "center")
-		-- 覆盖层
+		ttf.draw(ren, FONT, "←/→ 移动 · ↑ 旋转 · ↓ 软降 · OK 直落", fs2, cxx, hy, 0x6A7280, "center")
+		ttf.draw(ren, FONT, "X 反转 · 1 暂停 · BACK 退出", fs2, cxx, hy + fs2 * 1.4, 0x6A7280, "center")
+		-- 覆盖层（标题/暂停/结束）：字放在卡片里，别飘在黑里
 		if W.mode ~= "playing" then
-			sdl.fill(ren, 0, 0, w, h, 0x000000, 190)
+			sdl.fill(ren, 0, 0, w, h, 0x05070B, 205)
+			local big = math.floor(fs * 3.2)
 			local msg = ({ title = "俄罗斯方块", paused = "暂停",
-				over = ("结束 %d 分"):format(W.score) })[W.mode]
+				over = ("结束 · %d 分"):format(W.score) })[W.mode]
 			local sub = ({ title = "OK 开始 · BACK 退出", paused = "OK/1 继续 · BACK 退出",
 				over = "OK 重来 · BACK 退出" })[W.mode]
+			local cw, chh = math.floor(w * 0.46), math.floor(fs * 12)
+			local cx, cyy = math.floor((w - cw) / 2), math.floor(h / 2) - math.floor(chh / 2)
 
-			ttf.draw(ren, FONT, "俄罗斯方块", fs * 3, math.floor(w / 2), math.floor(h / 2) - fs * 4,
-				0xE8E4DC, "center")
-			ttf.draw(ren, FONT, msg, fs * 2, math.floor(w / 2), math.floor(h / 2), 0xE8E4DC, "center")
-			ttf.draw(ren, FONT, sub, fs, math.floor(w / 2), math.floor(h / 2) + fs * 2.4, 0x8A8378, "center")
+			sdl.fill(ren, cx, cyy, cw, chh, 0x111722, 245)
+			sdl.frame(ren, cx, cyy, cw, chh, 0x2A3446)
+			ttf.draw(ren, FONT, "俄罗斯方块", big, math.floor(w / 2), cyy + math.floor(fs * 1.6),
+				0xF2EEE6, "center")
+			ttf.draw(ren, FONT, msg, math.floor(fs * 1.8), math.floor(w / 2),
+				cyy + math.floor(fs * 5.4), 0xD8DCE4, "center")
+			ttf.draw(ren, FONT, sub, fs, math.floor(w / 2), cyy + math.floor(fs * 8.4),
+				0x8F97A6, "center")
+			if W.mode == "over" and W.best > 0 then
+				ttf.draw(ren, FONT, ("最高 %d"):format(W.best), fs, math.floor(w / 2),
+					cyy + math.floor(fs * 10.0), 0x6A7280, "center")
+			end
 		end
 	end
 	sdl.present(ren)
@@ -603,14 +727,14 @@ local function demo_stack()
 
 	for _, cnt in ipairs(STACK_H) do
 		for x = 1, BW do
-			if x <= cnt then W.grid[row][x] = ((x + row) % 2 == 0) and 0x5B8FD9 or 0xD96B6B end
+			if x <= cnt then W.grid[row][x] = ((x + row) % 2 == 0) and DEFS.J.color or DEFS.Z.color end
 		end
 		row = row - 1
 	end
 	for _, y in ipairs({ row, row - 1 }) do     -- 顶上两行留洞
 		if y and y >= 1 then
 			for x = 1, BW do
-				if (x + y) % 3 ~= 0 then W.grid[y][x] = 0x6FBF73 end
+				if (x + y) % 3 ~= 0 then W.grid[y][x] = DEFS.S.color end
 			end
 		end
 	end
@@ -742,7 +866,7 @@ local function open_screen()
 	local dm = ffi.new("SDL_DisplayMode")
 	if sdl.lib.SDL_GetCurrentDisplayMode(0, dm) == 0 and dm.w > 0 then DW, DH = dm.w, dm.h end
 	-- 基准要在真分辨率下量（离屏驱动只报 1024x768，不能拿它当 125 的 1440p）
-	if BENCH > 0 then DW, DH = tonumber(os.getenv("TETRIS_W") or "") or 2560,
+	if BENCH > 0 or CAPTURE then DW, DH = tonumber(os.getenv("TETRIS_W") or "") or 2560,
 		tonumber(os.getenv("TETRIS_H") or "") or 1440 end
 	local real = not CAPTURE and BENCH == 0
 	win = sdl.create_window("tetris", DW, DH, { fullscreen = real, real_mode = real })
