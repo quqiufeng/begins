@@ -104,6 +104,7 @@ desktop/deploy/desktop.service                  /etc/systemd/system/desktop.serv
 desktop/deploy/vmoused.service                  /etc/systemd/system/vmoused.service                644
 desktop/deploy/wx-detect.service                /etc/systemd/system/wx-detect.service              644
 desktop/deploy/wx-bridge.service                /etc/systemd/system/wx-bridge.service              644
+desktop/deploy/wx-autologin.service             /etc/systemd/system/wx-autologin.service           644
 desktop/deploy/display-adapt.service            /etc/systemd/system/display-adapt.service          644
 # 单元 + 它真正的可执行文件要一起推，否则 ExecStart 找不到 → 203/EXEC → failed。
 # （display-adapt 还依赖 /usr/local/bin/drm-setmode，那个仓库里没有，见 ensure_units 的跳过逻辑）
@@ -173,8 +174,10 @@ desktop/bin/wx-bridge.lua                       /opt/wechat/bin/wx-bridge.lua   
 # 微信侧栏：sway 里跟微信并排跑 lite TUI（root 身份，box 读不到 /root 下的 lite）
 desktop/deploy/lite-pane.sh                     /opt/desktop/bin/lite-pane.sh                     755
 desktop/deploy/lite-pane.service                /etc/systemd/system/lite-pane.service             644
-# 微信会话唯一入口：单实例 / 清 sway 死后的孤儿微信 / 登录态快照与自愈
+# 微信会话唯一入口：只做单实例 + 起 sway（登录态掉了扫码，不在本地维护快照）
 desktop/deploy/wx-session.sh                    /opt/desktop/bin/wx-session.sh                    755
+# 微信卡在登录页时自动点绿按钮（root 侧常驻：点击要 /dev/uinput，box 点不了）
+desktop/deploy/wx-autologin.sh                  /opt/desktop/bin/wx-autologin.sh                  755
 desktop/bin/wxmouse.lua                         /opt/desktop/bin/wxmouse.lua                      755
 desktop/bin/wx-pin.lua                          /opt/desktop/bin/wx-pin.lua                       644
 # 目录同步：本地目录/  远端目录/  默认权限  find -name 模式（省略=*.lua）
@@ -778,7 +781,7 @@ ensure_vim() {
 # 用户桌面掀掉；其余三个守护进程（鼠标/微信检测/分辨率适配）没跑就直接拉起来。
 ensure_units() {
 	units=""
-	for u in desktop vmoused keybd wx-detect wx-bridge display-adapt usb-audio-reset lite-serve; do
+	for u in desktop vmoused keybd wx-detect wx-bridge wx-autologin display-adapt usb-audio-reset lite-serve; do
 		ssh -n "$HOST" "[ -e /etc/systemd/system/$u.service ]" && units="$units $u"
 	done
 	[ -n "$units" ] || return 0
