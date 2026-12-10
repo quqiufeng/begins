@@ -200,7 +200,6 @@ luajit /opt/desktop/bin/wx.lua map                            # 打印当前坐�
 
 ```sh
 install -m 755 desktop/bin/wx.lua       /opt/desktop/bin/wx.lua        # ① 一次性
-install -m 644 desktop/bin/wx-pin.lua   /opt/desktop/bin/wx-pin.lua    # ① 的判据模块（dofile）
 install -m 755 desktop/bin/vmoused.lua  /opt/desktop/bin/vmoused.lua   # ② 常驻
 install -m 644 desktop/deploy/vmoused.service /etc/systemd/system/
 install -m 755 desktop/bin/wx-detect.lua /root/wx-detect.lua           # ③ 常驻
@@ -252,7 +251,7 @@ pgrep -af wx-detect.lua                      # 应当恰好一条，多一条＝
   登录页居中、主界面全屏）。它躺了是「微信窗口摊成小方块」。
 - `wx-login.lua` —— 手动执行的登录状态机（认 QR / LOGIN / MAIN），**目前没有
   任何地方自动调它**，需要时自己 `luajit /opt/desktop/bin/wx-login.lua --json`。
-- `wx-calib.lua` / `wx-pin.lua` —— 校准工具与置顶组判据模块，前者跑一次写
+- `wx-calib.lua` —— 校准工具，跑一次写
   `/opt/desktop/deploy/wx-map.lua`，后者被 `wx.lua`、`wx-calib.lua` 共同 `dofile`。
 
 ## 微信的合成器依赖（sway，2026-11-27 起）

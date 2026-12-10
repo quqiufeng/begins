@@ -22,7 +22,6 @@
 --   boxclick.lua shot OUT.png [--crop x:y:w:h] [--zoom N]
 --                                          抓屏；--crop 用真实像素，--zoom 放大倍数
 --   boxclick.lua status                    vmoused 是否在跑、指令队列是否残留
---   boxclick.lua hide                      折叠/展开「Hide pinned chats」（实测坐标）
 --
 -- 通用选项：--wait SECS  最多等 vmoused 多久（默认 6，实际跑完就返回）
 
@@ -168,7 +167,7 @@ if n >= 1 and argv[1]:sub(1, 2) == "--" then
 end
 local sub = argv[1]
 if not sub then
-  print("用法: boxclick.lua click|dclick|right|move|wheel|raw|shot|status|hide ...")
+  print("用法: boxclick.lua click|dclick|right|move|wheel|raw|shot|status ...")
   os.exit(2)
 end
 
@@ -184,10 +183,6 @@ elseif sub == "raw" then
   if line == "" then die("raw 需要指令内容") end
   local ok = send(line, 6)
   print("raw " .. line .. (ok and "" or "  (等待超时)"))
-elseif sub == "hide" then
-  -- 微信左下角「Hide pinned chats」，实测真实坐标 (180, 1395)
-  local ok = send("click 180 1395", 6)
-  print("hide pinned chats @ 180,1395" .. (ok and "" or "  (等待超时)"))
 else
   die("未知子命令 " .. sub)
 end

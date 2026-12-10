@@ -19,6 +19,7 @@
 local EVENTS = os.getenv("WX_EVENTS") or "/home/box/.cache/wx-newmsg.jsonl"
 local STATE  = os.getenv("WX_BRIDGE_STATE") or "/home/box/.cache/wx-bridge.state"
 local LOG    = os.getenv("WX_BRIDGE_LOG") or "/home/box/.cache/wx-bridge.log"
+local CLAIM  = os.getenv("WX_BRIDGE_CLAIM") or "/home/box/.cache/wx-bridge.claim"
 local WX     = os.getenv("WX_LUA") or "luajit /opt/desktop/bin/wx.lua"
 local CHAT   = os.getenv("WX_CHAT") or "文件传输助手"   -- 盒子上是中文界面，别再写英文
 local SERVE  = os.getenv("LITE_SERVE_URL") or "http://127.0.0.1:8765"
@@ -125,8 +126,61 @@ end
 local SENT = os.getenv("WX_SENT") or "/home/box/.cache/wx-sent.jsonl"
 local ECHO_TTL = tonumber(os.getenv("WX_BRIDGE_ECHO_TTL") or "300")
 
+-- 正文归一化：空白折叠。
+-- 为什么要有它：copy 取回的正文和 wx.lua 记账的原文，换行/首尾空格常不一致
+-- （12-10 08:22 实测：同一句 223B 正文，账本里带 \n 折行、copy 取回连成一行），
+-- 逐字比对必然落空 -> 自己的回信被当成新指令投回来，套娃。
+local function norm(s)
+	if not s then return "" end
+	s = s:gsub("[s\194\160]+", " ")
+	return (s:gsub("^ ", ""):gsub(" $", ""))
+end
+
+-- 相似度：字符二元组 Jaccard。OCR 会多字漏字，逐字比对必落空。
+local function sim(a, b)
+	if a == b then return 1 end
+	if not a or not b or #a < 6 or #b < 6 then return 0 end
+	-- 两边都必须先折成集合再算交并，否则重复二元组会被数多次，相似度能超过 1
+	local ga, gb = {}, {}
+	for i = 1, #a - 1 do ga[a:sub(i, i + 1)] = true end
+	for i = 1, #b - 1 do gb[b:sub(i, i + 1)] = true end
+	local inter, na, nb = 0, 0, 0
+	for g in pairs(ga) do
+		na = na + 1
+		if gb[g] then inter = inter + 1 end
+	end
+	for _ in pairs(gb) do nb = nb + 1 end
+	if na + nb == 0 then return 0 end
+	return 2 * inter / (na + nb)
+end
+-- 0.45 而不是 0.6：copy 取回常是半截气泡/带 OCR 噪声（实测整句+标点=1.00、
+-- 空格差异=0.92、截断+错字=0.54、用户新指令=0.14），0.6 会漏掉截断那种。
+-- 再加长度比下限，防短句互撞。
+local SIM_MIN = tonumber(os.getenv("WX_BRIDGE_SIM") or "0.45")
+local function same_text(a, b)
+	if a == b then return true end
+	if not a or not b or #a < 6 or #b < 6 then return false end
+	if math.min(#a, #b) / math.max(#a, #b) < 0.4 then return false end
+	return sim(a, b) >= SIM_MIN
+end
+
+-- 判决台账：每轮「有条新消息 -> 认领掉 / 真投出去」都留一行，谁发完回信想核对
+-- 去重有没有生效，`cat` 一次就够，不用 sleep 等日志轮次。
+-- 一行一笔：<epoch>\t<n>\t<claimed|delivered|nobody>\t<正文前 80 字（折行）>
+-- 为什么必须落文件而不是只打日志：本脚本是客户端不是服务端，没有可查询的接口，
+-- lite 只能 tail 日志、还得猜「这一行是不是晚于我这次 send」——2026-12-10
+-- 就是这么盲等 sleep 20 等出错误结论的。台账第一列是 epoch，比时间戳即可。
+local function save_claim(n, verdict, txt)
+	local f = io.open(CLAIM, "w")   -- 只留最近一笔，固定小文件
+	if not f then return end
+	f:write(string.format("%d\t%d\t%s\t%s\n", os.time(), n, verdict,
+		(txt or ""):gsub("[\r\n]", " "):sub(1, 80)))
+	f:close()
+end
+
 local function claim_out(text)
 	local raw = readfile(SENT) or ""
+	local want = norm(text)
 	if raw == "" then return false end
 	local keep, hit, now = {}, false, os.time()
 	for line in (raw .. "\n"):gmatch("([^\n]*)\n") do
@@ -135,7 +189,11 @@ local function claim_out(text)
 			local match = nil
 			if ts and txt then
 				txt = txt:gsub("\\n", "\n")
-				if not hit and txt == text and (now - (tonumber(ts) or 0)) <= ECHO_TTL then
+				-- 归一化后整句相等，或前 40 字相等（copy 可能被截断）
+				local a, b = norm(txt), want
+				-- (sim() 在下面算，先取出来避免长行嵌套)
+				local same = same_text(a, b)
+				if not hit and same and (now - (tonumber(ts) or 0)) <= ECHO_TTL then
 					hit, match = true, true
 				end
 			end
@@ -346,8 +404,20 @@ local function wrap_prompt(body)
 		.. " —— 做完后必须把结果发回微信。唯一发消息入口就是盒子上这个脚本（绝对路径，别用别的 wechat 工具）："
 		.. "\n    %s send \"%s\" \"<给对方的回复正文>\"\n"
 		.. "（完整就是 luajit /opt/desktop/bin/wx.lua send \"%s\" \"正文\"，在盒子 192.168.1.125 本机跑；"
-		.. "只把答案打在终端里对方收不到。）",
-		CHAT, body, WX, CHAT, CHAT)
+		.. "只把答案打在终端里对方收不到。）"
+		-- 下面这段是拿误判换来的（2026-12-10）：lite 回完信习惯 `sleep 20; tail
+		-- wx-bridge.log` 想确认「自己这条回信被认领掉了」，可 bridge 虽 1s tick，
+		-- 判决要等微信 WAL+copy，实测约 60s 才出一行，20s 醒来看到的几乎必然是
+		-- 旧行，于是把「没看见反例」当成「验证通过」。送达本来就已由 send 的返回值
+		-- 判完，所以这里把口径钉死：不许等、不许 tail；要查就一次 cat 台账比数字。
+		.. "  送达凭证就是上面命令打印的 `send ok ts=<epoch>`（库真被写了才打），"
+		.. "**打完即可结束，不要 sleep、不要 tail 日志** —— 日志一轮约 60 秒，"
+		.. "sleep 完看到的往往是上一轮旧行，会把「没看见反例」错当成「验证通过」。"
+		.. "确实要核对「这条回信有没有被当成新指令投回来」，只读一次台账就够："
+		.. "\n    cat %s    # 一行：<epoch> <n> <claimed|delivered|nobody> <正文80字>\n"
+		.. "（第一列 epoch >= 你的 ts 且第三列 claimed = 已认领掉、没回环；"
+		.. "不必轮询，也不必看 wx-bridge.log。）",
+		CHAT, body, WX, CHAT, CHAT, CLAIM)
 end
 
 local function post_prompt(text)
@@ -512,7 +582,29 @@ if arg and arg[1] == "selftest" then
 end
 
 logf("启动：events=%s chat=%q serve=%s", EVENTS, CHAT, SERVE)
+local DUP_TTL = tonumber(os.getenv("WX_BRIDGE_DUP_TTL") or "180")
+-- 回声表：认领成功的那一句正文（归一化）记在这里。账本是一笔一销的，
+-- 同一条回显若被 detect 数了两次，第二次就没账可认 —— 2026-12-10 08:26 实测：
+-- 08:25:29 认领成功，08:26:12 同样的 223B 正文又被当成新消息投了出来。
+local ECHO_TTL2 = tonumber(os.getenv("WX_BRIDGE_ECHO_TTL") or "300")
+local echoes = {}
+local function echo_seen(body)
+	local k, now = norm(body), os.time()
+	for kk, ts in pairs(echoes) do
+		if now - ts > ECHO_TTL2 then
+			echoes[kk] = nil
+		elseif same_text(kk, k) then
+			return true
+		end
+	end
+	return false
+end
+local function echo_mark(body) echoes[norm(body)] = os.time() end
 local seen_n, last_text = load_state()
+local last_at = os.time()
+-- 起手先落一行 init：lite 想核对去重时 `cat` 永远有内容可读（文件不存在会让它
+-- 以为写坏了去排错）。init 的 epoch 顺便告诉人「bridge 是哪一刻起来的」。
+save_claim(seen_n, "init", last_text)
 while true do
 	local n = last_n()
 	-- detect 每随微信会话重启一次，jsonl 的 n 就从 1 重新数（它的基线是本次启动）。
@@ -531,14 +623,28 @@ while true do
 		if body and body ~= "" then
 			if claim_out(body) then
 				-- 自己刚发的回信（wx.lua send 记的账），不是用户指令
+				echo_mark(body)
+				last_text, last_at = body, os.time()
 				logf("新消息 n=%d 认领为我方刚发的回信，丢弃不投递", n)
+				save_claim(n, "claimed", body)
+			elseif echo_seen(body) then
+				logf("新消息 n=%d 是我方已发回信的重放（回声表命中），丢弃不投递", n)
+				save_claim(n, "claimed", body)
+			elseif last_at and norm(body) == norm(last_text)
+				and (os.time() - last_at) <= DUP_TTL then
+				logf("新消息 n=%d 正文与上条完全相同（库抖动/自回显，%ds 内），跳过", n, os.time() - last_at)
+				save_claim(n, "claimed", body)
 			else
 				logf("新消息 n=%d %dB", n, #body)
+				save_claim(n, "delivered", body)
 				deliver(body)
 				last_text = body
+				last_at = os.time()
+				echo_mark(body)
 			end
 		else
 			logf("新消息 n=%d，但取不到正文（copy 未命中）", n)
+			save_claim(n, "nobody", "")
 		end
 		seen_n = n
 		save_state(seen_n, last_text)
