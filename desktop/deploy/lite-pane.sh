@@ -60,12 +60,43 @@ fi
 
 mkdir -p /root/.local/share/lite/ws
 say "起 foot 侧栏（lite $ARGS）"
-# sleep infinity：lite 退出后（/exit、ESC）别让窗口跟着消失，否则侧栏空了要重开微信。
+# 2026-12-10 20:2x 修：lite 自己 /reboot 时是「换一个全新进程」——serve 走
+# os.exit(75)，tools/lite-lua 监督循环拉起带 --reboot 的新进程（见 lua/main.lua:514）。
+# 侧栏 attach 连的是**旧 serve 的 socket**，换代那一刻必然断开（tui/attach.lua:345
+# 走 `rerr == "closed"` 分支），于是 foot 里只剩一行 [lite 已退出]，右半屏全黑 ——
+# 看着像 lite 挂了，其实 serve 活得好好的（pid 725/768 不变，/health 一直 ok）。
+# 断线退出码和用户 quit/ESC 一样都是 0，从外面分不出来，所以这里不认退出码：
+# 断了就 1s 后重连；serve 换代只要一秒多，连上后 attach 会 replay 最近的历史
+# （serve.lua REPLAY_MAX=500），画面接着显示上下文，不是空屏。
+# 连续 60 次（≈1min）都连不上才认栽，落回 sleep infinity 留着窗口不消失。
+# 真要关掉这条栏：touch /run/lite-pane.hold 或 systemctl stop lite-pane。
 exec env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=$(basename "$WL") HOME=/root \
 	LITE_HOME=/root/.local/share/lite \
 	LITE_MODELS=/opt/models \
 	LITE_MEMDB_DIR=/root/.local/share/lite/memdb \
 	LITE_MEMORY_DIR=/opt/lite \
 	LITE_ESC_QUIT=1 \
-	foot --app-id=lite -e sh -c \
-	"cd /root/.local/share/lite/ws && '$LITE' $ARGS; echo; echo '[lite 已退出]'; exec sleep infinity"
+	foot --app-id=lite -e sh -c "
+cd /root/.local/share/lite/ws || exit 1
+fail=0
+while :; do
+	if [ -e /run/lite-pane.hold ]; then
+		echo '[lite 侧栏已停止（/run/lite-pane.hold）]'
+		exec sleep infinity
+	fi
+	t0=\$(date +%s)
+	'$LITE' $ARGS
+	rc=\$?
+	t1=\$(date +%s)
+	[ \$((t1 - t0)) -ge 10 ] && fail=0
+	if [ \$fail -ge 60 ]; then
+		echo
+		echo '[lite 已退出：连续 60 次连不上 :$SERVE_PORT，窗口留着]'
+		exec sleep infinity
+	fi
+	fail=\$((fail + 1))
+	echo
+	echo \"[lite attach 断开 rc=\$rc — 1s 后重连，历史会 replay]\"
+	sleep 1
+done
+"
