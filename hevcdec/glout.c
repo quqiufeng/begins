@@ -3045,16 +3045,22 @@ static int glout_frame_impl(int fd_y, unsigned off_y, int fd_c,
 			int cpu = 0;
 
 			if (g.ntc >= (int)(sizeof(g.tc) / sizeof(g.tc[0]))) drop_tex();
-			if ((ypitch & 15u) || (cpitch & 15u) || getenv("GLOUTCPU")) {
-				/* panfrost 只认 16 对齐的 stride。RAW 通路 pitch=w，
-				 * 404 这种宽度必然被拒，改 CPU 上传（小分辨率无所谓）。 */
+			if ((ypitch & 63u) || (cpitch & 63u) || getenv("GLOUTCPU")) {
+				/* panfrost 的线性纹理 import 要求 stride **64** 字节对齐，
+				 * 只查 16 是不够的（2026-12-10 125 实测）：
+				 * 464x848 h264 → cedrus 给 bpl=480（ALIGN(464,32)），
+				 * 480&15=0 所以旧判据放行，eglCreateImageKHR 也成功返回，
+				 * 但 GPU 一采样就 js fault（dmesg 一次起播涨 2-3 条），
+				 * scanout 全黑；同一份二进制放 1920x1080（1920&63=0）正常。
+				 * 改 CPU 上传后同片源立刻出画（max=255、非零像素正常）。
+				 * 常见宽度 1280/1920/2560/3840 都是 64 的倍数，不受影响。 */
 				static int warned;
 
 				cpu = 1;
 				ty = tex_cpu_make(w, h, 0);
 				tc = tex_cpu_make(w / 2, h / 2, 1);
 				if (!warned++)
-					printf("GLOUT: pitch %u/%u 非 16 对齐（%ux%u），改 CPU 上传\n",
+					printf("GLOUT: pitch %u/%u 非 64 对齐（%ux%u），改 CPU 上传\n",
 					       ypitch, cpitch, w, h);
 				if (!ty || !tc) {
 					printf("GLOUT: CPU 纹理创建失败 ty=%u tc=%u\n", ty, tc);
