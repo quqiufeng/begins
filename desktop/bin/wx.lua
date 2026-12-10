@@ -920,6 +920,8 @@ function geo()
     if r and r.trusted == false then return nil end
   end
   local sb, ty, icons, w, h
+  -- 量到侧栏线但量不出底栏图标的那扇窗（见下面「量不全只清底栏」的注释）。
+  local sb_only
   -- 候选窗逐个试：同一进程可能有两扇 toplevel（空壳 + 真界面），只有真界面
   -- 量得出侧栏线和底栏图标。**哪扇量得出来就用哪扇**，别信 sway 报的先后。
   local cands = { { x = (WIN and WIN.x) or 0, y = (WIN and WIN.y) or 0,
@@ -956,9 +958,23 @@ function geo()
     if attempt < 10 then ffi.C.usleep(200000) end
    end
    if ty and #(icons or {}) >= 2 then break end   -- 这扇窗量全了，就用它
+   -- 量不全**只**清底栏，别把已量到的侧栏线一起丢掉。
+   -- 2026-12-10 22:0x 实测：微信没打开任何会话时聊天区是空的，微信根本不渲染
+   -- 输入栏和图标行 → toolbar() 恒 nil（整条 y=h-64..h-3 的 x=sb+4..sb+420
+   -- 一个暗像素都没有）→ 原先那行把 sb 一起清成 nil → geo() 返回 nil →
+   -- sb_now() 为 nil → open() 静默 return nil → copy_last 放弃 →
+   -- wx-bridge 连挂两条「取不到正文（copy 未命中）」。而 open 只需要侧栏线
+   -- 定位第 1 行，底栏跟它没关系。
+   if sb and not sb_only then sb_only = { w = w, h = h, sb = sb } end
    sb, ty, icons = nil, nil, nil
   end
-  if not sb then return nil end
+  if not sb then
+    if sb_only then
+      trace("实测：只有侧栏线 x=%d（底栏图标行不存在，聊天区大概没开会话），不缓存", sb_only.sb)
+      return { w = sb_only.w, h = sb_only.h, sb = sb_only.sb, icons = {} }
+    end
+    return nil
+  end
   -- 只缓存量全的结果；量不全也返回（让调用方退到校准表），但不落缓存，
   -- 下次进来重新量，避免一次坏样本污染整条会话。
   local g = { w = w, h = h, sb = sb, toolbar_y = ty, icons = icons or {} }
@@ -1804,7 +1820,10 @@ function M.open(name)
   if name == DEFAULT_CHAT then
     local r = win()
     local sbm = sb_now()
-    if not sbm then return nil end
+    if not sbm then
+      trace("open %q：侧栏线量不出来（geo 为 nil），一个像素都不点", name)
+      return nil
+    end
     local clickx = r.x + math.floor(sbm * 0.45)
     M.click(clickx, r.y + G.ROW1_Y, "row")
     if wait_header(name) then
