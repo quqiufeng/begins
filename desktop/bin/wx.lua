@@ -215,14 +215,28 @@ local function win_rect(app)
       for _, n in ipairs(names) do
         if n.pos < s and (not nm or n.pos > nm.pos) then nm = n end
       end
+      -- 这个节点是不是键盘焦点所在：sway 把 `"focused": true` 写在节点里，
+      -- 而节点区间 = 本节点 app_id 到下一个 app_id 之间。多看这一个字段就够分辨
+      -- 「真界面（你正在看的那扇）」和「常驻空壳」——同尺寸、同名、同 app_id 时
+      -- 光靠面积和名字分不出来（2026-12-10 反复挑错就是这么来的）。
+      local zone = j:sub(e + 1, (j:find('"app_id"%s*:', e + 1) or (#j + 1)) - 1)
+      local is_foc = zone:find('"focused":%s*true') ~= nil
       -- 小窗（登录窗 280x380、小弹窗 330x312）不是主窗口，2026-12-09 撞过。
       if near and near.w > 100 and near.h > 100 then
-        cands[#cands + 1] = { rect = near, name = (nm and nm.name) or "" }
+        cands[#cands + 1] = { rect = near, name = (nm and nm.name) or "", focused = is_foc }
       end
     end
     i = e + 1
   end
 
+  -- 焦点判据：focused 只认「名字不是 app_id」的那扇。2026-12-10 19:2x 实测反例：
+  -- 三格里 focused=true 偏偏挂在 name="wechat" 的空壳上（真界面 name="微信" 是
+  -- focused=false），只看 focused 会把基准钉到空壳上，比原来更糟。
+  local foc
+  for _, c in ipairs(cands) do
+    if c.focused and c.name ~= app then foc = c end
+  end
+  if foc then best = foc end
   -- 同一 app 多扇 toplevel 时挑面积最大的 —— 但微信 4.x 会多开一扇「同名空窗」
   -- （app_id=wechat、name=wechat、同尺寸、画面全白，2026-12-10 实测 grim 只有
   -- 19KB vs 真窗 326KB），面积打平时先挑的那个可能是空的。所以面积接近时优先
@@ -241,12 +255,15 @@ local function win_rect(app)
       end
     end
   end
-  -- 候选排序：名字不是 app_id 的（真界面「微信」/会话名）优先，其次面积大的。
+  -- 候选排序：焦点那扇优先（geo() 按这个顺序试量底栏），其次名字不是 app_id 的
+  -- （真界面「微信」/会话名），再其次面积大的。
   -- 微信 4.x 常驻一扇 app_id=wechat、name=wechat 的空壳 toplevel，两扇同尺寸时
   -- 谁在前纯粹看 sway 树顺序 —— 早先直接取「best」就会隔几次挑到空壳（实测同一
   -- 个界面这轮报 @853,0、下一轮报 @0,0），落点整体平移 853px，点中底部图标左边
   -- 那一格（收藏/剪刀），2026-12-10 就是这么点到「收藏」的。
   table.sort(cands, function(a, b)
+    local af, bf = (a.focused and a.name ~= app), (b.focused and b.name ~= app)
+    if af ~= bf then return af end
     local an, bn = (a.name ~= app), (b.name ~= app)
     if an ~= bn then return an end
     return a.rect.w * a.rect.h > b.rect.w * b.rect.h
@@ -324,7 +341,17 @@ local function wait_dlg(want, timeout_ms)
 end
 
 local function win()
-  if WIN then return WIN end
+  -- 这里**绝不缓存**（2026-12-10 19:2x，用户当场点破「动态都可以」的原因）：
+  -- 旧代码第一行是 `if WIN then return WIN end`，而 wx.lua 的一次调用是**链式**
+  -- 的——open → 点行 → 截图 → 右键 → DOWN → ENTER 全在同一个进程里跑完，
+  -- 于是第一次问到的矩形被冻住整条链。偏偏这期间 sway 会重排：lite-pane 的
+  -- foot 一 map，两格变三格，微信从 @0,0 1280 宽挪到 @853 853 宽。缓存的
+  -- 1280 基准配上新的窗口位置，落点整体平移 853px，末尾几下正好落在左栏底部
+  -- （☰ → 设置 → 账号与存储 → 退出登录）。而 `luajit -e 'loadfile(...)("map")'`
+  -- 每条都是新进程，每次重新问 sway，拿到的永远是当下真值 —— 这就是「动态调用
+  -- 都对、wx.lua 一跑就把微信点退出」的全部差别。
+  -- 代价是每步多一次 `swaymsg -t get_tree`（实测 30~80ms），链式一条命令多几百毫秒，
+  -- 换「落点永远基于此刻的窗口」，值。
   local app = os.getenv("WX_APP_ID") or "wechat"
   -- 尺寸一律由屏幕算：FFI 读到的屏宽/2 × 屏高（wechat.conf 左微信右 lite 各占一半），
   -- 全文件没有任何写死的像素尺寸。位置取 sway 报的真实 x/y（换屏/多输出/被挤到
@@ -731,8 +758,9 @@ end
 -- 被 sway 平铺成别的宽度，量出来的都是当下真实的像素。
 local GEO
 
-local function win_ppm()
-  local r = win()
+local function win_ppm(rr)
+  -- rr：可选，geo() 要逐扇候选窗试量时必须指定是哪一扇；不给就问 sway 要焦点那扇。
+  local r = rr or win()
   local out = "/tmp/wx-geo" .. UID_SUF .. ".ppm"
   if not popen_ok(string.format("%s timeout %d grim -g '%d,%d %dx%d' -t ppm %s",
       WAYLAND_ENV, GRAB_TIMEOUT, r.x, r.y, r.w, r.h, out)) then return nil end
@@ -860,10 +888,11 @@ local function geo()
    -- 右键打在**相邻那扇微信窗的会话列**里，会话列底部就是左栏 ☰。
    -- （此处原先写「菜单第一项是退出登录」，2026-12-10 16:5x 实测推翻：☰ 菜单
    -- 只有聊天文件/聊天记录管理/锁定/意见反馈/设置，退出登录在 设置→账号与存储 里。）
-   WIN = { x = cd.x, y = cd.y, w = cd.w or PANE_W, h = cd.h or PANE_H }
+   -- 不往 WIN 里写：WIN 只由 win() 填（它每次都重新问 sway）。这里用量到的这扇
+   -- cd 直接去抓图，免得「候选窗」和「win() 认为的主窗」互相顶。
    if ci > 1 then trace("几何：第 1 扇量不出底栏，换第 %d 扇 @%d,%d", ci, cd.x, cd.y) end
    for attempt = 1, 10 do
-    local img = win_ppm()
+    local img = win_ppm(cd)
     if img then
       w, h = img.w, img.h
       sb = sb or sidebar_x(img)
