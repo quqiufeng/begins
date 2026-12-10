@@ -321,15 +321,25 @@ end
 -- 原文、回发方式（kernel 里封装的微信库 wx.lua send，唯一发消息入口）。
 local function wrap_prompt(body)
 	body = body:gsub("[\r\n]+", " "):gsub("^%s+", ""):gsub("%s+$", "")
-	-- 路径必须写死绝对路径、并且把「在哪台机器上」说清楚。
+	-- 命令按 lite 自己实际用的形式给：cd 到脚本目录 + 短路径 wx.lua，
+	-- 并且把「在哪台机器上」说清楚。
 	-- 只写「kernel 封装的 wx.lua」的后果：lite 在盒子上，没有 kernel 仓库，
 	-- 找不到那个文件，于是调自己自带的 wechat 工具（或干脆不调），微信那头没回音。
 	-- WX 是回发入口（wx.lua send），取正文走 dynamic.lua，两者都指向同一个 wx.lua。
 	return string.format(
 		"【微信来消息】不是用户打字，是微信会话「%s」收到的新消息，请当指令执行：%s"
-		.. " —— 做完后必须把结果发回微信。唯一发消息入口就是盒子上这个脚本（绝对路径，别用别的 wechat 工具）："
-		.. "\n    %s send \"%s\" \"<给对方的回复正文>\"\n"
-		.. "（完整就是 luajit /opt/desktop/bin/wx.lua send \"%s\" \"正文\"，在盒子 192.168.1.125 本机跑；"
+		.. " —— 做完后必须把结果发回微信。唯一发消息入口就是盒子上这个脚本："
+		.. "先 cd 到它的目录再用短路径（别用别的 wechat 工具）："
+		.. "\n    cd /opt/desktop/bin && luajit wx.lua send \"%s\" \"<给对方的回复正文>\"\n"
+		-- 只教 send 的代价（2026-12-10）：lite 要回图时没别的入口，就把图片路径
+		-- 当正文 send 出去，微信那头收到的是一行 /tmp/xxx.png 文字。于是它自己
+		-- 翻到 image 子命令、在会话里试了 12 次才试通 —— 这段提示词本该直接给。
+		.. "  发图片/文件时只把 send 换成 image（图片）或 file（其它文件），别的照抄：\n"
+		.. "    cd /opt/desktop/bin && luajit wx.lua image \"%s\" \"/tmp/xxx.png\"\n"
+		.. "    cd /opt/desktop/bin && luajit wx.lua file  \"%s\" \"/tmp/xxx.pdf\"\n"
+		.. "（路径必须 / 开头且在盒子上真实存在，否则库直接报错。"
+		.. "**绝不要把路径当文字 send 出去** —— 对方只会收到一行路径。）"
+		.. "（等价写法：%s send \"%s\" \"正文\"，在盒子 192.168.1.125 本机跑；"
 		.. "只把答案打在终端里对方收不到。）"
 		-- 下面这段是拿误判换来的（2026-12-10）：lite 回完信习惯 `sleep 20; tail
 		-- wx-bridge.log` 想确认「自己这条回信被认领掉了」，可 bridge 虽 1s tick，
@@ -343,7 +353,7 @@ local function wrap_prompt(body)
 		.. "\n    cat %s    # 一行：<epoch> <n> <claimed|delivered|nobody> <正文80字>\n"
 		.. "（第一列 epoch >= 你的 ts 且第三列 claimed = 已认领掉、没回环；"
 		.. "不必轮询，也不必看 wx-bridge.log。）",
-		CHAT, body, WX, CHAT, CHAT, CLAIM)
+		CHAT, body, CHAT, CHAT, CHAT, WX, CHAT, CLAIM)
 end
 
 local function post_prompt(text)
@@ -407,21 +417,20 @@ end
 local function deliver(text)
 	-- 一律包成「微信来的指令 + 回发方式」再投，绝不裸塞原文。
 	text = wrap_prompt(text)
-	-- 零、sway 会话在跑（微信开着）：只写侧栏，不动屏幕。
+	-- 零、sway 会话在跑（微信开着）：只走 HTTP，不动屏幕、不碰 pty。
+	-- 这里原先用 TIOCSTI 往侧栏 pty 灌字，2026-12-10 踩到：tick() 只判
+	-- ioctl 返回值，内核在这条 pty 上返回 0 但字节并没进输入队列
+	-- （注入后 TIOCINQ 仍为 0、侧栏 composer 也没变），于是 inject 报成功、
+	-- deliver 直接 return true，post_prompt 永远走不到：
+	--   wx-bridge.log  23:37:47 投递 sway 侧栏 TUI（pid 2729, /dev/pts/0）
+	--   会话 jsonl     "微信来的指令" 命中 0 次
+	-- 微信那条消息等于进了黑洞。HTTP 到同一份 serve 会话，不认终端、不谈注入成败。
 	if sway_alive() then
-		for _ = 1, 6 do
-			local t = pane_tui()
-			if t and inject(t, text) then
-				logf("投递 sway 侧栏 TUI（pid %s, %s）", tostring(t.pid), t.pts)
-				return true
-			end
-			sleep(0.5)
-		end
 		if post_prompt(text) then
-			logf("投递 serve（sway 会话里侧栏不可用，绝不动屏幕）")
+			logf("投递 serve HTTP（sway 会话里只走这条路，%s/prompt）", SERVE)
 			return true
 		end
-		logf("投递失败：sway 会话里侧栏不可用，serve 也不收")
+		logf("投递失败：serve 不收（sway 会话里已不再用 pty 注入）")
 		return false
 	end
 	-- 零点五、先看有没有现成的 TUI 在跑（桌面 VT1 上的 lite）。
