@@ -52,6 +52,8 @@ int open(const char *path, int flags);
 ssize_t read(int fd, void *buf, size_t count);
 int close(int fd);
 int flock(int fd, int op);
+int getpid(void);
+int getuid(void);
 ]]
 
 -- wayland socket 不固定：合成器以谁的身份跑就在谁的 /run/user/<uid>/ 下。
@@ -78,6 +80,46 @@ local TRACE = os.getenv("WX_TRACE") == "1"
 local function trace(fmt, ...)
   if TRACE then io.stderr:write(string.format("wx[trace]: " .. fmt, ...)) end
 end
+
+-- 常驻调试账本（2026-12-10 22:2x）。trace 走 stderr，可在两条真实通路上都拿不到：
+--   · wx-bridge 用 systemctl/子进程跑，stderr 进 journal，且 WX_TRACE 默认不开；
+--   · lite 里 popen 跑，stderr 被 2>&1 混进正文（历史事故：OCR 日志顶替了消息）。
+-- 于是「点错人了」事后无据可查，只能靠猜。这里再开一条**永远记、只追加**的账本：
+--   /tmp/wx-debug.log（WX_DBG 可改路径，WX_DBG=0 关掉）
+-- 每行带 时间 pid 步骤名：谁（哪个进程）在什么时候点/发了什么、几何多少、
+-- 判据给了什么数。与 vmoused 的 journal 交叉比对，就能把「这是我的点击 vs
+-- 别人的点击」分开 —— 点掉微信那次就是分不开才查了三小时。
+-- 路径按 uid 分开：wx.lua 有两个身份在跑（root 的 lite/终端、box 的 bridge），
+-- 共用一个 /tmp 文件时后写的会被 fs.protected_regular 挡成 Permission denied ——
+-- 和 wx-ocr-first.png 同一个坑。uid 进文件名，两边各写各的，谁都不挡谁。
+local DBG_PATH = os.getenv("WX_DBG") or string.format("/tmp/wx-debug-%d.log", ffi.C.getuid())
+local DBG_ON   = DBG_PATH ~= "0"
+local DBG_PID  = ffi.C.getpid()
+local function dbg(fmt, ...)
+  if not DBG_ON then return end
+  local ok, s = pcall(string.format, fmt, ...)
+  if not ok then s = tostring(fmt) end
+  -- 只留最近 2000 行：出问题翻最近的，别让日志长到 fs 满。
+  local f = io.open(DBG_PATH, "a")
+  if not f then return end
+  f:write(string.format("%s p%d %s\n", os.date("%H:%M:%S"), DBG_PID, s))
+  f:close()
+end
+local function dbg_rotate(max_lines)
+  if not DBG_ON then return end
+  max_lines = max_lines or 2000
+  local f = io.open(DBG_PATH, "r")
+  if not f then return end
+  local lines = {}
+  for line in f:lines() do lines[#lines + 1] = line end
+  f:close()
+  if #lines <= max_lines then return end
+  local g = io.open(DBG_PATH, "w")
+  if not g then return end
+  for i = #lines - max_lines + 1, #lines do g:write(lines[i], "\n") end
+  g:close()
+end
+dbg_rotate()   -- 每次启动顺手压一次
 
 local WAYLAND_ENV = pick_wayland()
 
@@ -375,11 +417,13 @@ local function win()
   if not r then
     trace("！sway 没报 %s 的窗口矩形：尺寸按屏宽/2 猜成 %dx%d @0,0，"
       .. "但 trusted=false，本轮一个坐标都不点", app, PANE_W, PANE_H)
+    dbg("win 不可信！sway 没报 %s 矩形，程序猜成 %dx%d @0,0", app, PANE_W, PANE_H)
     return { x = 0, y = 0, w = PANE_W, h = PANE_H, trusted = false }
   end
   WIN = { x = r.x, y = r.y, w = r.w, h = r.h, trusted = true }
   trace("窗口 %dx%d @%d,%d（屏幕 %dx%d/%s，屏宽/2 应为 %dx%d）",
     WIN.w, WIN.h, WIN.x, WIN.y, SCRW, SCRH, SCR_SRC, PANE_W, PANE_H)
+  dbg("win %dx%d @%d,%d 屏 %dx%d 来源 %s", WIN.w, WIN.h, WIN.x, WIN.y, SCRW, SCRH, SCR_SRC)
   if r and math.abs(r.w - PANE_W) > PANE_W * 0.05 then
     trace("！sway 报宽 %d ≠ 屏宽/2 %d：微信多占/少占了一格，按实测矩形算坐标", r.w, PANE_W)
   end
@@ -581,6 +625,7 @@ local function vm(line, timeout_ms)
   if not f then die("打不开 " .. VM_CMD .. "（vmoused 没跑？systemctl status vmoused）") end
   f:write(line .. "\n")
   f:close()
+  dbg("vm> %s", line)            -- 每一条注入都记账：这是「谁点的」唯一凭据
 
   local spent = 0
   while spent < (timeout_ms or 4000) do
@@ -596,6 +641,7 @@ local function vm(line, timeout_ms)
       end
     end
   end
+  dbg("vm! %s 超时 %dms（指令已入队，队列没排空）", line, timeout_ms or 4000)
   return false                   -- 超时，但指令已入队
 end
 
@@ -634,11 +680,13 @@ local function click_in_range(x, y, tag)
   -- 这是最后一道闸：宁可这一轮什么都不做，也不许拿猜的坐标去点。
   if r.trusted == false then
     trace("！丢弃 %s %d,%d：窗口矩形不可信（sway 没报），不点", tag, x, y)
+    dbg("拒发 %s %d,%d：窗口矩形不可信", tag, x, y)
     return false
   end
   local sbm = sb_now()
   if not sbm then
     trace("！丢弃 %s %d,%d：侧栏线没量出来（几何不可用），不点", tag, x, y)
+    dbg("拒发 %s %d,%d：侧栏线没量出来", tag, x, y)
     return false
   end
   local xmin, xmax = r.x + sbm + 8, r.x + r.w - 4
@@ -659,6 +707,10 @@ local function click_in_range(x, y, tag)
   if not ok then
     trace("！丢弃 %s 左键 %d,%d：不在允许区域（窗口 %dx%d @%d,%d）",
       tag, x, y, r.w, r.h, r.x, r.y)
+    dbg("拒发 %s %d,%d：不在允许区域（窗口 %dx%d @%d,%d 侧栏线 %d）",
+      tag, x, y, r.w, r.h, r.x, r.y, sbm)
+  else
+    dbg("放行 %s %d,%d", tag, x, y)
   end
   return ok
 end
@@ -736,6 +788,31 @@ local function slurp(path)
   local d = f:read("*a")
   f:close()
   return d
+end
+
+-- 调试截图：任何时候想「看一眼当时屏幕上是什么」就调它。
+-- 落 /tmp/wx-dbg-<tag>-<pid>-<n>.png，返回路径（失败 nil）。
+-- 用 PNG 不用 PPM：出问题的是人，人要看图 —— 2560x1440 的 PPM 有 11MB，
+-- 转一次还得再等 ffmpeg。grim 直接出 PNG。
+-- 截图开关：一张 grim 实测 0.8~1.5s，copy 一次两张，最多多花 3s（COPY_TIMEOUT=75
+-- 的预算里放得下）。嫌慢就 WX_DBG_SHOT=0 只留文字账本。
+local DBG_SHOT = DBG_ON and os.getenv("WX_DBG_SHOT") ~= "0"
+local DBG_SHOT_N = 0
+local function dbg_shot(tag, x, y, w, h)
+  if not DBG_SHOT then return nil end
+  DBG_SHOT_N = DBG_SHOT_N + 1
+  local out = string.format("/tmp/wx-dbg-%s-p%d-%d.png", tag, DBG_PID, DBG_SHOT_N)
+  local geom
+  if w and h then
+    geom = string.format("-g '%d,%d %dx%d'", x, y, w, h)
+  else
+    geom = ""                      -- 不给区域 = 整屏
+  end
+  local ok = popen_ok(string.format("%s timeout %d grim %s %s 2>/dev/null",
+    WAYLAND_ENV, GRAB_TIMEOUT, geom, out))
+  if not ok then dbg("shot %s 失败", tag) return nil end
+  dbg("shot %s → %s", tag, out)
+  return out
 end
 
 
@@ -1355,6 +1432,7 @@ local function menu_win(x, y)
   if Y + MENU_H > SH then Y = SH - MENU_H end
   if X < 0 then X = 0 end
   if Y < 0 then Y = 0 end
+  dbg("menu_win 点击点 %d,%d → 抓图 %dx%d @%d,%d", x, y, MENU_W, MENU_H, X, Y)
   return X, Y, MENU_W, MENU_H
 end
 
@@ -1506,6 +1584,8 @@ local function menu_highlight_y(x, y, before)
     if os.getenv("WX_TRACE") then
       io.stderr:write(string.format("wx[trace]:   菜单区没扫到高亮条（最绿的一行只有 %d px）\n", best))
     end
+    dbg("高亮 未命中：最绿一行只有 %dpx 变化 %.1f%% 窗 %dx%d @%d,%d",
+      best, changed_pct, W, H, X, Y)
     return nil, appeared
   end
 
@@ -1515,6 +1595,7 @@ local function menu_highlight_y(x, y, before)
   local span = (band_l and band_r) and (band_r - band_l + 1) or 0
   if span > 220 then
     trace("菜单区最绿的一行宽 %d px（>220），像按钮/背景不像菜单项，不认", span)
+    dbg("高亮 否决：最绿行宽 %dpx > 220（像按钮/背景）", span)
     return nil, appeared
   end
 
@@ -1532,18 +1613,30 @@ local function menu_highlight_y(x, y, before)
 
   trace("菜单高亮条 y=%d（该行绿 %d px，宽 %d，区域 %dx%d @%d,%d）",
     Y + besty, best, span, W, H, X, Y)
+  dbg("高亮 命中 y=%d 绿 %dpx 宽 %d 变化 %.1f%% 窗 %dx%d @%d,%d",
+    Y + besty, best, span, changed_pct, W, H, X, Y)
   return Y + besty, best
 end
 
 -- 单次尝试。返回正文（失败返回 nil）。多行消息保留原样，不做 trim 之外的改动。
 local function copy_once()
-  if not main_ok() then trace("%s", not_main()) return nil end
+  if not main_ok() then
+    local why = not_main()
+    trace("%s", why)
+    dbg("copy 收：%s（窗口 %dx%d @%d,%d）", why, win().w, win().h, win().x, win().y)
+    return nil
+  end
   local x, y = last_bubble()
   if not x then
     trace("聊天区没找到气泡")
+    dbg("copy 收：聊天区没找到气泡")
     return nil
   end
   trace("最末气泡 %d,%d", x, y)
+  local w0 = win()
+  dbg("copy 起：气泡 %d,%d 窗口 %dx%d @%d,%d 屏 %dx%d",
+    x, y, w0.w, w0.h, w0.x, w0.y, SCRW, SCRH)
+  dbg_shot("copy-pre", x - 620, y - 700, 1240, 1100)   -- 落点周围前后各留一段
 
   clip_set(CLIP_SENTINEL)
 
@@ -1554,13 +1647,16 @@ local function copy_once()
   local bd, bi = menu_snap(x, y, before_out)
   if not bd then
     trace("拍不到右键前的底片（grim 失败），本轮不做，不按 ENTER")
+    dbg("copy 收：右键前底片拍不到（grim 失败），不按 ENTER")
     return nil
   end
 
   if not M.right(x, y) then
     trace("右键 %d,%d 被判据挡下（不在聊天列），本轮不做", x, y)
+    dbg("copy 收：右键被挡（落点不在聊天列）")
     return nil
   end
+  dbg("copy 右键已发 %d,%d，等 400ms 让菜单画出来", x, y)
 
   -- 键盘路径（用户口径 2026-12-10 16:4x）：菜单弹出来后不用认字、不用算菜单项
   -- 坐标，选中第一项再 ENTER —— 第一项恒为「复制」。
@@ -1571,6 +1667,7 @@ local function copy_once()
   -- 早先这条路完全失效，根因不在微信：uinput 设备没声明 103/108 这些 keybit，
   -- 内核静默丢弃、vmoused 却照样记 exec ok（见 vmouse.lua 的键位声明修复）。
   ffi.C.usleep(400000)          -- 等菜单画出来（异步）
+  dbg_shot("copy-menu", x - 420, y - 640, 1060, 1060)   -- 菜单弹出来了，先留证
   M.key("DOWN")
   ffi.C.usleep(300000)
 
@@ -1585,12 +1682,16 @@ local function copy_once()
     -- 下一轮的右键顺手清掉（比盲按 ESC 便宜得多）。
     if appeared then
       trace("菜单弹了但不认（无高亮条／形状不对），ESC 收场，本轮不按 ENTER")
+      dbg("copy 收：菜单弹了但不认 → ESC（见 /tmp/wx-dbg-menu-*）")
+      dbg_shot("copy-unrecog", x - 420, y - 640, 1060, 1060)
       M.key("ESC")
     else
       trace("菜单没弹出（画面没变），一个键都不按：不 ESC、不 ENTER，本轮不做")
+      dbg("copy 收：菜单没弹出（画面没变）→ 一个键都不按")
     end
     return nil
   end
+  dbg("copy 高亮 y=%d → ENTER", hl_y)
   M.key("ENTER")
   ffi.C.usleep(400000)
 
@@ -2130,6 +2231,28 @@ elseif sub == "ocr" then
       print(string.format("%d %d %d %d\t%s", b.sx, b.sy, b.w, b.h, b.text))
     end
   end
+elseif sub == "dbg" then
+  -- wx.lua dbg [行数]          看最近 n 行调试账本（默认 60）
+  -- wx.lua dbg shot            列出 /tmp/wx-dbg-*.png
+  -- wx.lua dbg clear           清空账本
+  local a2 = argv[2]
+  if a2 == "shot" then
+    local p = io.popen("ls -lt /tmp/wx-dbg-*.png 2>/dev/null | head -20")
+    local out = p:read("*a") or ""
+    p:close()
+    print(out ~= "" and out or "（没有调试截图）")
+  elseif a2 == "clear" then
+    os.remove(DBG_PATH)
+    print("已清空 " .. DBG_PATH)
+  else
+    local n = tonumber(a2) or 60
+    local f = io.open(DBG_PATH, "r")
+    if not f then print("（账本空的：" .. DBG_PATH .. "）") os.exit(0) end
+    local lines = {}
+    for line in f:lines() do lines[#lines + 1] = line end
+    f:close()
+    for i = math.max(1, #lines - n + 1), #lines do print(lines[i]) end
+  end
 elseif sub == "probe" then
   -- wx.lua probe —— 常量自检：把 G 的落点和实测几何对一遍，只量不点。
   -- 常量是唯一真值（docs/wechat.md §3/§4.4），这里唯一的作用是「界面换了/窗口
@@ -2188,6 +2311,7 @@ else
   wx.lua click  X Y [区]        点一下（区：chat/row/input/bar，默认 chat）
   wx.lua dclick X Y [区]        双击（同上，别拿它点按钮，没有整窗放行那一档）
   wx.lua shot  OUT.png [x y w h]
+  wx.lua dbg  [n|shot|clear]    调试账本：最近 n 行 / 调试截图清单 / 清空
   wx.lua map                    打印坐标表]])
 end
 
