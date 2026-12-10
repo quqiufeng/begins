@@ -749,37 +749,53 @@ box action=shot out=/tmp/box-open-tb.png
 
 **目标**：不写死坐标，现场算出「最后一条消息」的落点，右键弹菜单，**然后停手**。
 
-## 10.1 难点：`last_bubble` 不在 `M` 上
+## 10.1 `M` 表把判据导出来了
 
-`last_bubble()` 是 `copy_once` 的 **upvalue**，`wx.lua` 只导出了
-`M.copy_last` / `M.right` / `M.geo` 这些（`:1823` 一带）。所以 `M.last_bubble` 是 `nil`，
-直接调会挂在 `attempt to call a nil value`。
+早先 `last_bubble()` 是 `copy_once` 的 **upvalue**，`M` 上只有
+`M.copy_last` / `M.right` / `M.geo`，想现场量落点就得用 `debug.getupvalue`
+沿 `M.copy_last → copy_once → last_bubble` 反射三层。反射能干活，但它是**猜结构**：
+upvalue 下标、函数包了几层，改一次版就全错；而且反射出来的 `nil` 跟「真没气泡」
+分不开，排查时只能靠打印。
 
-两条走法：
+2026-12-10 17:3x 把私有出口正式拆出来了（`wx.lua` 末尾，`M.geo = G` 之后）：
 
-| 走法 | 说明 |
-|---|---|
-| **upvalue 反射（本节用这条）** | `debug.getupvalue` 沿 `M.copy_last → copy_once → last_bubble` 递归三层取出来 |
-| 拆私有出口 | 在 `wx.lua` 加一个 `M.bubble = last_bubble`。干净，但要改库（本轮不动代码，只出方法） |
+| `M` 上现在有的判据 | 干什么 | 返回 |
+|---|---|---|
+| `M.last_bubble()` | 现场算最末一条气泡落点（三级：头像路/气泡路 → 底部 200px OCR） | `x, y` 或 `nil, 原因写 trace` |
+| `M.menu_highlight_y(x, y)` | 右键菜单第一项高亮条在不在、在哪个 y | `y` 或 `nil` |
+| `M.header_is(名字)` | 聊天区标题是不是这个名字 | `true/false` |
+| `M.main_ok()` | 微信在主界面（不是登录页/二维码页） | `true/false` |
+| `M.list_rows()` | 会话列表逐行认字结果 | 数组 |
+| `M.copy_once()` | 一次完整「右键→DOWN→高亮门禁→ENTER→剪贴板」 | 正文 或 `nil` |
 
-upvalue 反射的好处：**零改动**，当前部署的 `wx.lua` 直接能用，坐标永远是现场量的。
+全**只读不点**：想知道落点就调 `last_bubble`，想看菜单弹没弹就调
+`menu_highlight_y`，永远不需要「为了看一眼点一下」。
+
+### 10.1.1 顺手删掉的：`click`/`dclick` 的整窗放行口
+
+同一个改动里，`CLI` 的 `wx.lua click X Y` 不再有 `tag="menu"` 这条全窗放行。
+那个 tag 名义上是校验，实际是**装饰**：tag 由调用方自报，想点哪儿报个能过的 tag 就行，
+于是四个「退出登录」真坐标（☰ 30,1404 / 设置菜单 / 670,550 / 确认框 366,755）
+全在窗口内、全算合格，闸门一句都没拦，反倒让人以为有兜底。
+
+现在只剩四个语义区，`☰`、左栏底部、任何对话框按钮都不在里面：
+
+```bash
+wx.lua click  X Y [chat|row|input|bar]   # 省略 = chat
+wx.lua dclick X Y [chat|row|input|bar]
+wx.lua click 366 755
+# → click 被落点守卫丢弃（不在 chat 区）
+```
+
+**为什么动态调用不会出这类事**：动态调用走的是 `M.open` / `M.copy_last` /
+`M.send_file` 这些**带语义的整条路**，落点全在里面算、全过同一道闸；CLI 裸坐标是把
+算落点的责任交给手，而手上一次算错就是登出。
 
 ## 10.2 命令（可直接复制）
 
 ```bash
 ssh root@192.168.1.125 "luajit -e 'local M=assert(loadfile([[/opt/desktop/bin/wx.lua]]))([[map]])
-local function find(f,name,d)
-  for i=1,60 do local n,v=debug.getupvalue(f,i) if not n then break end if n==name then return v end end
-  if d>0 then
-    for i=1,60 do
-      local n,v=debug.getupvalue(f,i) if not n then break end
-      if type(v)==[[function]] then local r=find(v,name,d-1) if r then return r end end
-    end
-  end
-end
-local lb=find(M.copy_last,[[last_bubble]],3)
-assert(lb,[[找不到 last_bubble]])
-local x,y=lb()
+local x,y = M.last_bubble()
 print(string.format([[bubble %s,%s]],tostring(x),tostring(y)))
 if x then print(M.right(x,y) and [[right ok]] or [[right 被闸门挡]]) end'"
 ```
@@ -788,8 +804,8 @@ if x then print(M.right(x,y) and [[right ok]] or [[right 被闸门挡]]) end'"
 
 - `loadfile` 后要传 `("map")`：`wx.lua` 取的是 `local argv = {...}`（`:1828`），
   传 `"map"` 让它走 `map` 分支只打坐标表、**不触发任何点击**，然后 `M` 就拿到了。
-- `find` 的 `for i=1,60` 用 `if not n then break end` 收尾 —— `debug.getupvalue`
-  越界返回 `nil`，靠它停。
+- 再不需要 `debug.getupvalue`：`M.last_bubble` 是正式出口（§10.1），
+  直接调、直接拿返回值，`nil` 就是真的没找到气泡。
 - 嵌在 `ssh "…"` 里的 Lua 字符串用 `[[…]]`，别用单引号（外层已经被 `"` 包了）。
 
 ## 10.3 实测输出（2026-12-10 17:0x，屏 2560x1440）
@@ -904,15 +920,6 @@ ssh root@192.168.1.125 'bash -s' <<'OUTER'
 luajit -e '
 local M = assert(loadfile([[/opt/desktop/bin/wx.lua]]))([[map]])
 local ENV = [[XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1]]
-local function find(f,name,d)
-  for i=1,60 do local n,v=debug.getupvalue(f,i) if not n then break end if n==name then return v end end
-  if d>0 then
-    for i=1,60 do
-      local n,v=debug.getupvalue(f,i) if not n then break end
-      if type(v)==[[function]] then local r=find(v,name,d-1) if r then return r end end
-    end
-  end
-end
 local ffi=require([[ffi]]) pcall(function() ffi.cdef[[int usleep(unsigned int);]] end)
 local function sleep(s) ffi.C.usleep(math.floor(s*1000000)) end
 local function sh(c) local p=io.popen(c) local s=p:read([[a]]) p:close() return s end
@@ -923,9 +930,7 @@ say([[== 1) 打开会话]])
 assert(M.open(NAME), [[open 失败]]) sleep(0.6)
 
 say([[== 2) 动态定位最末一条消息]])
-local lb = find(M.copy_last, [[last_bubble]], 3)
-assert(lb, [[找不到 last_bubble]])
-local x,y = lb()
+local x,y = M.last_bubble()
 if not x then error([[聊天区没找到气泡]]) end
 say([[   bubble %d,%d]], x, y)
 

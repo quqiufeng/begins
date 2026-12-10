@@ -29,7 +29,7 @@
 --   wx.lua type  <文字>          只输入不发
 --   wx.lua clear                 清空输入框
 --   wx.lua copy  [会话名]        复制最末一条正文（省略=文件传输助手，自带进会话）
---   wx.lua click X Y             点一下（排错用）
+--   wx.lua click X Y [区]        点一下（区：chat/row/input/bar，默认 chat；没有整窗放行）
 --   wx.lua shot  OUT.png [x y w h]
 --   wx.lua map                   打印坐标表
 --
@@ -545,9 +545,16 @@ M.trace = trace   -- trace 定义在文件前部（窗口几何那节要用）
 -- 左键打出去收不回来，所以**所有**左键都从这里过一遍，允许落在哪由 tag 决定：
 --   chat  聊天正文（默认）      row  会话行（open 专用）
 --   input 聊天输入框            bar  底栏：图标/Send/语音
---   menu  右键菜单项（另有「离右键点太远就是认错」校验，见 copy_once）
 -- 越界就**丢弃**，绝不夹边界 —— 夹边界正是「右键 +5,+5 被屏幕边缘推回、
 -- 落到第 3 项」那类事故的来源。
+--
+-- 这里原先还有第五个 tag `menu`，含义是「整扇窗口全放行」，只给 CLI 的
+-- `wx.lua click X Y` 手动调试口用。2026-12-10 17:3x 把它删掉了，理由是它
+-- 本身不是校验而是装饰：tag 由调用方自报，谁想点哪儿就报个能过的 tag，
+-- 于是四个「退出登录」真坐标（☰ / 设置 / 670,550 / 确认框 366,755）全都
+-- 在窗口内、全都算合格 —— 校验一句话都没拦，反而让我以为有兜底。
+-- 现在没有「任意像素」这条路：CLI 的 click/dclick 也必须报 tag，可用的只有
+-- 上面四个语义区，☰ 和对话框按钮一个都不在里面。
 -- 退出登录到底在哪（2026-12-10 16:54–16:56 逐帧实测，journalctl -u vmoused
 -- 九条指令 + 九张截图一一对应）：左栏左下 ☰(30,1404) 开出的菜单只有
 -- 聊天文件/聊天记录管理/锁定/意见反馈/设置 五项，**里面没有退出登录**；
@@ -555,7 +562,7 @@ M.trace = trace   -- trace 定义在文件前部（窗口几何那节要用）
 -- → 确认框「确定」(366,755) /「取消」(486,755)。
 -- 所以误点左栏底部本身不会直接退出，但它会开出「☰ → 设置」这条路，
 -- 退出登录就挂在路尽头 —— 后面任何一次算错的落点都能点掉它。照样一次都不许点。
-local CLICK_TAGS = { chat = true, row = true, input = true, bar = true, menu = true }
+local CLICK_TAGS = { chat = true, row = true, input = true, bar = true }
 
 local function click_in_range(x, y, tag)
   local r = win()
@@ -576,8 +583,6 @@ local function click_in_range(x, y, tag)
   elseif tag == "input" then
     ok = x >= xmin and x <= xmax
          and y >= r.y + r.h - 72 and y <= r.y + r.h - 24
-  elseif tag == "menu" then
-    ok = x >= r.x and x <= r.x + r.w and y >= r.y and y <= r.y + r.h
   else
     ok = x >= xmin and x <= xmax
          and y >= r.y + G.HDR_H and y <= r.y + r.h - 56
@@ -595,9 +600,10 @@ function M.click(x, y, tag)
   return vm(string.format("click %d %d", x, y))
 end
 function M.key(name)     return vm("key " .. name:upper()) end
--- 双击同样只许落在聊天列（它只在 CLI 排错路径上用，但闸门一致）
-function M.dclick(x, y)
-  if not click_in_range(x, y, "chat") then return false end
+-- 双击走同一套 tag，默认聊天列（它只在 CLI 排错路径上用，但闸门一致）
+function M.dclick(x, y, tag)
+  tag = CLICK_TAGS[tag] and tag or "chat"
+  if not click_in_range(x, y, tag) then return false end
   return vm(string.format("dclick %d %d", x, y))
 end
 -- 右键同样只有一处调用（copy_once），也走聊天正文区判据：右键只该点在气泡上。
@@ -1823,6 +1829,18 @@ end
 M.geo = G          -- 几何常量（窗口内坐标，docs/wechat.md §3/§4.4）
 M.const = G
 
+-- 诊断面：动态调用（luajit -e + loadfile）要能看见「判据算出来什么」，
+-- 而不是靠 debug.getupvalue 一层层反射 local（早先 last_bubble 就是这么捞的，
+-- 反射到的 upvalue 下标一改版就错，且拿不到返回值语义）。
+-- 这些都只读不点：想知道「菜单弹出来没」用 menu_highlight_y，想看落点用
+-- last_bubble 的返回值，绝不为了看一眼就去点一下。
+M.last_bubble       = function() local x, y = last_bubble() return x, y end
+M.menu_highlight_y  = function(x, y) return menu_highlight_y(x, y) end
+M.header_is         = function(name) return header_is(name) end
+M.main_ok           = function() return main_ok() end
+M.list_rows         = function() return list_rows() end
+M.copy_once         = function() return copy_once() end
+
 --------------------------------------------------------------------- CLI
 
 local argv = { ... }
@@ -1869,14 +1887,19 @@ elseif sub == "key" then
   print(M.key(k) and ("key " .. k .. " ok") or ("key " .. k .. " 超时"))
 elseif sub == "clear" then
   print(M.clear() and "clear ok" or "clear 失败")
-elseif sub == "dclick" then
-  local x, y = tonumber(argv[2]), tonumber(argv[3])
-  if not (x and y) then die("用法: wx.lua dclick X Y") end
-  print(M.dclick(x, y) and "dclick ok" or "dclick 超时")
-elseif sub == "click" then
-  local x, y = tonumber(argv[2]), tonumber(argv[3])
-  if not (x and y) then die("用法: wx.lua click X Y") end
-  print(M.click(x, y, "menu") and "click ok" or "click 超时")  -- CLI 手动用的是调试口，全窗放行
+elseif sub == "dclick" or sub == "click" then
+  -- 手动点击也要报语义区（chat/row/input/bar），没有「整窗放行」这一档。
+  -- 2026-12-10 17:3x 之前这里是写死 tag="menu" 的调试口，四个退出登录真坐标
+  -- 全靠它放行 —— 那不是保护，是把闸门交给调用方自己声明。
+  -- 现在未知/缺省 tag 一律按 chat 卡进聊天正文，☰(30,1404)、设置菜单、
+  -- 确认框按钮(366,755) 全在区外，报什么 tag 都点不到。
+  local x, y, tag = tonumber(argv[2]), tonumber(argv[3]), argv[4]
+  if not (x and y) then die("用法: wx.lua " .. sub .. " X Y [chat|row|input|bar]") end
+  if tag and not CLICK_TAGS[tag] then
+    die(string.format("没有 %q 这个落点区（只有 chat/row/input/bar）", tag))
+  end
+  local ok = (sub == "click") and M.click(x, y, tag) or M.dclick(x, y, tag)
+  print(ok and (sub .. " ok") or (sub .. " 被落点守卫丢弃（不在 " .. (tag or "chat") .. " 区）"))
 elseif sub == "shot" then
   local out = argv[2] or "/tmp/wx-shot.png"
   if argv[3] then
@@ -1959,8 +1982,8 @@ else
   wx.lua clear                  清空输入框
   wx.lua key   DOWN|ENTER|ESC   按键
   wx.lua copy  [会话名]         复制最末一条正文（省略=文件传输助手，自带进会话）
-  wx.lua click X Y              点一下
-  wx.lua dclick X Y             双击
+  wx.lua click  X Y [区]        点一下（区：chat/row/input/bar，默认 chat）
+  wx.lua dclick X Y [区]        双击（同上，别拿它点按钮，没有整窗放行那一档）
   wx.lua shot  OUT.png [x y w h]
   wx.lua map                    打印坐标表]])
 end
