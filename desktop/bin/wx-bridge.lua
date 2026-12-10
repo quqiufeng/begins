@@ -356,22 +356,56 @@ local function wrap_prompt(body)
 		CHAT, body, CHAT, CHAT, CHAT, WX, CHAT, CLAIM)
 end
 
+-- serve 的 /health 不鉴权、不排队，只报 busy/queued：拿它当「能不能投」的闸门。
+-- busy 时绝不能 POST —— 一旦 accept，body 就被读走进队列，curl 等不到响应只会
+-- 让我们以为没投出去，重试就等于同一条指令排队跑 2~3 遍。
+-- 2026-12-11 真实踩过：一条「换个主题发我」被跑了三次（会话 jsonl 里两份逐字节相同）。
+local function serve_idle(wait_s)
+	local deadline = os.time() + (wait_s or 0)
+	local waited = false
+	while true do
+		local out = sh(string.format("curl -s -m 5 %s/health", SERVE)) or ""
+		if out == "" then return false, "serve 连不上" end
+		local busy = out:match('"busy"%s*:%s*true') ~= nil
+		local queued = tonumber(out:match('"queued"%s*:%s*(%d+)')) or 0
+		if not busy and queued == 0 then return true, waited end
+		waited = true
+		if os.time() >= deadline then
+			return false, string.format("serve 忙了 %ds 还是没空（busy=%s queued=%d）",
+				wait_s, tostring(busy), queued)
+		end
+		sleep(2)
+	end
+end
+
 local function post_prompt(text)
 	local body = string.format('{"prompt":"%s"}', json_escape(text))
-	-- -m 8 太短：lite serve 在处理上一条长指令时会把新连接排在 listen 队列里，
-	-- 8 秒一到 curl 自己掐断，deliver 就报「serve 也不收」——消息其实没丢，只是
-	-- 我们以为丢了（2026-12-09 真实踩过）。给 30 秒，再给两次重试。
+	local ok, why = serve_idle(900)
+	if not ok then
+		logf("不投递：%s", why)
+		return false
+	end
+	if why == true then logf("serve 刚才在忙，等它空下来才投") end
 	local cmd = string.format(
-		"curl -s -m 30 -o /dev/null -w '%%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary %s %s/prompt",
+		"curl -s -m 30 -o /dev/null -w '%%{http_code}' -X POST -H 'Content-Type: application/json' --data-binary %s %s/prompt; echo \" rc=$?\"",
 		shq(body), SERVE)
 	for i = 1, 3 do
-		local out = sh(cmd)
-		if out and out:match("^2%d%d") then
+		local out = sh(cmd) or ""
+		local code = out:match("^(%d%d%d)")
+		local rc = out:match("rc=(%d+)")
+		if code and code:match("^2%d%d") then
 			if i > 1 then logf("投递 serve 第 %d 次成功", i) end
 			return true
 		end
+		if rc == "28" then
+			-- 超时 ≠ 没送到：serve 已经 accept 并读走了 body，正在队列里排着。
+			-- 再重试就是让同一条指令多跑几遍 —— 到这儿就停手。
+			logf("投递 serve 超时（已入队，不重试）")
+			return true
+		end
 		if i < 3 then
-			logf("投递 serve 第 %d 次失败（%s），1s 后重试", i, tostring(out))
+			logf("投递 serve 第 %d 次失败（http=%s rc=%s），1s 后重试",
+				i, tostring(code), tostring(rc))
 			sleep(1)
 		end
 	end
