@@ -82,7 +82,7 @@ local WAYLAND_ENV = pick_wayland()
 
 -- ---- 窗口几何：坐标表是 2560x1440 全屏量的，微信现在常驻左分栏 ------------
 -- 2026-12-09 实测的死法：wx-layout 把微信摆成 1280x1440 左栏后，
---   · MAP.send=(2513,1409) 整个落在窗口外 → 点在 lite 侧栏上，WAL 不动，
+--   · 校准表的 send=(2513,1409) 整个落在窗口外 → 点在 lite 侧栏上，WAL 不动，
 --     恒报「send 未确认」；
 --   · CHAT={430,60,2120,1230} 右边界 2550 > 1280 → grim 直接 "invalid geometry"，
 --     grab 返回 nil → last_bubble 拿不到气泡 → copy 恒「未命中」，
@@ -430,59 +430,49 @@ local function record_out(text)
   end
 end
 
--- 坐标表：优先读 wx-calib.lua 生成的 wx-map.lua（屏幕换了就重跑校准）。
--- 下面这组是 2026-12-01T13:54 那次校准在 2560x1440 上的快照，故意跟 wx-map.lua
--- 完全一致 —— 它只是「校准表丢了/读不到」时的等价替身，不是另一套手量数。
--- 以前这里是手量的 164,54 / 150,136 / 215,104，和校准表是两套数，
--- 一次都没被真正用过，还容易让人以为有两组真值在打架。
-local MAP = {
-  -- 搜索词打完、按过一次 DOWN 之后，列表首行的落点。
-  -- 实测值，故意不叫 first_hit：wx-map.lua 里校准器 OCR 出来的 first_hit
-  -- 是「没搜索、没高亮」时的文字框中心（167,126），按下去点在建议行/空白上，
-  -- 和这里是两个不同的界面状态。所以另起名字，并在读表后强制成实测值。
-  list_first = { 200,  224 },  -- 仅「搜索后」首行落点，open 不搜索，别拿它当行坐标
-  input      = { 1152, 1403 },  -- 聊天输入框
-  send       = { 2513, 1409 },  -- Send 按钮（绿色那个）
-  tool_file  = { 503,  1409 },  -- 工具栏第三个图标：文件夹（发文件/图片）
-  dlg_name   = { 1220,  872 },  -- GTK 选择框底部 File name 输入框
+-- ── 几何：唯一真值，坐标全是**窗口内**坐标 ----------------------------------
+-- 微信被 wechat.conf 钉在左半屏（屏宽/2 x 整屏高，1280x1440），运行期没人拖、
+-- 没人缩放，所以位置是常量，不每次截图量。数字全部来自 docs/wechat.md：
+--   §3   三列分隔线 x=1/61/416/1279、搜索框中心 (220,56)、首行中心 y=113、行高 65；
+--   §4.4 底栏图标行中心 y=H-32、x=446/481/518/553/603、Send (1234,1408)、输入框往上 8px；
+--   §5.1 聊天正文抓图范围（标题栏下 → 输入框上）。
+-- 旧的两套真值已删：
+--   · MAP（2560x1440 校准表）—— 其中 send=(2513,1409) 整个落在 1280 窗口外，
+--     点下去打在 lite 侧栏上、WAL 不动，恒报「send 未确认」；input/tool_file 同理。
+--   · REGION（同样 2560 坐标系）—— 定义了换算，却从来没人读过。
+-- wx-calib.lua 还能生成 wx-map.lua，但这里不再读它：坐标恒定，读一张会漂的表
+-- 只会多一个出错源。要核对常量与真实界面对不对得上，用 `wx.lua probe`。
+local G = {
+  -- §3 三列
+  RAIL_W   = 61,     -- 功能列宽
+  LIST_X0  = 62,     -- 会话列内沿
+  LIST_X1  = 415,    -- 会话列右沿
+  LIST_W   = 357,    -- 会话列宽（可拖，最小 160）
+  SB       = 418,    -- 聊天区左沿（分隔线 416 + 2px 线宽，实测 418）
+  -- §3 搜索框 / 首行
+  SEARCH_X = 220,    -- 搜索框中心 x（窗口内）
+  SEARCH_Y = 56,     -- 搜索框中心 y
+  ROW1_Y   = 113,    -- 会话行 1 中心 y
+  ROW_H    = 65,     -- 行高 = 行距（81..145 → 146..210）
+  ROW_HALF = 26,     -- 标题带半高：只圈一行，跨两行会把落点顺到下一行
+  HDR_PAD  = 8,      -- 会话标题带：聊天区左沿 + 8
+  HDR_Y    = 16,     -- 标题带 y
+  HDR_H    = 88,     -- 标题带高
+  -- §4.4 底栏（y 全部按窗口下沿算，窗口多高都对）
+  ICON_DY  = 32,     -- 图标行中心 = 窗底 - 32
+  ICON_X   = { 446, 481, 518, 553, 603 },  -- 表情/收藏/文件夹/剪刀/麦克风
+  BAR_N    = 5,      -- 图标个数（剪刀下拉箭头算在剪刀里）
+  SEND_X   = 1234,   -- Send 按钮中心 x（同一行）
+  VOICE_X  = 1187,   -- 语音/键盘圆图标
+  INPUT_UP = 8,      -- 输入框中心 = 图标行往上 8px
+  -- §5.1 聊天正文抓图范围（窗口内）
+  CHAT_TOP = 60,     -- 上沿：标题栏下
+  CHAT_PAD = 12,     -- 左沿：聊天区左沿 + 12（避开头像列）
+  CHAT_R   = 10,     -- 右沿：窗右 - 10
+  CHAT_BOT = 150,    -- 下沿：窗底 - 150（输入框上边框 y=1299）
 }
+local ICON_FILE = 3  -- G.ICON_X 里文件夹的下标（发文件/图片）
 
-do
-  local p = os.getenv("WX_MAP") or "/opt/desktop/deploy/wx-map.lua"
-  local f = loadfile(p)
-  if f then
-    local ok, m = pcall(f)
-    if ok and type(m) == "table" then
-      for k, v in pairs(m) do
-        if type(k) == "string" and type(v) == "table" and #v == 2 then MAP[k] = v end
-      end
-      -- 校准表自己记着那次校准用的屏幕（"生成时间：... 屏幕：WxH"），
-      -- 坐标就按它换算，别按当前屏幕猜 —— 换了屏但没重跑校准时能看出来。
-      if type(m.w) == "number" and type(m.h) == "number" then
-        CAL_W, CAL_H = m.w, m.h
-        MAP._cal = { m.w, m.h }
-        if m.w ~= SCRW or m.h ~= SCRH then
-          trace("校准表是 %dx%d 的，当前屏 %dx%d：坐标会偏，重跑 wx-calib.lua",
-            m.w, m.h, SCRW, SCRH)
-        end
-      end
-      MAP._source = p
-    end
-  end
-end
-
--- 校准表不认识 list_first，上面那段循环不会动它；这里再钉一次实测值，
--- 防止以后有人把 first_hit 改名回来又把它带偏。
-MAP.list_first = { 200, 224 }
-
--- 用来判「有没有反应」的区域：{x, y, w, h}
-local REGION = {
-  chat_header = { 310,  35, 600,  45 },   -- 会话标题（切会话就变）
-  input_box   = { 380, 1300, 2100, 120 }, -- 聊天输入区（打字/清空都变）
-  send_btn    = { 2440, 1385, 120,  60 }, -- Send 按钮（可用=绿，禁用=灰）
-}
--- 上面是 2560x1440 的校准值；实际抓图前统一过 rect() 换成当前窗口坐标
-for k, r in pairs(REGION) do REGION[k] = rect(r[1], r[2], r[1] + r[3], r[2] + r[4]) end
 
 --------------------------------------------------------------------- 基础
 
@@ -792,32 +782,10 @@ local function geo()
   return g
 end
 
--- 底栏图标行：**固定坐标常量**，不再每次截图量。
---
--- wechat.conf 把微信钉在左半屏（1280x1440），运行期没人拖、没人缩放 —— 用户
--- 口径原话：「坐标定了之后就是可用的，被 lua 脚本精准调用」。量出来的数和
--- 常量的确一模一样，但量一次要 grim 抓整窗（画面静止时 sway 不提交新帧，
--- screencopy 会卡在 poll 里等帧回调），为一个恒定不变的位置付这个代价没道理。
---
--- 实测（盒 125 / 窗口 1280x1440 / 微信 4.1，2026-12-10 13:12 列投影切簇）：
---   行 y=1401..1416 中心 1408 = 窗底 1440 - 32
---   x: 表情 446 / 收藏 481 / 文件夹 518 / 剪刀 553 / 麦克风 603
---   右侧 Send 按钮中心 1234，语音圆图标 1187，同一行 y=1408
--- 文档 docs/wechat.md §4.4 有完整表和换算公式。
-local TB = {
-  w     = 1280,                           -- 量这套数时的窗口宽；对不上就走实测兜底
-  dy    = 32,                             -- 图标行中心距窗口下沿
-  x     = { 446, 481, 518, 553, 603 },    -- 表情/收藏/文件夹/剪刀/麦克风（窗口内 x）
-  sb    = 418,                            -- 侧栏宽（聊天区左沿）
-  send  = 1234,                           -- Send 按钮中心 x（同一行）
-  voice = 1187,                           -- 语音/键盘圆图标
-}
-local TB_FILE = 3                         -- TB.x 里文件夹的下标（发送文件）
-local TB_BAR  = 5                         -- 图标个数（含剪刀的下拉箭头那格算在剪刀里）
-
--- 窗口还是 wechat.conf 那一格才认常量；被人手动挪过/拉过宽就走实测。
+-- 底栏图标行：常量在 G（docs/wechat.md §4.4），这里只剩「窗宽对不对得上」的判据。
+-- 窗口还是 wechat.conf 那一格（屏宽/2）才认常量；被人手动拖过就走实测 geo()。
 local function tb_ok(r)
-  return math.abs(r.w - TB.w) <= 8
+  return math.abs(r.w - PANE_W) <= 8
 end
 
 -- 输入框：底栏图标行往上 8px、聊天区水平中央。输入区很大，几个像素无所谓；
@@ -825,13 +793,14 @@ end
 local function input_pt()
   local r = win()
   if tb_ok(r) then
-    return r.x + TB.sb + math.floor((r.w - TB.sb) / 2), r.y + r.h - TB.dy - 8
+    return r.x + G.SB + math.floor((r.w - G.SB) / 2), r.y + r.h - G.ICON_DY - 8
   end
   local g = geo()
   if g and g.toolbar_y then
     return r.x + g.sb + math.floor((g.w - g.sb) / 2), r.y + g.toolbar_y - 8
   end
-  return sx(MAP.input[1]), sy(MAP.input[2])
+  -- 常量与实测都不可用时按定义算：聊天区水平中央、图标行往上 INPUT_UP
+  return sx(G.SB + math.floor((PANE_W - G.SB) / 2)), sy(PANE_H - G.ICON_DY - G.INPUT_UP)
 end
 
 -- 文件夹图标：底栏从左数第 3 个。微信 4.1 实测次序是
@@ -841,12 +810,12 @@ end
 -- 现在直接给常量：窗口钉死在半屏，位置恒定，一次点击到位。
 local function tool_file_pt()
   local r = win()
-  if tb_ok(r) then return r.x + TB.x[TB_FILE], r.y + r.h - TB.dy end
+  if tb_ok(r) then return r.x + G.ICON_X[ICON_FILE], r.y + r.h - G.ICON_DY end
   local g = geo()
-  if g and g.toolbar_y and g.icons[TB_FILE] then
-    return r.x + g.icons[TB_FILE], r.y + g.toolbar_y
+  if g and g.toolbar_y and g.icons[ICON_FILE] then
+    return r.x + g.icons[ICON_FILE], r.y + g.toolbar_y
   end
-  return sx(MAP.tool_file[1]), sy(MAP.tool_file[2])
+  return sx(G.ICON_X[ICON_FILE]), sy(PANE_H - G.ICON_DY)
 end
 
 --------------------------------------------------------------------- 写库判据
@@ -993,7 +962,14 @@ end
 -- 短会话（只有两三条）消息贴在顶部 y≈130，整块区域里根本没有气泡，
 -- OCR 和像素双路都返回 nil，copy 永远报「聊天区没找到气泡」。
 -- 取整块再用「最靠下的一条」当最新，长会话/短会话都对。
-local function chat() return rect(430, 60, 2550, 1290) end
+-- 范围 = 窗口内：左 SB+12（避开头像列）、右 窗右-10、上 60（标题栏下）、
+-- 下 窗底-150（输入框上边框 y=1299 = 1440-141）。窗口多高多宽都跟着走。
+local function chat()
+  local r = win()
+  local x0 = G.SB + G.CHAT_PAD
+  return { r.x + x0, r.y + G.CHAT_TOP,
+           math.max(120, r.w - x0 - G.CHAT_R), math.max(120, r.h - G.CHAT_TOP - G.CHAT_BOT) }
+end
 
 local function last_bubble_px()
   local c = chat()
@@ -1304,10 +1280,9 @@ end
 -- 所以按窗口实测：侧栏右边界 + 固定内边距，纵向 20..100 覆盖顶栏。
 local function header_rect()
   local r = win()
-  local sb = (geo() or {}).sb or 418
-  local x = r.x + sb + 8
-  local w = math.max(120, math.min(r.w - sb - 16, 700))
-  return { x, r.y + 16, w, 88 }
+  local x = r.x + G.SB + G.HDR_PAD
+  local w = math.max(120, math.min(r.w - G.SB - G.HDR_PAD * 2, 700))
+  return { x, r.y + G.HDR_Y, w, G.HDR_H }
 end
 
 function header_is(name)
@@ -1328,15 +1303,15 @@ end
 -- 不是行矩形。行矩形（整绿高亮带）实测 y=81..145 高 65、x=62..415，中心同样是 113；
 -- 搜索框 y=44..69 中心 (220,56)，搜索框底 69 → 行顶 81 是固定 12px。行→行距 65。
 -- 详细表格见 docs/wechat.md §3（含三列宽度 60 / 357 / 862、第二列最小 160）。
--- 带子只圈行 1：中心 113 ± ROW_HALF(26) = 87..139，落在行 1 自己的 88..139 里，
+-- 带子只圈行 1：中心 G.ROW1_Y(113) ± G.ROW_HALF(26) = 87..139，落在行 1 的 88..139 里，
 -- 一个像素都不进行 2（140 起）。
 -- 为什么必须只圈一行：下面认名字用的是 name_hit，但「框中心 → 点击 y」用的是**整带
 -- 吐出来的框**；带子跨两行时 OCR 会把两行都吐出来，一旦首行没识别出目标名，落点就
 -- 顺到第二行去 —— 这正是「发微信消息点到第二行」的由来。
--- 也别再拿 MAP.list_first(200,224) 当行坐标：那是「打完搜索词 + DOWN 之后」搜索结果
--- 首行的落点，另一个界面状态；open 早就不搜索了，对它无效。
-local ROW_CY   = 113
-local ROW_HALF = 26
+-- 行坐标只有一份真值：G.ROW1_Y / G.ROW_H（上面 G 里，docs/wechat.md §3.4）。
+-- 早先那套「校准表 list_first=(200,224)」是「打完搜索词 + DOWN 之后」搜索结果首行的
+-- 落点，另一个界面状态；open 早就不搜索了，已随校准表一起删掉。
+
 
 -- 真实主窗口的 con_id（sway 节点 id）。微信 4.x 除了真界面还常驻一扇
 -- app_id=wechat、name=wechat 的空壳（实测 grim 19KB vs 真窗 278KB），
@@ -1384,10 +1359,12 @@ end
 
 -- 会话列表区（换算到当前窗口坐标）：标题带下面一点，到窗口下沿之前。
 -- 用 OCR 一整栏扫一遍的成本实测 0.3~0.8s（grim 只剪这一栏），比整屏 6s 便宜。
+-- 会话列 62..415；OCR 带子取名字文字那一竖条（左边让开头像，右边让开滚动条）。
+-- 纵向：首行顶 81 上方留 5px，往下盖住可见行（最多 760 高）。
 local function list_rect()
   local r = win()
-  local sb = (geo() or {}).sb or 418
-  return { r.x + 92, r.y + 90, math.max(120, sb - 110), math.min(760, r.h - 110) }
+  return { r.x + G.LIST_X0 + 30, r.y + G.ROW1_Y - G.ROW_H,
+           math.max(120, G.LIST_W - 50), math.min(760, r.h - G.ROW1_Y) }
 end
 
 -- 扫会话列表，返回「名字 → 行中心 y（屏幕坐标）」的候选表。
@@ -1530,16 +1507,16 @@ function M.send_file(name, path)
     local fx, fy = tool_file_pt()
     cand[1] = { fx, fy }
     if tb_ok(r0) then
-      for i = 1, TB_BAR do
-        if i ~= TB_FILE and i ~= 2 then            -- 跳过收藏（2），第 3 个已排第 1
-          cand[#cand + 1] = { r0.x + TB.x[i], r0.y + r0.h - TB.dy }
+      for i = 1, G.BAR_N do
+        if i ~= ICON_FILE and i ~= 2 then            -- 跳过收藏（2），第 3 个已排第 1
+          cand[#cand + 1] = { r0.x + G.ICON_X[i], r0.y + r0.h - G.ICON_DY }
         end
       end
     else
       local g = geo()
       if g and g.toolbar_y then
         for i, cx in ipairs(g.icons) do
-          if i ~= 2 and i ~= TB_FILE then cand[#cand + 1] = { r0.x + cx, r0.y + g.toolbar_y } end
+          if i ~= 2 and i ~= ICON_FILE then cand[#cand + 1] = { r0.x + cx, r0.y + g.toolbar_y } end
         end
       end
     end
@@ -1626,8 +1603,8 @@ function M.screenshot(name, region)
   return M.send_file(name, out)
 end
 
-M.map = MAP
-M.region = REGION
+M.geo = G          -- 几何常量（窗口内坐标，docs/wechat.md §3/§4.4）
+M.const = G
 
 --------------------------------------------------------------------- CLI
 
@@ -1711,31 +1688,47 @@ elseif sub == "ocr" then
     end
   end
 elseif sub == "probe" then
-  -- wx.lua probe —— 只量不点：任何分辨率/窗口尺寸下自检落点是否可信
-  local g = geo()
-  if not g then print("probe: 量不到窗口几何") os.exit(1) end
+  -- wx.lua probe —— 常量自检：把 G 的落点和实测几何对一遍，只量不点。
+  -- 常量是唯一真值（docs/wechat.md §3/§4.4），这里唯一的作用是「界面换了/窗口
+  -- 被拖过」时能当场看出来：任何一项偏差 > 8px 就退 1。
   local r = win()
+  local g = geo()
+  if not g then print("probe: 量不到窗口几何（微信在不在？）") os.exit(1) end
+  local TOL = 8
+  local bad = 0
+  local function cmp(label, want, got)
+    if not got then print(string.format("%-10s 常量 %s  实测 量不到  ← 偏差", label, tostring(want))) bad = bad + 1 return end
+    local d = got - want
+    local ok = math.abs(d) <= TOL
+    if not ok then bad = bad + 1 end
+    print(string.format("%-10s 常量 %-5d 实测 %-5d %+d %s", label, want, got, d, ok and "OK" or "← 偏差"))
+  end
+  print(string.format("窗口   %dx%d @%d,%d（常量按 %dx%d 量）", r.w, r.h, r.x, r.y, PANE_W, PANE_H))
+  cmp("侧栏线", G.SB, g.sb)
+  cmp("工具栏y", r.h - G.ICON_DY, g.toolbar_y)
+  for i, want in ipairs(G.ICON_X) do
+    if i <= G.BAR_N then cmp("图标" .. i, want, g.icons[i]) end
+  end
+  print(string.format("图标个数  常量 %d 实测 %d %s", G.BAR_N, #g.icons,
+    (#g.icons == G.BAR_N) and "OK" or "← 偏差"))
   local ix, iy = input_pt()
   local fx, fy = tool_file_pt()
-  local ok_in = ix > r.x + g.sb and ix < r.x + r.w
-  local ok_ic = fx > r.x + g.sb and fx < r.x + r.w
-  print(string.format("窗口   %dx%d @%d,%d", r.w, r.h, r.x, r.y))
-  print(string.format("侧栏线 %d（聊天区 %d..%d）", g.sb, r.x + g.sb, r.x + r.w))
-  print(string.format("工具栏 y=%d", g.toolbar_y or -1))
-  print(string.format("底栏图标 %d 个: %s", #g.icons, table.concat(g.icons, " ")))
-  print(string.format("输入框 (%d,%d) 在聊天区=%s", ix, iy, ok_in and "YES" or "NO"))
-  print(string.format("文件夹 (%d,%d) 在聊天区=%s", fx, fy, ok_ic and "YES" or "NO"))
-  os.exit(ok_in and ok_ic and "0" or "1")
+  print(string.format("落点  输入框(%d,%d) 文件夹(%d,%d) Send(%d,%d)",
+    ix, iy, fx, fy, r.x + G.SEND_X, r.y + r.h - G.ICON_DY))
+  local ok_in = ix > r.x + G.SB and ix < r.x + r.w
+  print(string.format("输入框在聊天区=%s", ok_in and "YES" or "NO（点不到！）"))
+  if not ok_in then bad = bad + 1 end
+  print(bad == 0 and "probe: 常量与实测一致" or ("probe: " .. bad .. " 项偏差"))
+  os.exit(bad == 0 and 0 or 1)
 elseif sub == "map" then
-  if MAP._source then print("来源 " .. MAP._source) else print("来源 内置兜底") end
+  print("来源 docs/wechat.md §3/§4.4（窗口内坐标常量）")
   local ks = {}
-  for k, v in pairs(MAP) do
-    if type(v) == "table" and #v == 2 then ks[#ks + 1] = k end
+  for k, v in pairs(G) do
+    if type(v) == "number" then ks[#ks + 1] = k end
   end
   table.sort(ks)
-  for _, k in ipairs(ks) do
-    print(string.format("%-11s %d %d", k, MAP[k][1], MAP[k][2]))
-  end
+  for _, k in ipairs(ks) do print(string.format("%-9s %d", k, G[k])) end
+  print(string.format("ICON_X    %s", table.concat(G.ICON_X, " ")))
 else
   print([[
 用法:
