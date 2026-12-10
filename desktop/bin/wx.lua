@@ -515,6 +515,13 @@ local G = {
 }
 local ICON_FILE = 3  -- G.ICON_X 里文件夹的下标（发文件/图片）
 
+-- 前向声明：geo() 定义在下面，但 click_in_range（更靠前）就要问它「侧栏线到底
+-- 在哪」。G 里那些常量是 **1280x1440 窗口**下量出来的，窗口被平铺成 853 时
+-- 侧栏线不是 418 —— 以前拿 418 当边界，等于把「会话列」判宽 162px，
+-- 落点校验和气泡定位一起偏，最后打到左栏底部 ☰（设置→账号与存储→退出登录）。
+-- 所以：几何只认实测，量不出来就一个点都不发。
+local geo, sb_now
+
 
 --------------------------------------------------------------------- 基础
 
@@ -629,10 +636,15 @@ local function click_in_range(x, y, tag)
     trace("！丢弃 %s %d,%d：窗口矩形不可信（sway 没报），不点", tag, x, y)
     return false
   end
-  local xmin, xmax = r.x + G.SB + 8, r.x + r.w - 4
+  local sbm = sb_now()
+  if not sbm then
+    trace("！丢弃 %s %d,%d：侧栏线没量出来（几何不可用），不点", tag, x, y)
+    return false
+  end
+  local xmin, xmax = r.x + sbm + 8, r.x + r.w - 4
   local ok
   if tag == "row" then
-    ok = x >= r.x + 8 and x <= r.x + G.SB - 8
+    ok = x >= r.x + 8 and x <= r.x + sbm - 8
          and y >= r.y and y <= r.y + r.h - 56
   elseif tag == "bar" then
     ok = x >= r.x and x <= r.x + r.w
@@ -788,6 +800,15 @@ end
 -- 被 sway 平铺成别的宽度，量出来的都是当下真实的像素。
 local GEO
 
+-- 侧栏线只有一个来源：实测。量不出来就返回 nil，调用方必须拒发点/拒抓图。
+-- 以前这里是「窗口约等于 1280 就直接用 G.SB=418」，窗口平铺成 853 时那条捷径
+-- 把 418 当成侧栏线，于是会话列被多判 162px、聊天区左沿整体右移 162px。
+sb_now = function()
+  local g = geo()
+  if g and g.sb then return g.sb end
+  return nil
+end
+
 local function win_ppm(rr)
   -- rr：可选，geo() 要逐扇候选窗试量时必须指定是哪一扇；不给就问 sway 要焦点那扇。
   local r = rr or win()
@@ -886,19 +907,17 @@ end
 -- 那一刻整个聊天区是一片空白 —— 底栏图标全没了。早先第一版就在这里量到
 -- sb=418 但 toolbar=nil，还把这个半成品缓存下来，于是后面「底栏 1 个图标全试过」
 -- 恒失败、图片永远发不出去。所以：量不全不算数，等它重绘完再量。
-local function geo()
+function geo()
   if GEO then return GEO end
   -- §3/§4.4 固定锚点先行：窗口被 wechat.conf 钉在左半屏（1280x1440），用户不拖
   -- 不缩放，侧栏线 418、图标行中心 = 窗底-32、图标 x 全固定 → **不截图、不 OCR**。
   -- 只有窗口不是那份钉死的尺寸（tb_ok 假）才退回下面逐像素实测。
+  -- 2026-12-10 21:2x 删掉「窗口≈1280 就用 G 常量」这段捷径。它是所有「落点偏到
+  -- 左栏底部 → ☰ → 退出登录」的总源头：捷径一旦命中，侧栏线就永远是 418，
+  -- 而窗口实际多宽没人再看。现在**每次都实测**（结果进程内缓存，一次会话量一次）。
   do
     local r = win()
-    if r and math.abs(r.w - PANE_W) <= 8 then
-      GEO = { w = r.w, h = r.h, sb = G.SB,
-              toolbar_y = r.h - G.ICON_DY, icons = G.ICON_X }
-      trace("几何：用固定锚点 侧栏 %d 图标行 y=%d", G.SB, r.h - G.ICON_DY)
-      return GEO
-    end
+    if r and r.trusted == false then return nil end
   end
   local sb, ty, icons, w, h
   -- 候选窗逐个试：同一进程可能有两扇 toplevel（空壳 + 真界面），只有真界面
@@ -966,9 +985,6 @@ end
 -- 关键是「在聊天区里、不在侧栏」。
 local function input_pt()
   local r = win()
-  if tb_ok(r) then
-    return r.x + G.SB + math.floor((r.w - G.SB) / 2), r.y + r.h - G.ICON_DY - 8
-  end
   local g = geo()
   if g and g.toolbar_y then
     return r.x + g.sb + math.floor((g.w - g.sb) / 2), r.y + g.toolbar_y - 8
@@ -985,7 +1001,6 @@ end
 -- 现在直接给常量：窗口钉死在半屏，位置恒定，一次点击到位。
 local function tool_file_pt()
   local r = win()
-  if tb_ok(r) then return r.x + G.ICON_X[ICON_FILE], r.y + r.h - G.ICON_DY end
   local g = geo()
   if g and g.toolbar_y and g.icons[ICON_FILE] then
     return r.x + g.icons[ICON_FILE], r.y + g.toolbar_y
@@ -1141,7 +1156,7 @@ end
 -- 下 窗底-150（输入框上边框 y=1299 = 1440-141）。窗口多高多宽都跟着走。
 local function chat()
   local r = win()
-  local x0 = G.SB + G.CHAT_PAD
+  local x0 = (sb_now() or G.SB) + G.CHAT_PAD
   return { r.x + x0, r.y + G.CHAT_TOP,
            math.max(120, r.w - x0 - G.CHAT_R), math.max(120, r.h - G.CHAT_TOP - G.CHAT_BOT) }
 end
@@ -1377,7 +1392,9 @@ local function last_bubble()
   -- 菜单弹不弹都是在拿微信赌运气。
   -- 三级路径（头像/气泡/OCR）都可能偏，所以校验放在出口统一做一次。
   local r = win()
-  local xmin, xmax = r.x + G.SB + 8, r.x + r.w - 4
+  local sbm = sb_now()
+  if not sbm then return nil end
+  local xmin, xmax = r.x + sbm + 8, r.x + r.w - 4
   -- y 必须也在聊天列里：上界是聊天区顶，下界取输入框上边框（chat() 的底）。
   -- 只卡 x 不够 —— 左栏底部 ☰(30,1404) 和底栏图标都在 y≈1400 一带，
   -- x 落在聊天列、y 偏到底栏，照样会开出 ☰ → 设置 → 退出登录 那条路。
@@ -1429,6 +1446,29 @@ local function menu_highlight_y(x, y, before)
   local i = ppm_body(d)
   if not i then return nil end
   local rowbytes = W * 3
+
+  -- 「右键前后变没变」提前算：它不只用来判菜单弹没弹，还要当成
+  -- 「这次失败该不该按 ESC」的唯一依据回给调用方（见 copy_once 收场逻辑）。
+  -- 以前的顺序是先判颜色/形状、最后才判变化量，于是「菜单压根没弹」和
+  -- 「弹了但不认」对外是同一个 nil，调用方一律 ESC —— 菜单没弹时那一发 ESC
+  -- 打给的是微信窗口本体。这是 wx.lua 里唯一还能动到微信的按键。
+  local appeared, changed_pct = false, 0
+  if before and before[1] and before[2] and #before[1] >= W * H * 3 then
+    local bd, bi = before[1], before[2]
+    local changed, total = 0, W * H
+    for p = 0, total - 1 do
+      local o, q = i + p * 3, bi + p * 3
+      local dr = d:byte(o) - bd:byte(q)
+      local dg = d:byte(o + 1) - bd:byte(q + 1)
+      local db = d:byte(o + 2) - bd:byte(q + 2)
+      if dr > 24 or dr < -24 or dg > 24 or dg < -24 or db > 24 or db < -24 then
+        changed = changed + 1
+      end
+    end
+    -- 菜单卡片实测盖掉整块的一半以上；门限取 15%（1/7），远高于抖动、远低于真弹出。
+    changed_pct = changed * 100 / total
+    appeared = changed_pct >= 15
+  end
   local best, besty = 0, nil
   local band_l, band_r = nil, nil     -- 最宽那一行里绿像素的左右沿（判宽度用）
   for yy = 0, H - 1 do
@@ -1450,7 +1490,7 @@ local function menu_highlight_y(x, y, before)
     if os.getenv("WX_TRACE") then
       io.stderr:write(string.format("wx[trace]:   菜单区没扫到高亮条（最绿的一行只有 %d px）\n", best))
     end
-    return nil
+    return nil, appeared
   end
 
   -- 判据二：形状。菜单项高亮条是**窄长条**（实测伸出 152 px、被窗口右缘裁掉半截），
@@ -1459,33 +1499,19 @@ local function menu_highlight_y(x, y, before)
   local span = (band_l and band_r) and (band_r - band_l + 1) or 0
   if span > 220 then
     trace("菜单区最绿的一行宽 %d px（>220），像按钮/背景不像菜单项，不认", span)
-    return nil
+    return nil, appeared
   end
 
   -- 判据三：**画面必须真的变了**。右键前那张底片里同一位置若有绿（说明屏幕本来
   -- 就停在设置页/确认框那种带绿控件的界面），且变化量极小 → 菜单没弹出。
+  -- 变化量在上面已经算好（appeared / changed_pct）：这里只做判决，并把
+  -- 「弹没弹」这唯一一条信息随 nil 一起回给调用方 —— 见 copy_once 的收场。
   if before then
-    local bd, bi = before
-    if bd and bi then
-      local changed, total = 0, W * H
-      for p = 0, total - 1 do
-        local o = i + p * 3
-        local q = bi + p * 3
-        local dr = d:byte(o) - bd:byte(q)
-        local dg = d:byte(o + 1) - bd:byte(q + 1)
-        local db = d:byte(o + 2) - bd:byte(q + 2)
-        if dr > 24 or dr < -24 or dg > 24 or dg < -24 or db > 24 or db < -24 then
-          changed = changed + 1
-        end
-      end
-      -- 菜单卡片实测盖掉整块的一半以上；门限取 15%（1/7），远高于抖动、远低于真弹出。
-      local pct = changed * 100 / total
-      if pct < 15 then
-        trace("右键前后菜单区只变了 %.1f%%（<15%%），判定菜单没弹出，不按 ENTER", pct)
-        return nil
-      end
-      trace("菜单区变化 %.1f%%（%d/%d px），菜单确实弹出", pct, changed, total)
+    if not appeared then
+      trace("右键前后菜单区只变了 %.1f%%（<15%%），判定菜单没弹出，不按 ENTER", changed_pct)
+      return nil, false
     end
+    trace("菜单区变化 %.1f%%，菜单确实弹出", changed_pct)
   end
 
   trace("菜单高亮条 y=%d（该行绿 %d px，宽 %d，区域 %dx%d @%d,%d）",
@@ -1534,9 +1560,19 @@ local function copy_once()
 
   -- 门禁：必须看见第一项高亮条才按 ENTER。菜单没弹出时 UP 只落在聊天区（无害），
   -- 但 ENTER 会顶着输入框焦点把内容发出去 —— 那一发就撤不回，绝不上赌。
-  if not menu_highlight_y(x, y, { bd, bi }) then
-    trace("菜单判据没过（无高亮条／形状不对／画面没变），ESC 收场，本轮不按 ENTER")
-    M.key("ESC")
+  local hl_y, appeared = menu_highlight_y(x, y, { bd, bi })
+  if not hl_y then
+    -- 这一发 ESC 曾经是无条件的，是 wx.lua 里唯一还能动到微信本体的按键：
+    -- 菜单根本没弹出来时（右键落在空白/别处、或抓图拿到冻帧），ESC 打给的是
+    -- 微信窗口 —— 首页搜索框被清、独立聊天窗关掉，登录页直接被关掉。
+    -- 现在只有「菜单确实弹过」才按；没弹就一个键都不发，留着的那点残影由
+    -- 下一轮的右键顺手清掉（比盲按 ESC 便宜得多）。
+    if appeared then
+      trace("菜单弹了但不认（无高亮条／形状不对），ESC 收场，本轮不按 ENTER")
+      M.key("ESC")
+    else
+      trace("菜单没弹出（画面没变），一个键都不按：不 ESC、不 ENTER，本轮不做")
+    end
     return nil
   end
   M.key("ENTER")
@@ -1618,8 +1654,9 @@ end
 -- 所以按窗口实测：侧栏右边界 + 固定内边距，纵向 20..100 覆盖顶栏。
 local function header_rect()
   local r = win()
-  local x = r.x + G.SB + G.HDR_PAD
-  local w = math.max(120, math.min(r.w - G.SB - G.HDR_PAD * 2, 700))
+  local sbm = sb_now() or G.SB
+  local x = r.x + sbm + G.HDR_PAD
+  local w = math.max(120, math.min(r.w - sbm - G.HDR_PAD * 2, 700))
   return { x, r.y + G.HDR_Y, w, G.HDR_H }
 end
 
@@ -1631,6 +1668,23 @@ function header_is(name)
     if name_hit(b.text, name) then return true end
   end
   return false
+end
+
+-- 点完行只等一次 500ms 就判标题，是「open 偶发进不去」的唯一病根：
+-- 微信点行后右栏要整段重载（历史消息、头像、滚到底），1280x1440 全高窗口实测
+-- 1.2~2.0s 才把会话标题画出来（2026-12-10 21:2x 实测：点 200,113 后
+-- 500ms 判 = 没进去，等 2s 判 = 已在里面）。
+-- 判定太早的后果不只是「报失败」：open 会补点第二下，而同一行两次点击在微信里
+-- 就是双击，**双击会单开一扇独立会话窗把主窗顶掉** —— 后面所有落点全错位。
+-- 所以改成：点一下，然后轮询标题直到超时；无论结果如何都绝不在一次判定里补第二下。
+local function wait_header(name, ms)
+  local spent, step = 0, 250000
+  while true do
+    if header_is(name) then return true end
+    if spent >= (ms or 2500) * 1000 then return false end
+    ffi.C.usleep(step)
+    spent = spent + step
+  end
 end
 
 -- 首行卡片的标题带。数字是 2026-12-10 07:39 微信**真在主界面**时实测的（盒子登录态
@@ -1749,10 +1803,11 @@ function M.open(name)
   -- 只有它没置顶/被顶掉了才会标题不对，那时再退到下面 OCR 认名那条路。
   if name == DEFAULT_CHAT then
     local r = win()
-    local clickx = r.x + math.floor(G.SB * 0.45)
+    local sbm = sb_now()
+    if not sbm then return nil end
+    local clickx = r.x + math.floor(sbm * 0.45)
     M.click(clickx, r.y + G.ROW1_Y, "row")
-    ffi.C.usleep(500000)
-    if header_is(name) then
+    if wait_header(name) then
       trace("open %q：直接点第 1 行 y=%d", name, r.y + G.ROW1_Y)
       return true
     end
@@ -1776,13 +1831,12 @@ function M.open(name)
 
   local sb = (geo() or {}).sb or 418
   local clickx = win().x + math.min(math.floor(sb * 0.45), sb - 40)
-  -- 只点一次，间隔里绝不补第二下：微信把同一行两次点击当双击，双击会单独弹
-  -- 一扇该会话的独立窗口，把主窗口顶掉（2026-12-10 实测）。
+  -- 每个候选点一下、轮询标题最多 2.5s（wait_header）再判：间隔这么长，
+  -- 绝不可能是双击；同一行更不会再补第二下（补第二下会单开独立窗顶掉主窗）。
   for i = 1, math.min(#cands, 2) do
     local r = cands[i]
     M.click(clickx, r.y, "row")
-    ffi.C.usleep(500000)
-    if header_is(name) then
+    if wait_header(name) then
       trace("open %q：点中「%s」y=%d", name, r.text, r.y)
       return true
     end
