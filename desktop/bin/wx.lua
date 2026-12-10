@@ -172,6 +172,7 @@ end
 -- 从 sway 的树里挑 app_id 命中 app 的那个节点矩形。
 -- sway 的 JSON 里 rect 出现在 app_id 之前，所以「记住最近一个 rect」即可；
 -- 打印是带缩进的，模式里一律 %s* 容忍空白。
+local RECT_CANDS   -- win_rect 填，geo 用来「哪扇量得出底栏用哪扇」
 local function win_rect(app)
   local sk = sway_sock()
   if not sk then return nil end
@@ -239,6 +240,17 @@ local function win_rect(app)
       end
     end
   end
+  -- 候选排序：名字不是 app_id 的（真界面「微信」/会话名）优先，其次面积大的。
+  -- 微信 4.x 常驻一扇 app_id=wechat、name=wechat 的空壳 toplevel，两扇同尺寸时
+  -- 谁在前纯粹看 sway 树顺序 —— 早先直接取「best」就会隔几次挑到空壳（实测同一
+  -- 个界面这轮报 @853,0、下一轮报 @0,0），落点整体平移 853px，点中底部图标左边
+  -- 那一格（收藏/剪刀），2026-12-10 就是这么点到「收藏」的。
+  table.sort(cands, function(a, b)
+    local an, bn = (a.name ~= app), (b.name ~= app)
+    if an ~= bn then return an end
+    return a.rect.w * a.rect.h > b.rect.w * b.rect.h
+  end)
+  RECT_CANDS = cands
   return best and best.rect
 end
 
@@ -319,13 +331,16 @@ local function win()
   -- 为什么不拿 sway 的 w/h 当尺寸：sway 树里可能多出格子（微信 4.x 常驻一扇同名
   -- 空白 toplevel），它报的宽可能是 853 而不是 1280，照着点就偏出半屏。
   local r = win_rect(app)
-  WIN = { x = r and r.x or 0, y = r and r.y or 0, w = PANE_W, h = PANE_H }
-  trace("窗口 %dx%d @%d,%d（屏幕 %dx%d/%s，应为 %dx%d）",
+  -- 尺寸一律用 sway 报的**真实矩形**。以前强制 w=屏宽/2：当微信只占了半屏时
+  -- grim 会向右多截一块（把 lite 那栏、甚至另一扇空壳窗截进来），geo() 于是在
+  -- 别的东西上「量出」侧栏线和 2 个假图标 —— 落点全偏。真实矩形下窗口内坐标
+  -- 加 r.x/r.y 就是屏幕坐标，多平铺一格也不影响。
+  WIN = { x = r and r.x or 0, y = r and r.y or 0,
+          w = (r and r.w) or PANE_W, h = (r and r.h) or PANE_H }
+  trace("窗口 %dx%d @%d,%d（屏幕 %dx%d/%s，屏宽/2 应为 %dx%d）",
     WIN.w, WIN.h, WIN.x, WIN.y, SCRW, SCRH, SCR_SRC, PANE_W, PANE_H)
-  -- 报出来的真实矩形跟「屏/2」差 >5% 就是被额外平铺了，明确叫一声，别静默点偏。
-  if r and (math.abs(r.w - PANE_W) > PANE_W * 0.05 or math.abs(r.h - PANE_H) > PANE_H * 0.05) then
-    trace("！sway 报 %dx%d ≠ 屏/2 %dx%d：微信被多平铺了一格，落点会偏",
-      r.w, r.h, PANE_W, PANE_H)
+  if r and math.abs(r.w - PANE_W) > PANE_W * 0.05 then
+    trace("！sway 报宽 %d ≠ 屏宽/2 %d：微信多占/少占了一格，按实测矩形算坐标", r.w, PANE_W)
   end
   -- 窗口几何一律不碰：宽度是 wechat.conf + lite-pane(foot) 两栏决定的，
   -- 微信自己只填进 sway 给的格子。外面再 resize/move 会打乱分栏（2026-12-10
@@ -355,19 +370,24 @@ local function not_main()
     r.w, r.h)
 end
 
--- 校准坐标 → 窗口坐标：整幅等比缩放，没有任何像素硬编码。
--- 校准表是在 CAL_W×CAL_H 的整屏上量的（那次微信占满整屏），窗口只是它的左半/整幅，
--- 所以 x、y 都按 r.w/CAL_W、r.h/CAL_H 缩。早先这里有个 SIDEBAR=430 的分段映射
--- （「左栏固定 430 像素」），那是把一整屏的测量值硬套到一半宽的窗口上，右半屏的
--- 校准点（send=2513）算出来 2544 > 窗口右边界 → 点在窗口外面。已删。
+-- 校准坐标 → 窗口坐标：**只加偏移，不做任何缩放**。
+--
+-- 微信 UI 不是等比缩放的：侧栏定宽（2560 上 430、1280 上 418）、会话行高定死
+-- （行 1 中心 y=113、行距 60，跟窗口大小无关）、底栏图标定距贴左。所以
+-- 「坐标 × r.w/CAL_W」这个假设从根上就是错的：
+--   窗口被 sway 平铺成 1280 宽时，sx(88)→44，首行带子跑到 x=44..254，
+--   而名字文字实际在 x=117 —— 带子左半截落在头像和空白上，
+--   认不出「文件传输助手」→ open 报「第一行不是…」，或者认出别的行 → 点错会话。
+-- 这就是「第一行永远点不对」的唯一原因。屏幕/窗口多大都跟它无关。
+-- 贴右边界的元素（发送按钮）不走这里，走 geo() 实测。
 local function sx(v)
   local r = win()
-  return r.x + math.floor(v * r.w / CAL_W + 0.5)
+  return r.x + math.floor(v + 0.5)
 end
 
 local function sy(v)
   local r = win()
-  return r.y + math.floor(v * r.h / CAL_H + 0.5)
+  return r.y + math.floor(v + 0.5)
 end
 
 -- 校准坐标里的矩形 -> 当前窗口里的 {x, y, w, h}
@@ -376,7 +396,12 @@ local function rect(x0, y0, x1, y1)
   return { nx0, ny0, nx1 - nx0, ny1 - ny0 }
 end
 local VM_CMD  = os.getenv("VM_CMD") or "/tmp/vmouse.cmd"
-local TMP     = os.getenv("WX_TMP") or "/tmp/wx-lua.ppm"
+-- 临时文件名必须按进程唯一：wx.lua 有两个身份在跑（root 的 lite/终端、box 的
+-- wx-bridge），共用 /tmp/wx-ocr-first.png 时后写的会被 fs.protected_regular 挡成
+-- "Permission denied"（root 也照样写不动 box 的文件），grim 直接返回 1 →
+-- OCR 拿不到图 → 认不出第一行，看起来就像「点不对」。
+local UID_SUF = string.format(".%d.%d", os.time() % 1000000, math.random(1000, 9999))
+local TMP     = os.getenv("WX_TMP") or ("/tmp/wx-lua" .. UID_SUF .. ".ppm")
 
 -- 发出去的回信要留一笔账：这条消息下一秒会出现在微信库里，wx-detect 会把它当成
 -- 「新消息 n+1」，wx-bridge 再把它当指令投给自己 → 回复自己的回复，无限套娃。
@@ -534,6 +559,17 @@ function M.type(text)
   return popen_ok(WAYLAND_ENV .. " wtype " .. shq(text))
 end
 
+-- 粘贴：先 wl-copy 进剪贴板，再 Ctrl+V。
+-- 为什么不用 M.type 逐字符打：GTK FileChooser 的 Name 框带自动补全，
+-- wtype 一个字一个字地喂，路径里出现 `/` 或 `.` 时会弹出补全候选并抢焦点，
+-- 后半截打进去就丢/乱，回车换来的是一扇不关的对话框（2026-12-10 实测）。
+-- 用户给的做法就是这一条：对话框弹出 → 粘完整路径 → 回车。
+function M.paste(text)
+  if not popen_ok("wl-copy " .. shq(text)) then return false end
+  ffi.C.usleep(120000)          -- 剪贴板所有权移交要一拍
+  return popen_ok(WAYLAND_ENV .. " wtype -M ctrl -k v -m ctrl")
+end
+
 -- 清空输入框：Ctrl+A 全选 + BackSpace
 function M.clear()
   local ok = popen_ok(WAYLAND_ENV .. " wtype -M ctrl -k a -m ctrl -k BackSpace")
@@ -600,7 +636,7 @@ end
 local function ocr_boxes(X, Y, W, H, tag)
   local m = ocr()
   if not m then return nil end
-  local out = "/tmp/wx-ocr-" .. (tag or "r") .. ".png"
+  local out = "/tmp/wx-ocr-" .. (tag or "r") .. UID_SUF .. ".png"
   if not popen_ok(string.format("%s timeout %d grim -g '%d,%d %dx%d' %s",
       WAYLAND_ENV, GRAB_TIMEOUT, X, Y, W, H, out)) then return nil end
   local ok, bs = pcall(m.boxes, out)
@@ -623,7 +659,7 @@ local GEO
 
 local function win_ppm()
   local r = win()
-  local out = "/tmp/wx-geo.ppm"
+  local out = "/tmp/wx-geo" .. UID_SUF .. ".ppm"
   if not popen_ok(string.format("%s timeout %d grim -g '%d,%d %dx%d' -t ppm %s",
       WAYLAND_ENV, GRAB_TIMEOUT, r.x, r.y, r.w, r.h, out)) then return nil end
   local f = io.open(out, "rb")
@@ -673,7 +709,7 @@ local function toolbar(img, sb)
   local x0, x1 = sb + 4, math.min(img.w - 4, sb + 420)
   if x1 <= x0 then return nil end
   local besty, bestn = nil, 0
-  for y = img.h - 90, img.h - 3 do
+  for y = math.max(img.h - 200, 1), img.h - 3 do
     local n = 0
     for x = x0, x1, 2 do
       if img.px(img, x, y) < 170 then n = n + 1 end
@@ -709,18 +745,51 @@ local function toolbar(img, sb)
 end
 
 -- 实测结果（窗口内坐标），全程缓存：一次会话量一次就够。
+-- 量一次几何。**必须重试**：微信每次被点会话行都会重载右侧面板，
+-- 那一刻整个聊天区是一片空白 —— 底栏图标全没了。早先第一版就在这里量到
+-- sb=418 但 toolbar=nil，还把这个半成品缓存下来，于是后面「底栏 1 个图标全试过」
+-- 恒失败、图片永远发不出去。所以：量不全不算数，等它重绘完再量。
 local function geo()
   if GEO then return GEO end
-  local img = win_ppm()
-  if not img then return nil end
-  local sb = sidebar_x(img)
+  local sb, ty, icons, w, h
+  -- 候选窗逐个试：同一进程可能有两扇 toplevel（空壳 + 真界面），只有真界面
+  -- 量得出侧栏线和底栏图标。**哪扇量得出来就用哪扇**，别信 sway 报的先后。
+  local cands = { { x = (WIN and WIN.x) or 0, y = (WIN and WIN.y) or 0 } }
+  for _, c in ipairs(RECT_CANDS or {}) do
+    local dup = false
+    for _, d in ipairs(cands) do if d.x == c.rect.x and d.y == c.rect.y then dup = true end end
+    if not dup then cands[#cands + 1] = { x = c.rect.x, y = c.rect.y } end
+  end
+  for ci, cd in ipairs(cands) do
+   WIN = { x = cd.x, y = cd.y, w = PANE_W, h = PANE_H }
+   if ci > 1 then trace("几何：第 1 扇量不出底栏，换第 %d 扇 @%d,%d", ci, cd.x, cd.y) end
+   for attempt = 1, 10 do
+    local img = win_ppm()
+    if img then
+      w, h = img.w, img.h
+      sb = sb or sidebar_x(img)
+      if sb then
+        ty, icons = toolbar(img, sb)
+        if ty and #icons > 0 then
+          if attempt > 1 then trace("几何：第 %d 次量才成功（前几次面板在重绘）", attempt) end
+          break
+        end
+      end
+    end
+    if attempt < 10 then ffi.C.usleep(200000) end
+   end
+   if ty and #(icons or {}) >= 2 then break end   -- 这扇窗量全了，就用它
+   sb, ty, icons = nil, nil, nil
+  end
   if not sb then return nil end
-  local ty, icons = toolbar(img, sb)
-  GEO = { w = img.w, h = img.h, sb = sb, toolbar_y = ty, icons = icons or {} }
+  -- 只缓存量全的结果；量不全也返回（让调用方退到校准表），但不落缓存，
+  -- 下次进来重新量，避免一次坏样本污染整条会话。
+  local g = { w = w, h = h, sb = sb, toolbar_y = ty, icons = icons or {} }
+  if ty and #g.icons > 0 then GEO = g end
   trace("实测：窗口 %dx%d 侧栏线 x=%d 工具栏 y=%s 底栏图标 %d 个%s",
-    GEO.w, GEO.h, GEO.sb, tostring(ty), #GEO.icons,
-    (#GEO.icons > 0 and (" 首个 x=" .. GEO.icons[1]) or ""))
-  return GEO
+    g.w, g.h, g.sb, tostring(ty), #g.icons,
+    (#g.icons > 0 and (" 首个 x=" .. g.icons[1]) or ""))
+  return g
 end
 
 -- 输入框：底栏图标行往上 8px、聊天区水平中央。输入区很大，几个像素无所谓；
@@ -733,12 +802,15 @@ local function input_pt()
   return sx(MAP.input[1]), sy(MAP.input[2])
 end
 
--- 文件夹图标：底栏从左数第 2 簇（1=表情 2=文件 3=截图 4=语音 5=视频）。
--- 早先按校准表比例算，1280 窗口里算成 x=251 —— 落在会话列表里，点下去是切会话。
+-- 文件夹图标：底栏从左数第 3 簇。微信 4.1 实测次序是
+-- 1=表情 2=收藏 3=文件夹 4=剪刀(截图) 5=麦克风 —— 早先注释写「2=文件」，
+-- 照它点第 2 簇点中的是**收藏**（2026-12-10 用户当场指出）。
+-- 图标次序随版本变，这里只是首选，点错由 send_file 的候选循环自己纠正。
+-- 早先还按校准表比例算过，1280 窗口里算成 x=251 —— 落在会话列表里，点下去是切会话。
 local function tool_file_pt()
   local g, r = geo(), win()
-  if g and g.toolbar_y and g.icons[2] then
-    return r.x + g.icons[2], r.y + g.toolbar_y
+  if g and g.toolbar_y and g.icons[3] then
+    return r.x + g.icons[3], r.y + g.toolbar_y
   end
   return sx(MAP.tool_file[1]), sy(MAP.tool_file[2])
 end
@@ -892,7 +964,7 @@ local function chat() return rect(430, 60, 2550, 1290) end
 local function last_bubble_px()
   local c = chat()
   local X, Y, W, H = c[1], c[2], c[3], c[4]
-  local out = "/tmp/wx-last.ppm"
+  local out = "/tmp/wx-last" .. UID_SUF .. ".ppm"
   if not grab(X, Y, W, H, out) then return nil end
   local d = slurp(out)
   if not d then return nil end
@@ -963,7 +1035,7 @@ end
 local function menu_first_item_px(x, y)
   local X, Y, W, H = menu_win(x, y)
 
-  local out = "/tmp/wx-menu.ppm"
+  local out = "/tmp/wx-menu" .. UID_SUF .. ".ppm"
   if not grab(X, Y, W, H, out) then return nil end
   local d = slurp(out)
   if not d then return nil end
@@ -1191,9 +1263,22 @@ end
 -- 校准宽度时，它一直按屏幕绝对坐标 430,30 截图 → 抓到空白/别处 → header_is
 -- 恒假 → 「已经在会话里」永远判定不成立 → 每次 open 都重点一次行（右侧重新
 -- 载入、旧气泡消失），后面 send 打在没渲染完的空窗上。
-local HEADER = rect(430, 30, 930, 90)
+-- 标题带不能用 2560 的全屏校准坐标：微信在 1280 列布局里侧栏基本定宽，
+-- 按比例缩过去正好落在标题**上方**的空白 → OCR 读空 → header_is 恒假 →
+-- 每次 open 都重新点行、右侧重载、send 打在空窗上（2026-12-10 实拍确认：
+-- 标题文字在窗口 y=47..63，而 rect() 缩放给的带子是 y=15..45，一个像素不沾）。
+-- 所以按窗口实测：侧栏右边界 + 固定内边距，纵向 20..100 覆盖顶栏。
+local function header_rect()
+  local r = win()
+  local sb = (geo() or {}).sb or 418
+  local x = r.x + sb + 8
+  local w = math.max(120, math.min(r.w - sb - 16, 700))
+  return { x, r.y + 16, w, 88 }
+end
+
 function header_is(name)
-  local bs = ocr_boxes(HEADER[1], HEADER[2], HEADER[3], HEADER[4], "hdr")
+  local HR = header_rect()
+  local bs = ocr_boxes(HR[1], HR[2], HR[3], HR[4], "hdr")
   if not bs then return false end
   for _, b in ipairs(bs) do
     if name_hit(b.text, name) then return true end
@@ -1214,59 +1299,128 @@ end
 -- 首行的落点，另一个界面状态；open 早就不搜索了，对它无效。
 local ROW_CY   = 113
 local ROW_HALF = 26
-local FIRST = rect(ROW_X, ROW_CY - ROW_HALF, ROW_X + 420, ROW_CY + ROW_HALF)
+
+-- 真实主窗口的 con_id（sway 节点 id）。微信 4.x 除了真界面还常驻一扇
+-- app_id=wechat、name=wechat 的空壳（实测 grim 19KB vs 真窗 278KB），
+-- 两扇尺寸一样时按面积挑不出来，只能按名字排除空壳（真界面 name=「微信」）。
+local function main_con()
+  local APP = os.getenv("WX_APP_ID") or "wechat"
+  local sk = sway_sock()
+  if not sk then return nil end
+  local p = io.popen(string.format("SWAYSOCK=%s timeout 3 swaymsg -t get_tree 2>/dev/null", sk))
+  local j = p:read("*a") or ""
+  p:close()
+  local ids, names, i = {}, {}, 1
+  while true do
+    local s, e, id = j:find('"id":%s*(%d+)', i)
+    if not s then break end
+    ids[#ids + 1] = { pos = s, id = tonumber(id) }
+    i = e + 1
+  end
+  i = 1
+  while true do
+    local s, e, nm = j:find('"name":%s*"([^"]*)"', i)
+    if not s then break end
+    names[#names + 1] = { pos = s, name = nm }
+    i = e + 1
+  end
+  local best
+  i = 1
+  while true do
+    local s, e, aid = j:find('"app_id":%s*"([^"]*)"', i)
+    if not s then break end
+    if aid == APP then
+      local id, nm
+      for _, v in ipairs(ids) do if v.pos < s and (not id or v.pos > id.pos) then id = v end end
+      for _, v in ipairs(names) do if v.pos < s and (not nm or v.pos > nm.pos) then nm = v end end
+      local name = (nm and nm.name) or ""
+      -- 空壳就是 name 和 app_id 一字不差的那些。
+      if id and name ~= APP and name ~= "" then
+        if not best then best = id.id end
+      end
+    end
+    i = e + 1
+  end
+  return best
+end
+
+-- 会话列表区（换算到当前窗口坐标）：标题带下面一点，到窗口下沿之前。
+-- 用 OCR 一整栏扫一遍的成本实测 0.3~0.8s（grim 只剪这一栏），比整屏 6s 便宜。
+local function list_rect()
+  local r = win()
+  local sb = (geo() or {}).sb or 418
+  return { r.x + 92, r.y + 90, math.max(120, sb - 110), math.min(760, r.h - 110) }
+end
+
+-- 扫会话列表，返回「名字 → 行中心 y（屏幕坐标）」的候选表。
+-- 行 1 不是固定的：微信按最后消息时间排序，别的会话来了新消息就顶到第一行
+-- （2026-12-10 实测：给「达人 我是个大叔」那条会话发过消息之后它一直在行 1，
+-- 文件传输助手掉到行 2）。所以「点第一行」不是「点文件传输助手」——以前
+-- 靠这个假设发错过三条测试消息到真人会话里。
+local function list_rows()
+  local LR = list_rect()
+  local bs = ocr_boxes(LR[1], LR[2], LR[3], LR[4], "list")
+  if not bs then return nil end
+  local rows = {}
+  for _, b in ipairs(bs) do
+    local t = (b.text or ""):gsub("%s+", "")
+    -- 时间戳（12:09）不是会话名，但它也落在行里 —— 直接按时间形状剔掉。
+    if t ~= "" and not t:match("^%d%d?:%d%d$") and b.w >= 24 then
+      rows[#rows + 1] = { text = t, y = b.sy + math.floor(b.h / 2), x = b.sx }
+    end
+  end
+  table.sort(rows, function(a, b) return a.y < b.y end)
+  return rows
+end
 
 function M.open(name)
   if not name or name == "" then name = DEFAULT_CHAT end
   if not main_ok() then die(not_main()) end
 
-  -- 已经是这个会话就直接回，别再点行。
-  -- 每次点会话行都会让微信把右侧重新载入（转圈、旧气泡全部消失），
-  -- 打字落在没渲染完的空窗上 → 发不出去 → WAL 不动 → send 报「未确认」，
-  -- 而屏幕上看起来什么都没发生。send 每次都调 open，所以这条路径必须廉价。
+  -- 已经在里面就一次都不点：重点行会让右侧重新载入，send 打在没渲染完的空窗上。
   if header_is(name) then
-    trace("已经在 %q 里，不重复点行", name)
+    trace("open %q：已在会话里，不点", name)
     return true
   end
 
-  local bs = ocr_boxes(FIRST[1], FIRST[2], FIRST[3], FIRST[4], "first")
-  if bs then
-    do
-      local ts, nt = {}, 0
-      for _, b in ipairs(bs) do nt = nt + 1; if nt <= 6 then ts[#ts + 1] = b.text end end
-      trace("首行带(窗口 %dx%d @%d,%d 取 %d,%d %dx%d) 认出 %d 块: %s",
-        win().w, win().h, win().x, win().y, FIRST[1], FIRST[2], FIRST[3], FIRST[4], #bs,
-        table.concat(ts, " | "))
-    end
-    for _, b in ipairs(bs) do
-      if name_hit(b.text, name) then
-        local y = b.sy + math.floor(b.h / 2)
-        -- x 取行中段（300）：120 压在头像/标题左边缘上，实测点下去只有行高亮、
-        -- 右侧照旧停在双气泡占位。
-        -- 要「点一次 → 验一次」，不能点一次就 return true：vm 走 /dev/uinput，
-        -- 微信窗口没焦点时首击只把指针/焦点交过去，右边的会话根本没切；
-        -- 早先这里打完一次就报 ok，后面 send 打在空窗上，WAL 不动还看不出原因。
-        -- 也不能靠「连点两下」代替重试：相邻两次会被当成双击。
-        -- 行的 x 也按实测侧栏线取（行宽的 36%），不再用全屏比例：
-        -- 会话行一定在侧栏里，跟窗口总宽无关，比例缩放换分辨率就会飘出侧栏。
-        local g0 = geo()
-        local rowx = g0 and (win().x + math.floor(g0.sb * 0.36)) or sx(300)
-        for i = 1, 3 do
-          trace("第一行就是 %q y=%d，点第 %d 次（x=%d）", b.text, y, i, rowx)
-          M.click(rowx, y)
-          for _ = 1, 4 do
-            ffi.C.usleep(400000)
-            if header_is(name) then return true end
-          end
-        end
-        trace("点了第一行三次右侧标题仍是别的，放弃")
-        break
-      end
-    end
-    trace("第一行不是 %q（目标必须置顶成第一条）", name)
+  -- 把键盘焦点交给真实主窗口（wtype 是往焦点窗口打字的），再认行。
+  local cid = main_con()
+  local sk = sway_sock()
+  if cid and sk then
+    os.execute(string.format("SWAYSOCK=%s timeout 3 swaymsg '[con_id=%d] focus' >/dev/null 2>&1", sk, cid))
+    ffi.C.usleep(150000)
   end
 
-  die("会话列表第一行不是 " .. name .. "：把它置顶成第一条，或别用 open")
+  local rows = list_rows()
+  local cands = {}
+  if rows then
+    for _, r in ipairs(rows) do
+      if name_hit(r.text, name) then cands[#cands + 1] = r end
+    end
+  end
+  -- 认不出就**什么都不点**然后报错。以前这里退回「点行 1」，而列表第一行是按
+  -- 最后消息时间排的 —— 2026-12-10 就这么把三条测试消息发进了真人会话
+  -- 「达人 我是个大叔」。点错人的代价远大于失败一次：宁可不发。
+  if #cands == 0 then
+    die(string.format("会话列表里没认出 %q（OCR 结果：%s）", name,
+      rows and (#rows .. " 行") or "抓图失败"))
+  end
+
+  local sb = (geo() or {}).sb or 418
+  local clickx = win().x + math.min(math.floor(sb * 0.45), sb - 40)
+  -- 只点一次，间隔里绝不补第二下：微信把同一行两次点击当双击，双击会单独弹
+  -- 一扇该会话的独立窗口，把主窗口顶掉（2026-12-10 实测）。
+  for i = 1, math.min(#cands, 2) do
+    local r = cands[i]
+    M.click(clickx, r.y)
+    ffi.C.usleep(500000)
+    if header_is(name) then
+      trace("open %q：点中「%s」y=%d", name, r.text, r.y)
+      return true
+    end
+    trace("open %q：点「%s」y=%d 后标题不对，再试下一个", name, r.text, r.y)
+  end
+  trace("open %q：没进去（列表：%s）", name, rows and #rows or -1)
   return false
 end
 
@@ -1327,15 +1481,18 @@ function M.send_file(name, path)
   -- 所以直接打字即可覆盖。绝不点坐标：那扇窗被 sway 平铺成 853x1440，和主窗口
   -- 的等比缩放无关，dlg_name 缩放后落在文件列表上，点空后路径就打进了聊天框，
   -- 回车把路径当文字发了出去（2026-12-10 连发两条 "/tmp/gh-trending.png"）。
-  -- 先点实测的文件夹簇（第 2 个）；没起来就把其余图标挨个试一遍 ——
+  -- 先点实测的文件夹簇（第 3 个）；没起来就把其余图标挨个试一遍（搜索跳过收藏）——
   -- 图标次序随微信版本变，与其断言「第 2 簇一定是文件夹」，不如点错了自己纠正。
   -- 只在「对话框没起来」时才会往下试，正常路径仍是一次点击。
   local g = geo()
-  local cand = { tool_file_pt() }
+  -- tool_file_pt() 返回两个值（x, y），直接塞进 { } 会变成 {x, y} 两个元素，
+  -- 后面 pt[1] 就是「attempt to index local 'pt' (a number value)」。必须包一层。
+  local fx, fy = tool_file_pt()
+  local cand = { { fx, fy } }
   if g and g.toolbar_y then
     local r = win()
     for i, cx in ipairs(g.icons) do
-      if i ~= 2 then cand[#cand + 1] = { r.x + cx, r.y + g.toolbar_y } end
+      if i ~= 2 and i ~= 3 then cand[#cand + 1] = { r.x + cx, r.y + g.toolbar_y } end
     end
   end
   local opened = false
@@ -1351,13 +1508,25 @@ function M.send_file(name, path)
   if not opened then
     die("选择文件对话框没起来（底栏 " .. #cand .. " 个图标全试过），什么都没发")
   end
-  M.type(path)                                  -- 直接打，不用 click、不用 clear
-  ffi.C.usleep(400000)                          -- 等自动补全，太早回车会吃半截路径
-  M.key("ENTER")
-
+  -- 直接粘整条绝对路径（对话框起来时 Name 框已带焦点且全选），不用 click、不用清空。
+  -- 不逐字符打：自动补全会抢焦点把后半截路径吃掉，回车换来一扇不关的对话框。
+  -- 粘路径 → 回车，**要等 Name 框拿到焦点**。
+  -- 对话框「出现了」≠「能打字了」：GTK 先画窗再给 Name 框焦点，这段时间里
+  -- 粘进去的路径会落到文件列表上被丢掉，回车换来的是一扇不关的对话框。
+  -- 8 秒肯定够、0.45 秒肯定不够（2026-12-10 两头都实测过），中间靠重试兜住：
+  -- 每一轮重新粘一遍（Name 框带全选，重复粘不会叠出两条路径），回车后看窗关没关。
+  local closed = false
+  for _, wms in ipairs({ 1200, 2500, 4000 }) do
+    ffi.C.usleep(wms * 1000)
+    if not M.paste(path) then M.type(path) end
+    ffi.C.usleep(500000)                        -- 等自动补全吞下整条路径
+    M.key("ENTER")
+    if wait_dlg(false, 4000) then closed = true; break end
+    trace("路径没吃进去（等了 %dms），重试", wms)
+  end
   -- 判据只有一个：那扇窗关了 = 文件真挂进草稿区了。没关就是没挂上，
   -- 这时按 ENTER 会把半截路径发出去，必须先 ESC 收场再报错。
-  if not wait_dlg(false, 6000) then
+  if not closed then
     M.key("ESC")
     die("选择文件对话框没关（路径没被接受？），已 ESC，未发送")
   end
