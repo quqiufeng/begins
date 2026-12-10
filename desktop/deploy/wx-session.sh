@@ -41,8 +41,9 @@ say "会话启动"
 # wx-login.lua 自己等 wayland / 微信窗口出现，点了就退，不常驻不轮询；
 # 它只在**原图上找到一块实心绿矩形**（填充率>0.45、167x35 那种）时才点，
 # 散落的绿点（在线圆点/绿头像）不成块，fill 过不了闸，一个像素都不碰。
-# 必须用 /opt/desktop/bin 这份：/opt/wechat/bin 那份是 12-09 的旧版（46KB），
-# 抓屏还写死 `grim -o HDMI-A-1` + 靠白色占比分类，每帧 rc=1 从不生效。
+# 用 /opt/desktop/bin 这份：它是 wx-login.lua 唯一副本（2026-12-10 之前
+# /opt/wechat/bin 还留过一份 12-09 的旧版 46KB，抓屏写死 `grim -o HDMI-A-1`
+# + 靠白色占比分类，每帧 rc=1 从不生效，已删）。
 ( sleep 4; exec luajit /opt/desktop/bin/wx-login.lua --timeout 180 ) \
 	</dev/null >>/tmp/wx-login-auto.log 2>&1 9>&- &
 

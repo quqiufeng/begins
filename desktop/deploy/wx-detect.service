@@ -13,7 +13,7 @@ Group=box
 Environment=HOME=/home/box
 Environment=WX_ROOT=/home/box/xwechat_files
 # luajit 在 /usr/local/bin，systemd 默认 PATH 不含它 -> 必须绝对路径
-ExecStart=/usr/local/bin/luajit /opt/wechat/bin/wx-detect.lua
+ExecStart=/usr/local/bin/luajit /opt/desktop/bin/wx-detect.lua
 Restart=always
 RestartSec=5
 # 面板 socket（/run/x98h-vfd.sock）属于 vfdd，本服务只连不占屏；125 上没有就静默跳过
