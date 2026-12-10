@@ -462,8 +462,9 @@ local G = {
   ICON_DY  = 32,     -- 图标行中心 = 窗底 - 32
   ICON_X   = { 446, 481, 518, 553, 603 },  -- 表情/收藏/文件夹/剪刀/麦克风
   BAR_N    = 5,      -- 图标个数（剪刀下拉箭头算在剪刀里）
-  SEND_X   = 1234,   -- Send 按钮中心 x（同一行）
-  VOICE_X  = 1187,   -- 语音/键盘圆图标
+  SEND_X   = 1234,   -- Send 按钮中心 x（1280 宽时；别直接用，见 SEND_DX）
+  VOICE_X  = 1187,   -- 语音/键盘圆图标（1280 宽时）
+  SEND_DX  = 46,     -- Send/语音都贴着聊天区右沿：x = 窗右沿 - 46（1280-1234）
   INPUT_UP = 8,      -- 输入框中心 = 图标行往上 8px
   -- §5.1 聊天正文抓图范围（窗口内）
   CHAT_TOP = 60,     -- 上沿：标题栏下
@@ -527,10 +528,55 @@ local M = {}
 M.dlg_up = function() return dlg_up() end
 M.trace = trace   -- trace 定义在文件前部（窗口几何那节要用）
 
-function M.click(x, y)   return vm(string.format("click %d %d", x, y)) end
+-- 左键统一守卫（2026-12-10 15:36 点出「退出登录」之后定的死规矩）。
+-- 左键打出去收不回来，所以**所有**左键都从这里过一遍，允许落在哪由 tag 决定：
+--   chat  聊天正文（默认）      row  会话行（open 专用）
+--   input 聊天输入框            bar  底栏：图标/Send/语音
+--   menu  右键菜单项（另有「离右键点太远就是认错」校验，见 copy_once）
+-- 越界就**丢弃**，绝不夹边界 —— 夹边界正是「右键 +5,+5 被屏幕边缘推回、
+-- 落到第 3 项」那类事故的来源，也是「点开底栏菜单第一项=退出登录」的通道。
+local CLICK_TAGS = { chat = true, row = true, input = true, bar = true, menu = true }
+
+local function click_in_range(x, y, tag)
+  local r = win()
+  local xmin, xmax = r.x + G.SB + 8, r.x + r.w - 4
+  local ok
+  if tag == "row" then
+    ok = x >= r.x + 8 and x <= r.x + G.SB - 8
+         and y >= r.y and y <= r.y + r.h - 56
+  elseif tag == "bar" then
+    ok = x >= r.x and x <= r.x + r.w
+         and y >= r.y + r.h - 56 and y <= r.y + r.h
+  elseif tag == "input" then
+    ok = x >= xmin and x <= xmax
+         and y >= r.y + r.h - 72 and y <= r.y + r.h - 24
+  elseif tag == "menu" then
+    ok = x >= r.x and x <= r.x + r.w and y >= r.y and y <= r.y + r.h
+  else
+    ok = x >= xmin and x <= xmax
+         and y >= r.y + G.HDR_H and y <= r.y + r.h - 56
+  end
+  if not ok then
+    trace("！丢弃 %s 左键 %d,%d：不在允许区域（窗口 %dx%d @%d,%d）",
+      tag, x, y, r.w, r.h, r.x, r.y)
+  end
+  return ok
+end
+
+function M.click(x, y, tag)
+  tag = CLICK_TAGS[tag] and tag or "chat"
+  if not click_in_range(x, y, tag) then return false end
+  return vm(string.format("click %d %d", x, y))
+end
 function M.key(name)     return vm("key " .. name:upper()) end
 function M.dclick(x, y)  return vm(string.format("dclick %d %d", x, y)) end
-function M.right(x, y)   return vm(string.format("right %d %d", x, y)) end
+-- 右键同样只有一处调用（copy_once），也走聊天正文区判据：右键只该点在气泡上。
+-- 落到侧栏/底栏会弹出「头像/更多」那类菜单 —— 那些菜单的第一项就是「退出登录」，
+-- 只要菜单开得出来，后面任何一次算错坐标的左键都可能把它点掉。不开这个头。
+function M.right(x, y)
+  if not click_in_range(x, y, "chat") then return false end
+  return vm(string.format("right %d %d", x, y))
+end
 function M.alt(name)     return vm("alt " .. name:upper()) end
 
 -- 拖拽：按下 → 分步移动 → 抬起。截图选区就是这么划出来的，
@@ -763,14 +809,21 @@ local function geo()
   local sb, ty, icons, w, h
   -- 候选窗逐个试：同一进程可能有两扇 toplevel（空壳 + 真界面），只有真界面
   -- 量得出侧栏线和底栏图标。**哪扇量得出来就用哪扇**，别信 sway 报的先后。
-  local cands = { { x = (WIN and WIN.x) or 0, y = (WIN and WIN.y) or 0 } }
+  local cands = { { x = (WIN and WIN.x) or 0, y = (WIN and WIN.y) or 0,
+                   w = (WIN and WIN.w) or PANE_W, h = (WIN and WIN.h) or PANE_H } }
   for _, c in ipairs(RECT_CANDS or {}) do
     local dup = false
     for _, d in ipairs(cands) do if d.x == c.rect.x and d.y == c.rect.y then dup = true end end
-    if not dup then cands[#cands + 1] = { x = c.rect.x, y = c.rect.y } end
+    if not dup then cands[#cands + 1] = { x = c.rect.x, y = c.rect.y, w = c.rect.w, h = c.rect.h } end
   end
   for ci, cd in ipairs(cands) do
-   WIN = { x = cd.x, y = cd.y, w = PANE_W, h = PANE_H }
+   -- 尺寸必须用 sway 报的真实矩形。这里曾经写死 w = PANE_W（屏宽/2 = 1280）：
+   -- 微信被平铺成 853 宽时，geo() 一进去就把 win() 的 853 改写成 1280，
+   -- 之后再没人知道窗口右沿其实在 853+853=1706 之前。copy_once 的落点校验
+   -- 用 r.x + r.w - 4 当右界，于是「1186 落在窗口内」被判为合法 —— 那一下
+   -- 右键打在**相邻那扇微信窗的会话列**里，会话列底部就是三横线「更多」，
+   -- 菜单第一项是「退出登录」（2026-12-10 15:36 实测点出来的就是这个）。
+   WIN = { x = cd.x, y = cd.y, w = cd.w or PANE_W, h = cd.h or PANE_H }
    if ci > 1 then trace("几何：第 1 扇量不出底栏，换第 %d 扇 @%d,%d", ci, cd.x, cd.y) end
    for attempt = 1, 10 do
     local img = win_ppm()
@@ -804,7 +857,13 @@ end
 -- 底栏图标行：常量在 G（docs/wechat.md §4.4），这里只剩「窗宽对不对得上」的判据。
 -- 窗口还是 wechat.conf 那一格（屏宽/2）才认常量；被人手动拖过就走实测 geo()。
 local function tb_ok(r)
-  return math.abs(r.w - PANE_W) <= 8
+  -- 判据不是「宽度等于屏宽/2」：G 里的底栏常量全是**窗口内**坐标，跟窗口多宽
+  -- 无关（图标 446..603、输入区从侧栏 418 起）。只要窗口右沿还容得下最右那个
+  -- 图标，常量就有效。以前按「宽 == 屏宽/2」判，微信被平铺成 853 时判假，
+  -- 于是每次都要退到 geo() 截图实测 —— 而 geo() 自己又把窗口改写成 1280，
+  -- 两个错叠起来才点出「退出登录」。
+  local last = G.ICON_X[#G.ICON_X]
+  return r.w >= last + 40 and r.w > G.SB + 40
 end
 
 -- 输入框：底栏图标行往上 8px、聊天区水平中央。输入区很大，几个像素无所谓；
@@ -818,8 +877,9 @@ local function input_pt()
   if g and g.toolbar_y then
     return r.x + g.sb + math.floor((g.w - g.sb) / 2), r.y + g.toolbar_y - 8
   end
-  -- 常量与实测都不可用时按定义算：聊天区水平中央、图标行往上 INPUT_UP
-  return sx(G.SB + math.floor((PANE_W - G.SB) / 2)), sy(PANE_H - G.ICON_DY - G.INPUT_UP)
+  -- 常量与实测都不可用时按定义算：聊天区水平中央、图标行往上 INPUT_UP。
+  -- 宽度用真实窗宽（r.w），不是屏宽/2 —— 窗口只在 853 宽时两者差 427px。
+  return r.x + G.SB + math.floor((r.w - G.SB) / 2), r.y + r.h - G.ICON_DY - G.INPUT_UP
 end
 
 -- 文件夹图标：底栏从左数第 3 个。微信 4.1 实测次序是
@@ -834,7 +894,7 @@ local function tool_file_pt()
   if g and g.toolbar_y and g.icons[ICON_FILE] then
     return r.x + g.icons[ICON_FILE], r.y + g.toolbar_y
   end
-  return sx(G.ICON_X[ICON_FILE]), sy(PANE_H - G.ICON_DY)
+  return r.x + G.ICON_X[ICON_FILE], r.y + r.h - G.ICON_DY
 end
 
 --------------------------------------------------------------------- 写库判据
@@ -1376,13 +1436,21 @@ local function menu_first_item_ocr(x, y)
   return nil
 end
 
--- 组合入口：像素认一次，认不出再 OCR 一次。copy_once 不走这条 ——
--- 它要先把「像素截 8 拍」跑完再考虑 OCR（见那里的注释）。
+-- 组合入口（2026-12-10 15:36 事故后重写）：**菜单项只认字，不认「第一簇暗像素」**。
+-- 为什么把像素判据的点击权收掉：`menu_first_item_px` 的整套判据是「卡片色 244..248 +
+-- 卡片内第一簇暗像素」。窗口一旦不是标准的浅底（会话列表满屏 238、换主题、缩放），
+-- 卡片组照样能量出来，而「第一簇暗像素」其实是**会话行标题** —— 点下去就是
+-- 打开那个会话；那行再正好压在底栏「更多」上方，弹出来的第一项就是「退出登录」。
+-- 认字这条路上只有 Copy/复制算命中，认不出就 nil → copy_once 会 ESC 且一次左键都不点。
+-- 像素不白跑：它仍当「菜单弹出来了没」的探针，没卡片就连 OCR 都不启动（省 2~4s）。
 local function menu_first_item(x, y)
-  local py, px_ = menu_first_item_px(x, y)
-  if py then return py, px_ end
-  trace("像素判据没认出菜单第一项，退回 OCR 认 Copy")
-  return menu_first_item_ocr(x, y)
+  if not menu_first_item_px(x, y) then
+    trace("像素没看到菜单卡片，不跑 OCR、不点")
+    return nil
+  end
+  local oy, ox = menu_first_item_ocr(x, y)
+  if not oy then trace("OCR 没认出 Copy/复制 → 本轮一次左键都不点") end
+  return oy, ox
 end
 
 -- 单次尝试。返回正文（失败返回 nil）。多行消息保留原样，不做 trim 之外的改动。
@@ -1406,27 +1474,29 @@ local function copy_once()
   -- 菜单弹不出来 / 已经自己关掉时，任何「盲点一下兜底」都会落在界面别处 ——
   -- 那一轮点出的就是「退出登录」确认框。宁可这一轮失败返回 nil，
   -- ESC 收菜单，交给上层重新右键。
-  -- 顺序是硬的：**先把像素截满 8 拍**（每拍 1s grim + 扫一小块），全落空才许上 OCR。
-  -- 早先每拍都「像素不中就地转 OCR」，而第一拍几乎必然不中（菜单还没画出来），
-  -- 等于每轮都白跑一次 OCR：实测 11.3s，纯像素路径只要 8.4s。
+  -- 顺序：先用像素判据等「卡片画出来了」，再让 OCR 认字定行。
+  -- 像素在这里只当探针 —— 它的坐标**不再拿来点**（原因见 menu_first_item）。
   local cy, cx
   for _ = 1, 8 do
     ffi.C.usleep(150000)
-    cy, cx = menu_first_item_px(x, y)
+    cy, cx = menu_first_item(x, y)
     if cy then break end
-  end
-  if not cy then
-    trace("像素 8 拍都没认出菜单，退一次 OCR")
-    cy, cx = menu_first_item_ocr(x, y)
   end
   if not cy then
     trace("右键菜单第一项没找到，ESC 收菜单，本轮不点左键")
     M.key("ESC")
     return nil
   end
+  -- 邻近校验：菜单就开在右键点旁边，隔着几百像素认出来的「Copy」一定是认到了
+  -- 窗口别处（会话行标题/工具栏）。宁可这轮不复制，也不许把左键打到别的地方。
+  if math.abs(cx - x) > MENU_W or math.abs(cy - y) > MENU_H then
+    trace("菜单项 %d,%d 离右键点 %d,%d 超出 %dx%d，判定认错，不点", cx, cy, x, y, MENU_W, MENU_H)
+    M.key("ESC")
+    return nil
+  end
   trace("菜单 Copy 行 %d,%d", cx, cy)
 
-  M.click(cx, cy)
+  M.click(cx, cy, "menu")
   ffi.C.usleep(300000)
 
   local t = clip_get()
@@ -1632,7 +1702,7 @@ function M.open(name)
   if name == DEFAULT_CHAT then
     local r = win()
     local clickx = r.x + math.floor(G.SB * 0.45)
-    M.click(clickx, r.y + G.ROW1_Y)
+    M.click(clickx, r.y + G.ROW1_Y, "row")
     ffi.C.usleep(500000)
     if header_is(name) then
       trace("open %q：直接点第 1 行 y=%d", name, r.y + G.ROW1_Y)
@@ -1662,7 +1732,7 @@ function M.open(name)
   -- 一扇该会话的独立窗口，把主窗口顶掉（2026-12-10 实测）。
   for i = 1, math.min(#cands, 2) do
     local r = cands[i]
-    M.click(clickx, r.y)
+    M.click(clickx, r.y, "row")
     ffi.C.usleep(500000)
     if header_is(name) then
       trace("open %q：点中「%s」y=%d", name, r.text, r.y)
@@ -1680,7 +1750,7 @@ local function send_here(text)
   if not text or text == "" then die("发消息需要文字") end
 
   local ix, iy = input_pt()
-  M.click(ix, iy)                                   -- 聊天输入框（实测，不是比例算的）
+  M.click(ix, iy, "input")                          -- 聊天输入框（实测，不是比例算的）
   ffi.C.usleep(200000)
   M.clear()                                 -- 否则新字跟残留拼成「你好你好」
   M.type(text)
@@ -1758,7 +1828,7 @@ function M.send_file(name, path)
   end
   local opened = false
   for i, pt in ipairs(cand) do
-    M.click(pt[1], pt[2])
+    M.click(pt[1], pt[2], "bar")
     if wait_dlg(true, i == 1 and 5000 or 2500) then
       if i > 1 then trace("修正：第 %d 个图标才是文件夹（原先点第 2 个没反应）", i) end
       opened = true
@@ -1894,7 +1964,7 @@ elseif sub == "dclick" then
 elseif sub == "click" then
   local x, y = tonumber(argv[2]), tonumber(argv[3])
   if not (x and y) then die("用法: wx.lua click X Y") end
-  print(M.click(x, y) and "click ok" or "click 超时")
+  print(M.click(x, y, "menu") and "click ok" or "click 超时")  -- CLI 手动用的是调试口，全窗放行
 elseif sub == "shot" then
   local out = argv[2] or "/tmp/wx-shot.png"
   if argv[3] then
@@ -1949,7 +2019,7 @@ elseif sub == "probe" then
   local ix, iy = input_pt()
   local fx, fy = tool_file_pt()
   print(string.format("落点  输入框(%d,%d) 文件夹(%d,%d) Send(%d,%d)",
-    ix, iy, fx, fy, r.x + G.SEND_X, r.y + r.h - G.ICON_DY))
+    ix, iy, fx, fy, r.x + r.w - G.SEND_DX, r.y + r.h - G.ICON_DY))
   local ok_in = ix > r.x + G.SB and ix < r.x + r.w
   print(string.format("输入框在聊天区=%s", ok_in and "YES" or "NO（点不到！）"))
   if not ok_in then bad = bad + 1 end
