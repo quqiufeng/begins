@@ -792,25 +792,59 @@ local function geo()
   return g
 end
 
+-- 底栏图标行：**固定坐标常量**，不再每次截图量。
+--
+-- wechat.conf 把微信钉在左半屏（1280x1440），运行期没人拖、没人缩放 —— 用户
+-- 口径原话：「坐标定了之后就是可用的，被 lua 脚本精准调用」。量出来的数和
+-- 常量的确一模一样，但量一次要 grim 抓整窗（画面静止时 sway 不提交新帧，
+-- screencopy 会卡在 poll 里等帧回调），为一个恒定不变的位置付这个代价没道理。
+--
+-- 实测（盒 125 / 窗口 1280x1440 / 微信 4.1，2026-12-10 13:12 列投影切簇）：
+--   行 y=1401..1416 中心 1408 = 窗底 1440 - 32
+--   x: 表情 446 / 收藏 481 / 文件夹 518 / 剪刀 553 / 麦克风 603
+--   右侧 Send 按钮中心 1234，语音圆图标 1187，同一行 y=1408
+-- 文档 docs/wechat.md §4.4 有完整表和换算公式。
+local TB = {
+  w     = 1280,                           -- 量这套数时的窗口宽；对不上就走实测兜底
+  dy    = 32,                             -- 图标行中心距窗口下沿
+  x     = { 446, 481, 518, 553, 603 },    -- 表情/收藏/文件夹/剪刀/麦克风（窗口内 x）
+  sb    = 418,                            -- 侧栏宽（聊天区左沿）
+  send  = 1234,                           -- Send 按钮中心 x（同一行）
+  voice = 1187,                           -- 语音/键盘圆图标
+}
+local TB_FILE = 3                         -- TB.x 里文件夹的下标（发送文件）
+local TB_BAR  = 5                         -- 图标个数（含剪刀的下拉箭头那格算在剪刀里）
+
+-- 窗口还是 wechat.conf 那一格才认常量；被人手动挪过/拉过宽就走实测。
+local function tb_ok(r)
+  return math.abs(r.w - TB.w) <= 8
+end
+
 -- 输入框：底栏图标行往上 8px、聊天区水平中央。输入区很大，几个像素无所谓；
--- 关键是「在聊天区里、不在侧栏」，所以 x 从实测的侧栏线算起。
+-- 关键是「在聊天区里、不在侧栏」。
 local function input_pt()
-  local g, r = geo(), win()
+  local r = win()
+  if tb_ok(r) then
+    return r.x + TB.sb + math.floor((r.w - TB.sb) / 2), r.y + r.h - TB.dy - 8
+  end
+  local g = geo()
   if g and g.toolbar_y then
     return r.x + g.sb + math.floor((g.w - g.sb) / 2), r.y + g.toolbar_y - 8
   end
   return sx(MAP.input[1]), sy(MAP.input[2])
 end
 
--- 文件夹图标：底栏从左数第 3 簇。微信 4.1 实测次序是
+-- 文件夹图标：底栏从左数第 3 个。微信 4.1 实测次序是
 -- 1=表情 2=收藏 3=文件夹 4=剪刀(截图) 5=麦克风 —— 早先注释写「2=文件」，
 -- 照它点第 2 簇点中的是**收藏**（2026-12-10 用户当场指出）。
--- 图标次序随版本变，这里只是首选，点错由 send_file 的候选循环自己纠正。
 -- 早先还按校准表比例算过，1280 窗口里算成 x=251 —— 落在会话列表里，点下去是切会话。
+-- 现在直接给常量：窗口钉死在半屏，位置恒定，一次点击到位。
 local function tool_file_pt()
-  local g, r = geo(), win()
-  if g and g.toolbar_y and g.icons[3] then
-    return r.x + g.icons[3], r.y + g.toolbar_y
+  local r = win()
+  if tb_ok(r) then return r.x + TB.x[TB_FILE], r.y + r.h - TB.dy end
+  local g = geo()
+  if g and g.toolbar_y and g.icons[TB_FILE] then
+    return r.x + g.icons[TB_FILE], r.y + g.toolbar_y
   end
   return sx(MAP.tool_file[1]), sy(MAP.tool_file[2])
 end
@@ -1290,6 +1324,10 @@ end
 -- 未掉、会话列表没滚动，2560x1440 全屏 grim + 盒上 wx-ocr.lua）：
 --   行 1「文件传输助手」 框 y=88  h=51 → 中心 113
 --   行 2「出国冲浪群 5D」框 y=140 h=67 → 中心 173      行距 ≈ 60
+-- 补（2026-12-10 13:00，1280x1440 单窗口 grim 逐像素扫）：上面 y/h 是 **OCR 认出的文字框**，
+-- 不是行矩形。行矩形（整绿高亮带）实测 y=81..145 高 65、x=62..415，中心同样是 113；
+-- 搜索框 y=44..69 中心 (220,56)，搜索框底 69 → 行顶 81 是固定 12px。行→行距 65。
+-- 详细表格见 docs/wechat.md §3（含三列宽度 60 / 357 / 862、第二列最小 160）。
 -- 带子只圈行 1：中心 113 ± ROW_HALF(26) = 87..139，落在行 1 自己的 88..139 里，
 -- 一个像素都不进行 2（140 起）。
 -- 为什么必须只圈一行：下面认名字用的是 name_hit，但「框中心 → 点击 y」用的是**整带
@@ -1484,15 +1522,26 @@ function M.send_file(name, path)
   -- 先点实测的文件夹簇（第 3 个）；没起来就把其余图标挨个试一遍（搜索跳过收藏）——
   -- 图标次序随微信版本变，与其断言「第 2 簇一定是文件夹」，不如点错了自己纠正。
   -- 只在「对话框没起来」时才会往下试，正常路径仍是一次点击。
-  local g = geo()
-  -- tool_file_pt() 返回两个值（x, y），直接塞进 { } 会变成 {x, y} 两个元素，
-  -- 后面 pt[1] 就是「attempt to index local 'pt' (a number value)」。必须包一层。
-  local fx, fy = tool_file_pt()
-  local cand = { { fx, fy } }
-  if g and g.toolbar_y then
-    local r = win()
-    for i, cx in ipairs(g.icons) do
-      if i ~= 2 and i ~= 3 then cand[#cand + 1] = { r.x + cx, r.y + g.toolbar_y } end
+  -- 候选表优先用常量（窗口固定，位置恒定）：第 1 个就是文件夹本身，后面几个是
+  -- 「微信换了图标次序」时的自纠错位。窗口被拉过（tb_ok 假）才退回实测几何。
+  local r0 = win()
+  local cand = {}
+  do
+    local fx, fy = tool_file_pt()
+    cand[1] = { fx, fy }
+    if tb_ok(r0) then
+      for i = 1, TB_BAR do
+        if i ~= TB_FILE and i ~= 2 then            -- 跳过收藏（2），第 3 个已排第 1
+          cand[#cand + 1] = { r0.x + TB.x[i], r0.y + r0.h - TB.dy }
+        end
+      end
+    else
+      local g = geo()
+      if g and g.toolbar_y then
+        for i, cx in ipairs(g.icons) do
+          if i ~= 2 and i ~= TB_FILE then cand[#cand + 1] = { r0.x + cx, r0.y + g.toolbar_y } end
+        end
+      end
     end
   end
   local opened = false
