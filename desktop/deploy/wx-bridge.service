@@ -8,7 +8,7 @@ Wants=wx-detect.service
 Type=simple
 # root 跑：写 /proc/<fbterm>/fd/<ptmx> 要权限（桌面 lite 由 desktop.service 以 root 起）。
 # wx.lua 内部自己切到 /run/user/1000 的 wayland socket，root 进得去。
-Environment="WX_CHAT=File Transfer"
+Environment="WX_CHAT=文件传输助手"
 Environment=WX_EVENTS=/home/box/.cache/wx-newmsg.jsonl
 Environment=HOME=/root
 # luajit 在 /usr/local/bin，systemd 默认 PATH 不含它 -> 必须绝对路径
