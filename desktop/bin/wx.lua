@@ -35,7 +35,7 @@
 --
 -- 示例：给「文件传输助手」发消息
 --
---   luajit /opt/wechat/bin/wx.lua send "文件传输助手" "hello hello"
+--   luajit /opt/desktop/bin/wx.lua send "文件传输助手" "hello hello"
 --
 --   一条命令做完这些事：点会话列表第一行（目标必须置顶，或已经是当前会话）
 --   -> 点输入框 -> 清空 -> 打字 -> 点 Send -> 确认库被写。
@@ -611,9 +611,11 @@ local function ocr()
   local src = debug.getinfo(1, "S").source
   if src:sub(1, 1) == "@" then src = src:sub(2) end
   local dir = src:match("^(.*)/[^/]*$") or "."
-  -- 盒上 wx.lua 部署在 /opt/wechat/bin，而 wx-ocr.lua 一直只在 /opt/desktop/bin。
-  -- 只认同目录 → OCR 恒不可用（header_is 判不出会话、首行也点不成）。
-  -- 同目录优先，再退到 desktop 那份（模型是全路径 /opt/desktop/models，搬哪都能用）。
+  -- 现在 wx.lua 与 wx-ocr.lua 同在 /opt/desktop/bin（2026-12-10 之前 wx.lua
+  -- 还部署在 /opt/wechat/bin，那时只认同目录 → OCR 恒不可用，header_is 判不出
+  -- 会话、首行也点不成）。保留同目录优先 + 退到 desktop 那份的双兜底：
+  -- 把这一整个目录搬到别处跑（如从仓库直接跑）时 OCR 仍然可用，
+  -- 模型是全路径 /opt/desktop/models，与脚本位置无关。
   local ok, m = pcall(dofile, dir .. "/wx-ocr.lua")
   if not ok then ok, m = pcall(dofile, "/opt/desktop/bin/wx-ocr.lua") end
   OCR_MOD = (ok and type(m) == "table" and m.available()) and m or false

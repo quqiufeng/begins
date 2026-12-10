@@ -2,7 +2,7 @@
 -- wx-bridge.lua —— 微信新消息 → 桌面「lite」app（VT1 上的 TUI）
 --
 -- 三段结构（缺一段就断链）：
---   1. /opt/wechat/bin/wx-detect.lua 已经在写 /home/box/.cache/wx-newmsg.jsonl
+--   1. /opt/desktop/bin/wx-detect.lua 已经在写 /home/box/.cache/wx-newmsg.jsonl
 --      （只记 n 和 WAL 文件名，不带正文）。
 --   2. 本脚本：发现 n 变大 → wx.lua copy 取正文（必须先 open 进会话，
 --      否则 copy 拿到的是用户当前所在会话的最末一条）。

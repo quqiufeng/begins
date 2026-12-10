@@ -12,7 +12,7 @@ Environment="WX_CHAT=File Transfer"
 Environment=WX_EVENTS=/home/box/.cache/wx-newmsg.jsonl
 Environment=HOME=/root
 # luajit 在 /usr/local/bin，systemd 默认 PATH 不含它 -> 必须绝对路径
-ExecStart=/usr/local/bin/luajit /opt/wechat/bin/wx-bridge.lua
+ExecStart=/usr/local/bin/luajit /opt/desktop/bin/wx-bridge.lua
 Restart=always
 RestartSec=5
 StandardOutput=journal
