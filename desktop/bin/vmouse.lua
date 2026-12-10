@@ -173,6 +173,15 @@ function V.device(opts)
     for _, code in ipairs({ V.KC_LEFTCTRL, V.KC_LEFTSHIFT, V.KC_LEFTALT, 15, 1, 14, 111 }) do
       if not seen[code] then seen[code] = true C.ioctl(fd, UI_SET_KEYBIT, code) end
     end
+    -- 方向键/编辑键也必须开位：uinput 里设备没声明过的 keybit，内核**静默丢弃**，
+    -- 上层连 exec 都还报 ok，比报错难查十倍。
+    -- 2026-12-10 16:1x 实测：右键菜单打开后 UP×9 / DOWN×2，三次截图逐字节相同；
+    -- 同一条通道的 ESC(1)/TAB(15)/BACKSPACE(14)/字母全部生效 —— 检查发现
+    -- NAMED_KEY 里明明有 UP=103，但这个设备从没 UI_SET_KEYBIT 过 103。
+    -- 不再一个个挑，键盘键码 1..127 整段开。
+    for code = 1, 127 do
+      if not seen[code] then seen[code] = true C.ioctl(fd, UI_SET_KEYBIT, code) end
+    end
   end
   if want_button then
     C.ioctl(fd, UI_SET_KEYBIT, V.BTN_LEFT)

@@ -529,3 +529,465 @@ ssh root@192.168.1.125 'cd /opt/desktop/bin && luajit wx.lua copy 文件传输�
 - 不用先 `open`：`copy_last()` 自己判标题栏，已经在会话里就只做一次标题 OCR，不会重点行重载；
 - 失败返回 `nil`、退出码非 0，**不会**返回脏内容；剪贴板被哨兵污染时宁可报错；
 - 首次调用会打一行 `[ocr] dict 6623 chars, 6625 classes`（det+rec 模型加载），不是错误。
+
+## 6. 「退出登录」到底在哪（2026-12-10 16:54–16:56 逐帧实测）
+
+`journalctl -u vmoused` 的九条 `do click/key` 与九张截图一一对应，链如下（屏 2560x1440）：
+
+| # | 指令 | 结果 |
+|---|---|---|
+| 1 | `click 30 1404` | 左栏左下 ☰ 开出菜单 |
+| 2 | `click 100 1391` | 菜单最底项「设置」→ 设置窗 |
+| 3 | `key ESC` | 关设置 |
+| 4 | `click 31 56` | 左栏顶部头像 → 个人名片（**只有「发消息」**） |
+| 5 | `key ESC` | 关名片 |
+| 6 | `click 30 1404` | ☰ 再开 |
+| 7 | `click 100 1391` | 设置再开 |
+| 8 | `click 670 550` | 设置左栏「账号与存储」→ 账号行右侧「退出登录」按钮 → 确认框 |
+| 9 | `click 370 755` | 确认框「确定」→ **真的退出，登录页（扫码/切换账号/仅传输文件）** |
+
+结论与两个被推翻的旧说法：
+
+- **☰ 菜单里没有退出登录**。五项固定为 聊天文件 / 聊天记录管理 / 锁定 / 意见反馈 / 设置。
+  旧说法「☰ 最下面是退出登录」**是错的**。
+- **个人名片里也没有**，只有「发消息」。
+- 真入口：`设置 → 账号与存储 → 账号行右侧「退出登录」`，按钮中心约 **(670,550)**。
+- 确认框两个按钮（实测像素边界）：**「确定」x311–422 中心 (366,755)**；
+  **「取消」x431–542 中心 (486,755)**。点 (487,761) 是**取消**，不是退出——
+  这是之前「明明点了却没退」的真正原因。
+- 退出登录**不等于进程结束**：`wechat` 13156 仍活着，`swaymsg exit` 没触发，
+  所以屏幕不会黑、sway 会话还在。
+
+# 7. 登录：`luajit -e` 动态调用 `wx-login.lua`
+
+掉登录之后不用敲一堆参数，也不用 `cd` 到脚本目录：**用 `luajit -e` 现造一个 `arg` 表，
+再 `dofile` 把状态机整份跑起来**。一条命令，盒上直接执行。
+
+## 7.1 两条命令
+
+```bash
+# ① 只看状态，不动屏幕（问「现在是什么界面」）
+ssh root@192.168.1.125 'luajit -e '"'"'arg={[0]="/opt/desktop/bin/wx-login.lua","--state"}; dofile("/opt/desktop/bin/wx-login.lua")'"'"''
+
+# ② 真登（认 LOGIN 就点绿按钮，然后盯到 MAIN，最长 240s）
+ssh root@192.168.1.125 'nohup luajit -e '"'"'arg={[0]="/opt/desktop/bin/wx-login.lua"}; dofile("/opt/desktop/bin/wx-login.lua")'"'"' > /tmp/login-run.log 2>&1 & sleep 12; tail -8 /tmp/login-run.log'
+```
+
+本机写起来省事就用双引号包外层、Lua 里用单引号，效果一样：
+
+```bash
+luajit -e 'arg={[0]="/opt/desktop/bin/wx-login.lua","--state"}; dofile("/opt/desktop/bin/wx-login.lua")'
+```
+
+**`arg[0]` 必须写成脚本全路径**。`wx-login.lua:148` 是
+`local SCRIPT = (arg and arg[0] or "wx-login.lua"):match("^(.*)/") or "/opt/desktop/bin"`——
+它靠 `arg[0]` 的目录去 `loadfile` 同目录下的兄弟脚本；只给 `arg={}` 或给裸名字，
+`SCRIPT` 会落到 cwd，`/root` 下必然 loadfile 失败。
+
+## 7.2 实测时间线（2026-12-10 17:09，屏 2560x1440）
+
+`--state` 先认：
+
+```json
+{"event":"state","state":"LOGIN",
+ "feat":{"white":0.9915,"green":0.00358,"c_black":0.0094,"green_n":206,
+         "btn":{"x":639,"y":825,"w":167,"h":35,"fill":0.98,"x0":556,"x1":722,"y0":808,"y1":842}}}
+```
+
+绿按钮（「登录」）实测 **中心 (639,825)、167x35、填充率 0.98**——`find_green_btn` 在**原图**上找，
+坐标就是屏幕坐标，不经任何裁框缩放。然后跑真登，全程 26 秒：
+
+| 时刻 | 事件 |
+|---|---|
+| 17:09:16 | `state=LOGIN`，`--state` 报「可一键登录（未执行）」，code 0 |
+| 17:09:21 | 自动 `click 639 825`（attempt 1） |
+| 17:09:25 | `WAIT`（white 0.9982，绿消失——按钮按下去了） |
+| 17:09:38 | `QR`（过渡帧，dark 0.501，**不是真二维码**，别去扫） |
+| 17:09:42 | `MAIN` → `{"ok":true,"code":0,"msg":"已进入主界面"}` |
+
+**这批机器是「点头像 / 绿按钮」一键登录，不是扫码**。中间那个 `QR` 只是一帧过渡，
+状态机自己走过去了；看到 `QR` 就急着找人扫码是误判。
+
+## 7.3 退出码与状态
+
+`wx-login.lua:1503`：`MAIN=0  QR=2  WAIT=3`，其余 4（超时未定态）。
+
+| state | 含义 | 该做什么 |
+|---|---|---|
+| `LOGIN` | 头像 + 绿按钮，可一键登 | 跑不带 `--state` 的那条 |
+| `WAIT` | 点了按钮，等手机/服务端 | 等，别重复点 |
+| `QR` | 要么真二维码、要么过渡帧 | 看 `c_black`：>0.15 才是真码 |
+| `MAIN` | 主界面 | 完事，可 `open`/`copy` |
+
+判据全在颜色统计里，不用 OCR：`green>0.0025 判 LOGIN`、`white>0.95 判 MAIN`、
+`中心黑占比>0.15 判 QR`（见脚本头注释的实测表）。
+
+## 7.4 两个坑
+
+- **别用 `ssh ... grim` 当验证手段**。同一台盒子上同一条
+  `grim -g "92,16 307x760"` 连跑三次是 **781 / 1476 / 781 ms**，
+  而 `wx.lua` 的 `GRAB_TIMEOUT=2`——抖动一次就被自己的 `timeout 2` 砍掉，
+  看起来像「抓图失败 / 掉登录」。**看图一律走 box 插件的 `shot`（DRM plane）**，
+  一次一张，2560x1440 直接可读。
+- **登录窗只有 280x380**（主界面对比：左半屏 1280x1440）。`main_ok()` 就是靠这个挡的
+  （<400x500 一律判「不在主界面」）。所以登录途中跑 `open` 会 `die`，
+  那不是掉登录，是状态机还没进 MAIN。
+
+# 8. 看微信在哪一屏：`box` 插件截图
+
+**问「微信现在是什么状态」一律用 `box` 插件的 `shot`，不要 `ssh ... grim`。**
+
+## 8.1 用法
+
+```
+box action=shot out=/tmp/box-wxstate.png      # 拉回本机再 read
+```
+
+一条就完：走 DRM plane 抓整块输出，**一次一张**，默认缩到 1100 宽再交给 `read`
+（2560x1440 → 1100x619）。`width=0` 保留盒子原图 2560x1440，只在要看小字时用
+（`read` 看图按像素面积计 token，原图一张 ≈ 十几张缩图）。
+
+## 8.2 为什么不 `ssh grim`
+
+同一台盒子、同一条 `grim -g "92,16 307x760"` 连跑三次，实测：
+
+| # | 结果 |
+|---|---|
+| 1 | rc=0 **781ms** |
+| 2 | rc=0 **1476ms** |
+| 3 | rc=0 **781ms** |
+
+`wx.lua` 的 `GRAB_TIMEOUT=2`。1476ms 已经吃掉 74% 的预算，再抖一次就被自己的
+`timeout 2` 砍掉 → 报「抓图失败」，看起来像掉登录，其实是抓图超时。
+**抓图给程序用可以（`wx.lua` 内部自己会重试），看图给人看一律 box 插件。**
+
+## 8.3 各状态的画面与体积（同一块屏，实测）
+
+| 状态 | 画面 | 1100 宽缩图体积 |
+|---|---|---|
+| `LOGIN` | 左半屏 280x380 小窗（登录 / 切换账号 / 仅传输文件），其余全白 | **~56KB** |
+| `MAIN` | 左侧会话列表铺满 1280 高，中间聊天区**空白带微信 logo** | **~100KB** |
+
+体积本身就能粗判：**五六万字节 = 还停在登录页；十万上下 = 主界面**。
+主界面那张能直接数出「文件传输助手」在第 1 行（y 81–145 那一片，见 §3.3），
+登录页那张连会话列都没有。
+
+## 8.4 状态图和颜色判据怎么对
+
+`box shot` 是给人看的；程序判态走 `wx-login.lua --state` 的颜色统计（§7.3）。
+两边结论一致才算数：
+
+```bash
+# 程序说
+luajit -e 'arg={[0]="/opt/desktop/bin/wx-login.lua","--state"}; dofile("/opt/desktop/bin/wx-login.lua")'
+# → {"state":"MAIN", ...}
+```
+
+再 `box shot` 看一眼图确认。**别只信颜色统计**：过渡帧会短暂报 `QR`（dark 0.501），
+但图上根本没有二维码——那是主界面正在加载。
+
+# 9. `luajit -e` 打开会话：可变参数喂 `loadfile`
+
+`wx.lua` 和 `wx-login.lua` 取参数的方式**不一样**，用错就白跑：
+
+| 脚本 | 取参数 | `luajit -e` 怎么喂 |
+|---|---|---|
+| `wx-login.lua` | `arg[0]` / `argv` 表 | 造 `arg={[0]="…/wx-login.lua",…}` 再 `dofile`（§7） |
+| `wx.lua` | **`local argv = { ... }`**（`:1828`） | 不用 `arg`，`loadfile` 后把参数当可变参数传 |
+
+`wx.lua` 一次都不碰 `arg`/`arg[0]`：它把 chunk 自身的 `...` 收成表。所以正确写法是：
+
+```bash
+# 打开文件传输助手（= luajit wx.lua open 文件传输助手）
+ssh root@192.168.1.125 'luajit -e '"'"'assert(loadfile("/opt/desktop/bin/wx.lua"))("open","文件传输助手")'"'"''
+```
+
+括号里第一个值就是 `argv[1]`（子命令），之后依次是 `argv[2]`、`argv[3]`……
+
+```bash
+… loadfile("…/wx.lua"))("copy","文件传输助手")            # 取正文    → §5.5
+… loadfile("…/wx.lua"))("file","文件传输助手","/tmp/a.png")  # 发文件    → §4
+… loadfile("…/wx.lua"))("say","文件传输助手","你好")        # 发文字
+… loadfile("…/wx.lua"))("probe")                         # 量几何
+```
+
+`assert(loadfile(...))` 里的 `assert` 别省：路径错时它当场报文件名和原因，
+不加就得到一句 `attempt to call a nil value`，看不出是路径问题。
+
+## 9.1 实测：同一会话 `open` 两次，两种结果都正常
+
+2026-12-10 17:12，屏 2560x1440、微信在左半屏 1280x1440，同一条命令连跑两次：
+
+| 次 | 输出 |
+|---|---|
+| 1 | `open 未确认（标题未变）` |
+| 2 | `open ok` |
+
+**这不是坏了，是 `open` 的重绘竞态**。`M.open` 点完第 1 行只等 **500ms**
+（`ffi.C.usleep(500000)`）就做 `header_is()`；撞上右侧面板重绘，读到的还是旧标题，
+第 1 条路就判失败。接着它按设计走保底：
+
+1. 第 1 行直点（文件传输助手置顶，行位固定 y=113，§3.3）→ `header_is` 不过；
+2. 退到 `list_rows()` OCR 认名，命中再点一次 → 这次 `header_is` 通过 → `open ok`。
+
+所以**一次 `open 未确认` 不等于没进去**，也不该立刻重试点击（重复点同一行会被当成双击，
+弹出独立窗口顶掉主窗口）。要么再跑一次命令，要么直接 `box shot` 看图确认。
+
+## 9.2 验收：看图，不看返回值
+
+`open ok` 只证明标题对了。真正要确认「聊天框真的开了」还是 `box` 插件（§8）：
+
+```
+box action=shot out=/tmp/box-open-tb.png
+```
+
+开成功的那张：左栏「文件传输助手」整行**高亮成绿色**（y 81–145），右侧标题栏写
+「文件传输助手」，聊天区铺满历史气泡；图体积 **~159KB**，明显大于主界面空窗的 ~100KB（§8.3）。
+没开的那个空窗：右侧只有居中微信 logo，体积 ~100KB —— 两张一对比，判得比返回码准。
+
+# 10. 动态定位最末一条消息 + 右键弹菜单（不点菜单）
+
+**目标**：不写死坐标，现场算出「最后一条消息」的落点，右键弹菜单，**然后停手**。
+
+## 10.1 难点：`last_bubble` 不在 `M` 上
+
+`last_bubble()` 是 `copy_once` 的 **upvalue**，`wx.lua` 只导出了
+`M.copy_last` / `M.right` / `M.geo` 这些（`:1823` 一带）。所以 `M.last_bubble` 是 `nil`，
+直接调会挂在 `attempt to call a nil value`。
+
+两条走法：
+
+| 走法 | 说明 |
+|---|---|
+| **upvalue 反射（本节用这条）** | `debug.getupvalue` 沿 `M.copy_last → copy_once → last_bubble` 递归三层取出来 |
+| 拆私有出口 | 在 `wx.lua` 加一个 `M.bubble = last_bubble`。干净，但要改库（本轮不动代码，只出方法） |
+
+upvalue 反射的好处：**零改动**，当前部署的 `wx.lua` 直接能用，坐标永远是现场量的。
+
+## 10.2 命令（可直接复制）
+
+```bash
+ssh root@192.168.1.125 "luajit -e 'local M=assert(loadfile([[/opt/desktop/bin/wx.lua]]))([[map]])
+local function find(f,name,d)
+  for i=1,60 do local n,v=debug.getupvalue(f,i) if not n then break end if n==name then return v end end
+  if d>0 then
+    for i=1,60 do
+      local n,v=debug.getupvalue(f,i) if not n then break end
+      if type(v)==[[function]] then local r=find(v,name,d-1) if r then return r end end
+    end
+  end
+end
+local lb=find(M.copy_last,[[last_bubble]],3)
+assert(lb,[[找不到 last_bubble]])
+local x,y=lb()
+print(string.format([[bubble %s,%s]],tostring(x),tostring(y)))
+if x then print(M.right(x,y) and [[right ok]] or [[right 被闸门挡]]) end'"
+```
+
+三点写法上的坑：
+
+- `loadfile` 后要传 `("map")`：`wx.lua` 取的是 `local argv = {...}`（`:1828`），
+  传 `"map"` 让它走 `map` 分支只打坐标表、**不触发任何点击**，然后 `M` 就拿到了。
+- `find` 的 `for i=1,60` 用 `if not n then break end` 收尾 —— `debug.getupvalue`
+  越界返回 `nil`，靠它停。
+- 嵌在 `ssh "…"` 里的 Lua 字符串用 `[[…]]`，别用单引号（外层已经被 `"` 包了）。
+
+## 10.3 实测输出（2026-12-10 17:0x，屏 2560x1440）
+
+```
+bubble 1186,1269
+right ok
+```
+
+- `bubble 1186,1269` = 最末一条「讲讲今天能聊的」气泡中心，**现场算的**（`last_bubble`
+  三级：头像列 → 绿/白气泡段 → 底部 200px OCR），不是常量。
+- `right ok` = `M.right` 通过了 `click_in_range(…,"chat")` 的聊天列闸门。
+
+**落点自检**（`last_bubble` 出口统一做一次，别绕过）：
+
+```
+xmin = r.x + G.SB + 8      -- 右列起（SB=61 → 窗口内 x=69）
+xmax = r.x + r.w - 4
+ymin = c[2]                -- 聊天区顶（标题栏下）
+ymax = c[2] + c[4] - 8     -- 输入框上边框之上
+```
+
+掉出这个矩形就 `return nil`，**一次都不点**。这条闸是拿血换的：落点一旦偏进左栏底部，
+右键开出的是 ☰ → 设置 → 账号与存储 → **退出登录** 那条链（2026-12-10 16:5x 实测）。
+
+## 10.4 菜单弹出来后：停手，并证明它真停住了
+
+弹完**不要再补任何一次左键**。验证「菜单还在、没被自己碰掉」用 `box shot` 连拍两次：
+
+```bash
+box action=shot out=/tmp/box-wxmenu.png
+box action=shot out=/tmp/box-wxmenu2.png
+```
+
+两张**字节数完全相同**（实测 160669 = 160669）就是同一帧、画面没动，菜单稳稳挂着。
+差一字节就说明中间有东西在动（动画/重绘/被点掉了），得重看。
+
+菜单实测位置：左上约 (1170,1084)。**完整项序 10 项**（2026-12-10 17:15 放大裁剪图逐字读的）：
+
+```
+1 复制   2 放大阅读   3 翻译   4 搜一搜
+────────────── 分隔线 ──────────────
+5 转发…  6 收藏   7 多选   8 提醒   9 引用   10 删除
+```
+
+> **两次勘误，都是「缩小图上看字」害的**：
+> 1. 最初写成 9 项，**漏了第 5 项「转发…」**（该行最淡，扫一眼跨过去了）。
+> 2. 补成 10 项后仍错两处：第 4 项**「搜一搜」误作「转存」**、第 8 项**「提醒」误作「回复」**。
+>
+> 两条教训：**菜单项必须 2560 原图 + 放大裁剪逐字读**（1100 缩略图只够判「有没有菜单」，
+> 不够认字）；写完要拿**高亮所在项**反查一遍——3× UP 落点的像素在 y 1305–1337，
+> 对应项必须是第 8 项，名字对不上就是自己抄错了。
+
+**菜单开在聊天列右缘，一部分会被窗口边界裁掉**（`menu_first_item` 的高亮条实测只有
+152px 宽而不是整条，就是这原因，见 §5.3）。
+
+## 10.5 方向键：动态连按（3× UP 实测）
+
+菜单出来后要往下选，只用方向键，**不动鼠标**（鼠标一动菜单可能被收掉）。
+`M.key` 直接就是这条路，同样动态、不用坐标：
+
+```bash
+ssh root@192.168.1.125 "luajit -e 'local ffi=require([[ffi]]) ffi.cdef[[int usleep(unsigned int);]]
+local M=assert(loadfile([[/opt/desktop/bin/wx.lua]]))([[map]])
+for i=1,3 do
+  local ok=M.key([[UP]])
+  print(string.format([[UP #%d %s]],i,ok and [[ok]] or [[fail]]))
+  ffi.C.usleep(250000)
+end'"
+```
+
+- `M.key(name)` = `vm("key "..name:upper())`，走 `vmoused` 的 `key` 原语，`UP`/`DOWN`/`ENTER`/`ESC` 都认。
+- 每下之间 **usleep 250ms**：太快会两下合并成一下（菜单的 key repeat 不做去重）。
+- 输出实测：`UP #1 ok` / `UP #2 ok` / `UP #3 ok`。
+
+### 关键结论：菜单打开时**没有选中项**，第一下 UP 落到最末项
+
+用像素扫菜单区（`g>150 且 r<80` 判绿高亮行，**扫 2560 原图** x 1180–1360）对比：
+
+| 截图 | 高亮段（原图 y） | 说明 |
+|---|---|---|
+| 刚弹菜单 | **无** | 弹出时**一项都没选中**，光标不在任何项上 |
+| 连拍第二张 | 无 | 菜单静止（160669 = 160669 字节） |
+| 3× UP 之后 | **1305–1337** | 高亮在**第 8 项「提醒」** |
+| 再 7× UP（累计 10）之后 | **1071–1102** | 高亮在**第 1 项「复制」** |
+
+**这一组是「反向验算」，比单看一项硬**：
+3× UP → 第 8 项；从第 8 项再 7 下 UP → 本该落到第 1 项。
+实测**正好**落到「复制」，说明①菜单就是 10 项、②「提醒」确实排第 8、③`UP` 逐项走不跳格、
+④中间没有因为按键太快被吞（10 下全按到了）。项序和项名从此**由两次独立落点互证**，
+不再是「看图上像什么字」。
+
+所以：
+
+- **`UP` 是「从最末项往上数」，不是「从首项往上」** — 第 1 下直接跳到第 10 项「删除」，
+  第 2 下「引用」(9)，第 3 下「提醒」(8)。想选第 1 项「复制」共需 **9 下 UP**（从无选中算起 10 下）。
+- **`DOWN` 才是从「复制」往下数**，要选前几项（复制/放大阅读/翻译）走 DOWN 更省事、更不容易数错。
+- 数错了别试 ESC —— ESC 直接收菜单，得整条重来（右键位置没问题，重弹一次即可）。
+
+验收同样看像素，不看返回码：`M.key` 恒返回 `ok`（它只证明按键发出去了，**不证明高亮动了**）。
+
+
+## 10.6 端到端一条命令：打开会话 → 动态定位 → 右键 → UP×10 → ENTER → 取正文
+
+§10.2 只走到「右键停手」，§10.5 只验证了高亮停在哪一项。下面这条是**串起来的成品**，
+**一行坐标都不写死**，全部现场算；最后拿剪贴板比对**哨兵**做验收，不看返回码。
+
+实测（2026-12-10 17:2x，125 / 2560x1440 / 文件传输助手）：
+
+```bash
+ssh root@192.168.1.125 'bash -s' <<'OUTER'
+luajit -e '
+local M = assert(loadfile([[/opt/desktop/bin/wx.lua]]))([[map]])
+local ENV = [[XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1]]
+local function find(f,name,d)
+  for i=1,60 do local n,v=debug.getupvalue(f,i) if not n then break end if n==name then return v end end
+  if d>0 then
+    for i=1,60 do
+      local n,v=debug.getupvalue(f,i) if not n then break end
+      if type(v)==[[function]] then local r=find(v,name,d-1) if r then return r end end
+    end
+  end
+end
+local ffi=require([[ffi]]) pcall(function() ffi.cdef[[int usleep(unsigned int);]] end)
+local function sleep(s) ffi.C.usleep(math.floor(s*1000000)) end
+local function sh(c) local p=io.popen(c) local s=p:read([[a]]) p:close() return s end
+local function say(f,...) io.stderr:write(string.format(f,...).."\n") end
+
+local NAME = [[文件传输助手]]
+say([[== 1) 打开会话]])
+assert(M.open(NAME), [[open 失败]]) sleep(0.6)
+
+say([[== 2) 动态定位最末一条消息]])
+local lb = find(M.copy_last, [[last_bubble]], 3)
+assert(lb, [[找不到 last_bubble]])
+local x,y = lb()
+if not x then error([[聊天区没找到气泡]]) end
+say([[   bubble %d,%d]], x, y)
+
+local SENT = [[WX-SENTINEL-]]..os.time()
+sh(ENV..[[ timeout 5 wl-copy -n ']]..SENT..[[' >/dev/null 2>&1]]) sleep(0.4)
+say([[   剪贴板哨兵 = ]]..tostring(sh(ENV..[[ timeout 3 wl-paste -n 2>/dev/null]])))
+
+say([[== 3) 右键弹菜单]])
+assert(M.right(x,y), [[右键被闸门挡]]) sleep(0.5)
+
+say([[== 4) 键盘 UP x10]])
+for i=1,10 do assert(M.key([[UP]])) sleep(0.27) end
+
+say([[== 5) ENTER 取出「复制」]])
+assert(M.key([[ENTER]])) sleep(1.2)
+
+local got = sh(ENV..[[ timeout 3 wl-paste -n 2>/dev/null]])
+say([[== 6) 结果]])
+if not got or got==[[]] then error([[剪贴板空]]) end
+if got==SENT then error([[剪贴板还是哨兵，复制没生效]]) end
+print(got)
+'
+OUTER
+```
+
+实跑输出（stderr 是进度，stdout 只有正文）：
+
+```
+== 1) 打开会话
+== 2) 动态定位最末一条消息
+   bubble 1186,1269
+   剪贴板哨兵 = WX-SENTINEL-1796894688
+== 3) 右键弹菜单
+== 4) 键盘 UP x10
+== 5) ENTER 取出「复制」
+== 6) 结果
+请问今天星期几?
+```
+
+### 每一步在干什么（全部动态，无写死坐标）
+
+| 步骤 | 做法 | 为什么必须这样 |
+|---|---|---|
+| 先 `("map")` | `loadfile(...)("map")` 只打坐标表、**不点击**，然后才拿到 `M` | 直接 `loadfile(...)()` 会走 CLI 报 `用法:` |
+| 取 `last_bubble` | upvalue 反射 `find(M.copy_last,"last_bubble",3)`，沿 `copy_last → copy_once → last_bubble` 三层 | `M.last_bubble` 是 `nil`；反射**零改库** |
+| 气泡落点 | `lb()` 现场算（头像列 → 绿/白气泡段 → 底部 200px OCR）+ 聊天列闸门 | 屏幕/窗口一变就重算，不用改常量 |
+| 哨兵 | 右键**前**写 `WX-SENTINEL-<epoch>`，ENTER **后**比对 | 返回码只能证明「键发出去了」；**只有剪贴板变了**才算复制真成功 |
+| `UP` 间隔 | 每下 `usleep 270ms` | 太快会被 key repeat 合并，10 下变 9 下 |
+| `wl-*` | 一律 `XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1` + `timeout` | 微信是 box 用户跑在 sway 里；root 的剪贴板是另一个 |
+
+### 为什么要 10 下 UP 才是「复制」
+
+菜单弹出时**无选中项**（§10.5 表），`UP` 从**最末项往上数**：
+
+```
+无选中 --UP#1--> 10 删除 --UP#2--> 9 引用 --UP#3--> 8 提醒
+        --UP#4--> 7 多选 --UP#5--> 6 收藏 --UP#6--> 5 转发…
+        --UP#7--> 4 搜一搜 --UP#8--> 3 翻译 --UP#9--> 2 放大阅读
+        --UP#10-> 1 复制
+```
+
+两次独立落点互证：3 下 → y 1305–1337（第 8 项「提醒」）；再 7 下 → y 1071–1102（第 1 项「复制」）。
+**想选复制就是 10 下 UP，不是 9 下**——从「无选中」跳第一下就已经停在最末项了。
+
+**要选前几项（复制/放大阅读/翻译）走 `DOWN` 更稳**：`DOWN` 是从「复制」往下数，1 下就够。
