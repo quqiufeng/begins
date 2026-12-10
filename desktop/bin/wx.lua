@@ -746,6 +746,18 @@ end
 -- 恒失败、图片永远发不出去。所以：量不全不算数，等它重绘完再量。
 local function geo()
   if GEO then return GEO end
+  -- §3/§4.4 固定锚点先行：窗口被 wechat.conf 钉在左半屏（1280x1440），用户不拖
+  -- 不缩放，侧栏线 418、图标行中心 = 窗底-32、图标 x 全固定 → **不截图、不 OCR**。
+  -- 只有窗口不是那份钉死的尺寸（tb_ok 假）才退回下面逐像素实测。
+  do
+    local r = win()
+    if r and math.abs(r.w - PANE_W) <= 8 then
+      GEO = { w = r.w, h = r.h, sb = G.SB,
+              toolbar_y = r.h - G.ICON_DY, icons = G.ICON_X }
+      trace("几何：用固定锚点 侧栏 %d 图标行 y=%d", G.SB, r.h - G.ICON_DY)
+      return GEO
+    end
+  end
   local sb, ty, icons, w, h
   -- 候选窗逐个试：同一进程可能有两扇 toplevel（空壳 + 真界面），只有真界面
   -- 量得出侧栏线和底栏图标。**哪扇量得出来就用哪扇**，别信 sway 报的先后。
@@ -1023,6 +1035,102 @@ local function last_bubble_px()
   return X + math.floor(midx / nrow), Y + math.floor((top + bottom) / 2)
 end
 
+-- 最末一条消息的落点：认头像列，不认文字。
+-- 微信聊天区最右侧 64px 只有头像：自己发的气泡右沿固定在「窗右-73」（1280 宽窗上
+-- 实测 1207），头像右贴窗沿、x 1221..1279 宽 59，两者不重叠；聊天背景是 249 中性
+-- 灰、气泡是绿/白，头像是有内容的彩图 —— 所以「非中性灰」这一条就够分开。
+-- §5.1 实测（1280x1440）：头像段 y 1252..1286 高 35、气泡段 y 1252..1286 高 35，
+-- 上下沿逐像素相同；头像左沿 1221，往左 100px = 1121，正落在气泡 987..1207 中间。
+-- 所以：从下往上第一个「高 25..45 行的非灰底段」就是最后一条消息的头像。
+-- 为什么不用 OCR 认头像：头像里没有字，100x1230 的纯头像列 OCR 返回 0 个框（实测）。
+local AV_W      = 64    -- 头像列宽（气泡右沿在窗右-73，取 64 截不到气泡）
+local AV_HMIN   = 25    -- 头像高度下限（35 是常态，缩略图/圆角会差一两像素）
+local AV_HMAX   = 45    -- 上限：再高说明两段被并成一段了
+local AV_MINROW = 20    -- 一行里至少这么多个非灰底像素才算「这行有头像」
+local AV_GAP    = 4     -- 段内允许的断行（圆角、白衣服会断一两行）
+local AV_DX     = 100   -- 头像左沿往左这么多 = 气泡正文区
+
+local function last_avatar_px()
+  local r = win()
+  local X = r.x + r.w - AV_W
+  local Y = r.y + G.CHAT_TOP
+  local W = AV_W
+  -- 下沿卡到窗底-150：再往下是输入框上边框 y=1299、底栏图标行 y=1397..1420、
+  -- 下边框 y=1429，在本列里全是「非灰底」，不截就会被当成一个头像。
+  local H = r.h - G.CHAT_TOP - G.CHAT_BOT
+  if W < 8 or H < 120 then return nil end
+  local out = "/tmp/wx-av" .. UID_SUF .. ".ppm"
+  if not grab(X, Y, W, H, out) then return nil end
+  local d = slurp(out)
+  if not d then return nil end
+  local i = ppm_body(d)
+  if not i then return nil end
+
+  local rowbytes = W * 3
+  local function at(xx, yy)
+    local o = i + yy * rowbytes + xx * 3
+    return d:byte(o), d:byte(o + 1), d:byte(o + 2)
+  end
+  -- 头像里有天空、白衣服这类近白块，所以不能判「暗」，只能判「不是中性灰」：
+  -- 纯白头像(255,255,255) 与灰底(249,249,249) 差 6，够开；再要求三通道相等才算底，
+  -- 偏色的底也漏不过去。
+  local function head(xx, yy)
+    local rr, g, b = at(xx, yy)
+    if rr > 240 and g > 240 and b > 240 then
+      return not (math.abs(rr - g) < 5 and math.abs(g - b) < 5)
+    end
+    return true
+  end
+
+  local cnt = {}
+  for yy = 0, H - 1 do
+    local c = 0
+    for xx = 0, W - 1 do if head(xx, yy) then c = c + 1 end end
+    cnt[yy] = c
+  end
+
+  -- 从下往上收段。实测连续两条消息的头像之间空 20 行（1231..1252），
+  -- 所以 AV_GAP 只用来接圆角断行，不会把两条消息并成一条。
+  local segs, cur = {}, nil
+  for yy = H - 1, 0, -1 do
+    if cnt[yy] >= AV_MINROW then
+      if not cur then cur = { top = yy, bot = yy, gap = 0 } end
+      cur.top, cur.gap = yy, 0
+    elseif cur then
+      cur.gap = cur.gap + 1
+      if cur.gap > AV_GAP then segs[#segs + 1] = cur; cur = nil end
+    end
+  end
+  if cur then segs[#segs + 1] = cur end
+
+  for _, s in ipairs(segs) do
+    local h = s.bot - s.top + 1
+    if h >= AV_HMIN and h <= AV_HMAX then
+      -- 头像左沿：段内至少 60% 的行有东西的最左一列（圆角会啃掉角上几行）
+      local need, left = math.max(3, math.floor(h * 0.6)), nil
+      for xx = 0, W - 1 do
+        local c = 0
+        for yy = s.top, s.bot do if head(xx, yy) then c = c + 1 end end
+        if c >= need then left = xx; break end
+      end
+      if left then
+        local cx = X + left - AV_DX
+        local cy = Y + math.floor((s.top + s.bot) / 2)
+        -- 落点必须还在聊天区里，偏出去宁可让下一路判据接手
+        if cx > r.x + G.SB + 8 and cx < X then
+          trace("头像段 %d..%d 高 %d 左沿 %d → 内容落点 %d,%d",
+            Y + s.top, Y + s.bot, h, X + left, cx, cy)
+          return cx, cy
+        end
+        trace("头像段 %d..%d 左沿 %d 换算出的落点 %d 越界，跳过", Y + s.top, Y + s.bot, X + left, cx)
+      end
+    else
+      trace("跳过非头像段 %d..%d 高 %d", Y + s.top, Y + s.bot, h)
+    end
+  end
+  return nil
+end
+
 -- 右键菜单搜索窗：必须**围着点击点**截，不能只往上截。
 -- 早先写成「x-160, y-H」只截点击点上方 360px，实测微信的菜单是贴着气泡
 -- **往下**弹的（点 2490,339，菜单第一项「复制」在 y≈404），窗口上沿 y=0、
@@ -1144,29 +1252,45 @@ local function menu_first_item_px(x, y)
   return Y + math.floor((first + last) / 2), X + math.floor((clo + chi) / 2)
 end
 
---------------------------------------------------------------------- OCR 优先版
+--------------------------------------------------------------------- 落点三级
 
--- 最末气泡：OCR 取聊天区最靠下的一块文字（排除居中时间戳 HH:MM），
--- 点它的中心。比像素稳 —— 浅色气泡、图片消息、短消息「test」都能认。
 local TIME_ONLY = "^%d?%d:%d%d$"
-local function last_bubble()
+
+-- 兜底才用 OCR，而且只扫聊天区**底部一条**（862x200 实测 4~5s）。
+-- 早先是「整块聊天区 OCR 优先」：840x1230 一块 OCR 实测 33s，加 grim 1s，
+-- 一条消息端到端 44s，桥的 COPY_TIMEOUT=75 都要摸到了。头像判据跟文字无关，
+-- 所以 OCR 退成最后一路。
+local function last_bubble_ocr(band)
   local c = chat()
-  local bs = ocr_boxes(c[1], c[2], c[3], c[4], "bubble")
-  if bs then
-    local best
-    for _, b in ipairs(bs) do
-      local t = b.text:gsub("%s+", "")
-      if t ~= "" and not t:match(TIME_ONLY) then
-        if not best or (b.sy + b.h) > (best.sy + best.h) then best = b end
-      end
+  local h = math.min(c[4], band or 200)
+  local bs = ocr_boxes(c[1], c[2] + c[4] - h, c[3], h, "bubble")
+  if not bs then return nil end
+  local best
+  for _, b in ipairs(bs) do
+    local t = b.text:gsub("%s+", "")
+    -- 居中时间戳 HH:MM 是分隔符不是消息，认它就会点到两条消息中间
+    if t ~= "" and not t:match(TIME_ONLY) then
+      if not best or (b.sy + b.h) > (best.sy + best.h) then best = b end
     end
-    if best then
-      trace("OCR 最末气泡 %q @ %d,%d", best.text, best.sx + math.floor(best.w / 2), best.sy + math.floor(best.h / 2))
-      return best.sx + math.floor(best.w / 2), best.sy + math.floor(best.h / 2)
-    end
-    trace("OCR 聊天区没认出文字，退回像素判据")
   end
-  return last_bubble_px()
+  if not best then return nil end
+  trace("OCR 兜底 %q @ %d,%d", best.text,
+    best.sx + math.floor(best.w / 2), best.sy + math.floor(best.h / 2))
+  return best.sx + math.floor(best.w / 2), best.sy + math.floor(best.h / 2)
+end
+
+-- 最末气泡落点三级：
+--   1. 头像列（判据是「非中性灰」，不认字，1s grim + 扫 64x1230）
+--   2. 绿/白气泡段（对外方消息；我方的最后一条永远有右侧头像，先走 1）
+--   3. 底部 200px 小窗 OCR（前两条都没命中时的兜底，4~5s）
+local function last_bubble()
+  local x, y = last_avatar_px()
+  if x then return x, y end
+  trace("头像列没认出最后一条，退回气泡色判据")
+  x, y = last_bubble_px()
+  if x then return x, y end
+  trace("气泡色判据也没命中，退回底部小窗 OCR")
+  return last_bubble_ocr(200)
 end
 
 -- 右键菜单第一项：直接认 "Copy"/"复制"，认不到再退回 247 卡片色判据。
@@ -1409,6 +1533,21 @@ function M.open(name)
   if cid and sk then
     os.execute(string.format("SWAYSOCK=%s timeout 3 swaymsg '[con_id=%d] focus' >/dev/null 2>&1", sk, cid))
     ffi.C.usleep(150000)
+  end
+
+  -- 文件传输助手是置顶的第一行，行位固定（§3：行矩形 y=81..145，中心 113），
+  -- **不管屏幕多大、窗口多宽，相对左上角的位置不变** → 直接点，不截图、不 OCR。
+  -- 只有它没置顶/被顶掉了才会标题不对，那时再退到下面 OCR 认名那条路。
+  if name == DEFAULT_CHAT then
+    local r = win()
+    local clickx = r.x + math.floor(G.SB * 0.45)
+    M.click(clickx, r.y + G.ROW1_Y)
+    ffi.C.usleep(500000)
+    if header_is(name) then
+      trace("open %q：直接点第 1 行 y=%d", name, r.y + G.ROW1_Y)
+      return true
+    end
+    trace("open %q：第 1 行不是它（标题 OCR 不对），退到认名", name)
   end
 
   local rows = list_rows()
