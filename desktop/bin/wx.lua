@@ -1436,21 +1436,14 @@ local function menu_first_item_ocr(x, y)
   return nil
 end
 
--- 组合入口（2026-12-10 15:36 事故后重写）：**菜单项只认字，不认「第一簇暗像素」**。
--- 为什么把像素判据的点击权收掉：`menu_first_item_px` 的整套判据是「卡片色 244..248 +
--- 卡片内第一簇暗像素」。窗口一旦不是标准的浅底（会话列表满屏 238、换主题、缩放），
--- 卡片组照样能量出来，而「第一簇暗像素」其实是**会话行标题** —— 点下去就是
--- 打开那个会话；那行再正好压在底栏「更多」上方，弹出来的第一项就是「退出登录」。
--- 认字这条路上只有 Copy/复制算命中，认不出就 nil → copy_once 会 ESC 且一次左键都不点。
--- 像素不白跑：它仍当「菜单弹出来了没」的探针，没卡片就连 OCR 都不启动（省 2~4s）。
+-- 组合入口（2026-12-10 15:36 / 15:59 两轮修正后的定稿）：**右键菜单只认字**。
+-- 用户口径：右键菜单弹出来之后，直接 OCR 认那一行「复制/Copy」，别的都不准。
+-- 所以这里不做任何前置判据 —— 不先用像素探「卡片画出来没」，不先扫暗像素簇。
+-- 上一版把像素当门禁，结果菜单明明弹出来了，像素判据不中 → OCR 根本没机会跑
+-- → 每轮都「没找到第一项」，一次都没复制成功。
+-- 只剩最后一道兜底：认出来的行离右键点超过 MENU_W/MENU_H 就判认错，不点。
 local function menu_first_item(x, y)
-  if not menu_first_item_px(x, y) then
-    trace("像素没看到菜单卡片，不跑 OCR、不点")
-    return nil
-  end
-  local oy, ox = menu_first_item_ocr(x, y)
-  if not oy then trace("OCR 没认出 Copy/复制 → 本轮一次左键都不点") end
-  return oy, ox
+  return menu_first_item_ocr(x, y)
 end
 
 -- 单次尝试。返回正文（失败返回 nil）。多行消息保留原样，不做 trim 之外的改动。
@@ -1474,13 +1467,14 @@ local function copy_once()
   -- 菜单弹不出来 / 已经自己关掉时，任何「盲点一下兜底」都会落在界面别处 ——
   -- 那一轮点出的就是「退出登录」确认框。宁可这一轮失败返回 nil，
   -- ESC 收菜单，交给上层重新右键。
-  -- 顺序：先用像素判据等「卡片画出来了」，再让 OCR 认字定行。
-  -- 像素在这里只当探针 —— 它的坐标**不再拿来点**（原因见 menu_first_item）。
+  -- 菜单是异步画的，OCR 每轮要加载 dict 再跑一次（2~4s），所以只轮询 3 轮：
+  -- 等 300ms 让菜单画完再认，认不到就重拍一张重认，别把重试堆成几十次鼠标事件。
   local cy, cx
-  for _ = 1, 8 do
-    ffi.C.usleep(150000)
+  for i = 1, 3 do
+    ffi.C.usleep(300000)
     cy, cx = menu_first_item(x, y)
     if cy then break end
+    trace("第 %d 轮 OCR 没认到「复制」", i)
   end
   if not cy then
     trace("右键菜单第一项没找到，ESC 收菜单，本轮不点左键")
