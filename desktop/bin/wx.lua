@@ -699,7 +699,12 @@ local function toolbar(img, sb)
   local x0, x1 = sb + 4, math.min(img.w - 4, sb + 420)
   if x1 <= x0 then return nil end
   local besty, bestn = nil, 0
-  for y = math.max(img.h - 200, 1), img.h - 3 do
+  -- 只在贴底的窄带里找图标行。窗口是「半屏宽 × 整屏高」(1280x1440)，h-200
+  -- 那条带会把聊天正文也圈进来：正文行能暗到 97 个像素，比图标行（约 20 个）
+  -- 暗得多，"取最暗一行"就取到最后一条气泡（2026-12-10 13:40 实测
+  -- ty=1240、icons=1 → geo 判"量不到几何"，probe/send 一起瞎）。图标行中心
+  -- 恒在窗底 -32（G.ICON_DY），字形上下各 10px，h-64 起扫足够且不含正文。
+  for y = math.max(img.h - 64, 1), img.h - 3 do
     local n = 0
     for x = x0, x1, 2 do
       if img.px(img, x, y) < 170 then n = n + 1 end
