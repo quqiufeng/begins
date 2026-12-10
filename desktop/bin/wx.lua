@@ -1331,9 +1331,27 @@ end
 --   3. 底部 200px 小窗 OCR（前两条都没命中时的兜底，4~5s）
 local function last_bubble()
   local x, y = last_msg_px()
-  if x then return x, y end
-  trace("头像/气泡两路都没命中，退回底部小窗 OCR")
-  return last_bubble_ocr(200)
+  if not x then
+    trace("头像/气泡两路都没命中，退回底部小窗 OCR")
+    x, y = last_bubble_ocr(200)
+  end
+  if not x then return nil end
+
+  -- 铁律（2026-12-10 15:01 / 15:24 两次点出「退出登录」的真凶）：
+  -- 落点必须落在**聊天列**里，否则一次都不点。
+  -- 抓下来的 wx-ocr-menu.*.png 显示的整块是会话列表（顶部还是「魔声&这是个
+  -- 吃货 沟通群」「丰主播（抖学）」那些行），由 menu_win 的 X=x-200=20 反推
+  -- 落点 x≈220 —— 也就是气泡定位偏进了左栏。而会话列表底部就是那头像/三横线
+  -- 「更多」按钮，点开第一项正是「退出登录」，这跟菜单认没认出无关：
+  -- 只要右键/左键的**坐标本身**在左栏底部，菜单弹不弹都是在拿微信赌运气。
+  -- 三级路径（头像/气泡/OCR）都可能偏，所以校验放在出口统一做一次。
+  local r = win()
+  local xmin, xmax = r.x + G.SB + 8, r.x + r.w - 4
+  if x < xmin or x > xmax then
+    trace("落点 %d,%d 掉出聊天列（%d..%d），本轮不点", x, y, xmin, xmax)
+    return nil
+  end
+  return x, y
 end
 
 -- 右键菜单第一项：**像素优先，OCR 只做兜底**（用户口径 2026-12-10）。
