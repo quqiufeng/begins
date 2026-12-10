@@ -1,21 +1,24 @@
 #!/usr/bin/env luajit
--- 微信新消息检测（LuaJIT + FFI 版，零 Python）—— 只认数据库页内容变化，
--- 不靠 OCR、不靠截图、不靠 D-Bus 通知（微信 4.x 根本不发 Notifications）。
+-- 微信新消息检测（LuaJIT + FFI + grim）—— 只认「文件传输助手」那一行的红色未读数。
 --
--- 判据(经实测标定)：
---   message_0.* 在【空闲 95 秒零事件】，biz_message_0.* / session.* 每 10 秒就
---   有后台刷写噪声 -> 只盯 message 目录下的 message_0 和 message_fts。
+-- 为什么不用数据库：微信 4.x 的 message_0.db 是 SQLCipher，读不出内容，只能比字节；
+-- 而微信一启动/一登录就会打开库、重放 WAL、checkpoint，字节必然变，于是「刚登录那
+-- 几十秒」全是误报（2026-12-10 实测：#123/#124 是空的，屏幕上根本没新消息，bridge
+-- 照样 open -> 右键 -> 复制）。帧数/salt 那套也只能压窄，压不死。
 --
---   再进一步，只盯两个 -wal，不盯主 .db：新消息先落 WAL，约 10 秒后 checkpoint
---   把同样那些页拷进主 .db —— 主库 body 是真变了，同一条消息被数两次。
+-- 现在的判据就是眼睛能看到的那一个：会话列表**第一行**右侧有没有**红色未读角标**
+-- （微信红底白字 #FA5151）。有红 = 真有未读；没有 = 什么都没有。
+--   · 只扫第一行（x 62..415, y 81..145）：文件传输助手常驻第一行（置顶）
+--   · 只看行右端 25%：红点贴行右边缘，头像/名字里的红色一律不在这个带里
+--   · 上升沿（无红 -> 有红）才报一条，红点一直在不重复报；消失后重新武装
+--   · 红点要连续两次采样都在才认（防半帧/重绘瞬间的噪声）
 --
---   WAL checkpoint 还会重写 32 字节文件头(seq/salt 变，帧页没换)，这不是新消息，
---   因此比较【跳过 32 字节头之后的整段 body 的 md5】，body 变了才算。
---
--- 依赖：libc（inotify/poll/socket）、libcrypto.so.3（MD5）。
+-- 用法：
+--   luajit wx-detect.lua            常驻（systemd 用这个）
+--   luajit wx-detect.lua --probe    只抓一次，把红色统计打出来（标定/排错）
+--   luajit wx-detect.lua --probe a.ppm   直接分析已有 ppm
 
 local ffi = require("ffi")
-local bit = require("bit")
 local C = ffi.C
 
 ffi.cdef[[
@@ -23,445 +26,336 @@ typedef unsigned long size_t;
 typedef long ssize_t;
 typedef unsigned int uint32_t;
 typedef unsigned short sa_family_t;
-
-int      inotify_init1(int flags);
-int      inotify_add_watch(int fd, const char *pathname, uint32_t mask);
-ssize_t  read(int fd, void *buf, size_t count);
-long     lseek(int fd, long offset, int whence);
-int      open(const char *pathname, int flags, ...);
-int      close(int fd);
 int      poll(void *fds, unsigned long nfds, int timeout);
+int      getpid(void);
 int      socket(int domain, int type, int protocol);
 int      connect(int fd, const void *addr, unsigned int addrlen);
 ssize_t  send(int fd, const void *buf, size_t len, int flags);
 ssize_t  recv(int fd, void *buf, size_t len, int flags);
 int      setsockopt(int fd, int level, int optname, const void *optval, unsigned int optlen);
-
 struct pollfd { int fd; short events; short revents; };
 struct timeval { long tv_sec; long tv_usec; };
-int      gettimeofday(struct timeval *tv, void *tz);
 struct sockaddr_un { sa_family_t sun_family; char sun_path[108]; };
-
-unsigned char *MD5(const unsigned char *d, size_t n, unsigned char *md);
-
 int      mkdir(const char *pathname, unsigned int mode);
-typedef struct __dirstream DIR;
-struct dirent {
-  unsigned long d_ino;
-  long          d_off;
-  unsigned short d_reclen;
-  unsigned char  d_type;
-  char           d_name[256];
-};
-DIR           *opendir(const char *name);
-struct dirent *readdir(DIR *dirp);
-int            closedir(DIR *dirp);
 ]]
 
-local crypto = ffi.load("libcrypto.so.3")
-
--- ── 常量 ──────────────────────────────────────────────────────────────────
 local env = os.getenv
 
--- 微信库根目录：4.x 在 $HOME/xwechat_files/<wxid>/db_storage/message，
--- 但「哪个用户跑微信、wxid 叫啥」各机器不同（123 是 root，125 是 box），
--- 所以不写死路径：开机扫一遍，扫不到就每 30 秒重扫（微信没登录过时目录根本不存在）。
-local HOME   = env("HOME") or "/root"
-local WX_ROOT = env("WX_ROOT") or (HOME .. "/xwechat_files")
--- 4.x 有时把库挪进 ~/.xwechat/xwechat_files（125 实测顶层目录只建 all_users），
--- 两个根都扫，哪个有库认哪个
-local WX_ROOTS = { WX_ROOT }
-do
-  local alt = HOME .. "/.xwechat/xwechat_files"
-  if alt ~= WX_ROOT then WX_ROOTS[#WX_ROOTS + 1] = alt end
-end
-local WAL_NAMES = { "message_0.db-wal", "message_fts.db-wal" }
--- 只盯 -wal：主 .db 只在 checkpoint 时变，盯它等于同一条消息数两次
-
+-- ── 常量 ──────────────────────────────────────────────────────────────────
 local LOG    = env("WX_LOG")    or "/tmp/wx-detect.log"
+local VFD    = env("WX_VFD")    or "/run/x98h-vfd.sock"
 
--- 状态/事件默认写 /run（root 跑时），但 /run 对 box 用户只读 -> 退到 ~/.cache。
--- 四条路径都能用环境变量覆盖。绝不能拿真 WAL 做 body 变化的实验（写它 = 损坏库）。
+-- 会话列表第一行「文件传输助手」：三列布局里会话列 x 62..415，首行 y 81..145。
+-- 窗口被 wechat.conf 钉在左半屏 1280x1440，用户不拖不缩放 -> 常量，不每次量。
+local ROW_X, ROW_Y, ROW_W, ROW_H = 62, 81, 354, 65
+
+local POLL_MS    = tonumber(env("WX_POLL_MS")) or 2000   -- 采样周期
+local CONFIRM    = tonumber(env("WX_CONFIRM")) or 2      -- 连续几次采样都红才认
+local GRAB_TIMEOUT = tonumber(env("WX_GRAB_TIMEOUT")) or 4
+
 local function writable(d)
   local p = d .. "/.wx-detect.probe"
   local f = io.open(p, "w")
   if f then f:close() os.remove(p) return true end
   return false
 end
+local HOME = env("HOME") or "/root"
 local RUNDIR = writable("/run") and "/run" or
-  ((function()
-      C.mkdir(HOME .. "/.cache", 493)                 -- 0755
-      return HOME .. "/.cache"
-    end)())
+  ((function() C.mkdir(HOME .. "/.cache", 493) return HOME .. "/.cache" end)())
 local STATE  = env("WX_STATE")  or (RUNDIR .. "/wx-detect.state")
 local EVENTS = env("WX_EVENTS") or (RUNDIR .. "/wx-newmsg.jsonl")
-local VFD    = env("WX_VFD")    or "/run/x98h-vfd.sock"
-local REDISCOVER = tonumber(env("WX_RESCAN")) or 30  -- 找库/换库的重扫周期(秒)
-
-local EXTRA = env("WX_EXTRA")           -- 自测用：逗号分隔的额外监听文件
-
-local O_RDONLY    = 0
-local O_NONBLOCK  = 0x800
-local O_NOATIME   = 0x40000          -- aarch64/x86_64 同值
-local SEEK_SET, SEEK_END = 0, 2
-
-local IN_MODIFY, IN_CLOSE_WRITE = 0x2, 0x8
-local IN_IGNORED, IN_DELETE_SELF, IN_MOVE_SELF = 0x8000, 0x400, 0x800
--- 绝不带 IN_ATTRIB(0x4)：读文件会改 atime，会把我们自己的读当成事件自激
-local WATCH_MASK    = IN_MODIFY + IN_CLOSE_WRITE
-local ADD_MASK      = WATCH_MASK + IN_IGNORED + IN_DELETE_SELF + IN_MOVE_SELF
-
-local POLLIN = 0x1
-local BAND = bit.band
-local AF_UNIX, SOCK_STREAM = 1, 1
-local SOL_SOCKET, SO_RCVTIMEO = 1, 20
-local DEBOUNCE = 1.5                 -- 同一次落库的多事件合并窗口(秒)
 
 -- ── 小工具 ────────────────────────────────────────────────────────────────
 local function log(fmt, ...)
-  local m = select("#", ...) > 0 and string.format(fmt, ...) or fmt
+  local msg = string.format("[%s] " .. fmt, os.date("%m-%d %H:%M:%S"), ...)
+  io.stderr:write(msg .. "\n")
   local f = io.open(LOG, "a")
-  if f then
-    f:write(string.format("[%s] %s\n", os.date("%m-%d %H:%M:%S"), m))
-    f:close()
-  end
+  if f then f:write(msg .. "\n") f:close() end
 end
 
-local function basename(p) return (p:match("([^/]+)$")) end
--- 日志用相对路径：两个微信号下都有 message_0.db-wal，只打 basename 分不清是哪个库
-local function short(p)
-  for _, root in ipairs(WX_ROOTS) do
-    local r = p:gsub("^" .. root:gsub("%-", "%%-") .. "/", "")
-    if r ~= p then return r end
-  end
-  return p
-end
-
--- 秒级以下精度的墙钟（os.time 只有整秒，debounce 1.5s 会塌成 1 或 2）
-local tvbuf = ffi.new("struct timeval")
-local function mono()
-  C.gettimeofday(tvbuf, nil)
-  return tonumber(tvbuf.tv_sec) + tonumber(tvbuf.tv_usec) / 1e6
-end
-
-local function read_file(path)
-  local f = io.open(path, "rb")
+local function read_file(p)
+  local f = io.open(p, "rb")
   if not f then return nil end
   local s = f:read("*a")
   f:close()
   return s
 end
 
-local function write_file(path, s)
-  local f = io.open(path, "wb")
+local function write_file(p, s)
+  local f = io.open(p, "wb")
   if not f then return false end
-  f:write(s)
-  f:close()
-  return true
+  f:write(s) f:close() return true
 end
 
-local function file_exists(p)
-  local fd = C.open(p, O_RDONLY)
-  if fd >= 0 then C.close(fd) return true end
-  return false
-end
-
-local function listdir(path)
-  local out = {}
-  local d = C.opendir(path)
-  if d == nil then return out end
-  while true do
-    local e = C.readdir(d)
-    if e == nil then break end
-    local n = ffi.string(e.d_name)
-    if n ~= "." and n ~= ".." then out[#out + 1] = n end
-  end
-  C.closedir(d)
-  table.sort(out)
-  return out
-end
-
--- 扫出所有现存的 WAL：WX_BASE 给死目录就只认它，否则扫 $WX_ROOT/<wxid>/db_storage/message
-local function discover()
-  local out, seen = {}, {}
-  local function add(base)
-    local n = 0
-    for _, f in ipairs(WAL_NAMES) do
-      local p = base .. "/" .. f
-      if not seen[p] and file_exists(p) then
-        seen[p] = true
-        out[#out + 1] = p
-        n = n + 1
-      end
-    end
-    return n
-  end
-  local base = env("WX_BASE")
-  if base then add(base) end
-  for _, root in ipairs(WX_ROOTS) do
-    add(root .. "/all_users/db_storage/message")   -- 4.x 公共目录（新号可能落这儿）
-    for _, sub in ipairs(listdir(root)) do
-      add(root .. "/" .. sub .. "/db_storage/message")
-    end
-  end
-  if EXTRA then
-    for f in EXTRA:gmatch("[^,]+") do
-      if not seen[f] and file_exists(f) then seen[f] = true out[#out + 1] = f end
-    end
-  end
-  return out
-end
-
--- ── body 哈希：跳过 32 字节 WAL header ─────────────────────────────────────
-local function body_hash(path)
-  local fd = C.open(path, O_RDONLY + O_NOATIME)
-  if fd < 0 then fd = C.open(path, O_RDONLY) end     -- 无权限时退回普通 open
-  if fd < 0 then return nil end
-
-  local size = tonumber(C.lseek(fd, 0, SEEK_END))
-  if not size or size <= 32 then
-    C.close(fd)
-    return size and string.format("small:%d", size) or nil
-  end
-  if C.lseek(fd, 32, SEEK_SET) ~= 32 then C.close(fd) return nil end
-
-  local n = size - 32
-  local buf = ffi.new("unsigned char[?]", n)
-  local got = 0
-  while got < n do
-    local r = tonumber(C.read(fd, buf + got, n - got))
-    if r <= 0 then break end
-    got = got + r
-  end
-  C.close(fd)
-  if got == 0 then return nil end
-
-  local out = ffi.new("unsigned char[16]")
-  crypto.MD5(buf, got, out)
-  local t = {}
-  for i = 0, 15 do t[i + 1] = string.format("%02x", out[i]) end
-  return table.concat(t)
-end
-
--- ── 面板 ──────────────────────────────────────────────────────────────────
--- 125 上没有 vfdd（/run/x98h-vfd.sock 不存在），这时静默跳过，只写事件文件；
--- 只在「有->无」切换的那一次记一行，免得每条消息刷一条 connect 失败。
-local panel_seen = nil
-local function panel(n)
-  if not file_exists(VFD) then
-    if panel_seen ~= false then
-      panel_seen = false
-      log("panel %s 不存在（未装 vfdd）-> 只写 %s", VFD, EVENTS)
-    end
-    return
-  end
-  panel_seen = true
-  local req = string.format(
-    '{"op":"show","text":"WX %d","priority":20,"duration":20}\n', n)
-  local fd = C.socket(AF_UNIX, SOCK_STREAM, 0)
-  if fd < 0 then log("panel FAILED: socket"); return end
-
-  local tv = ffi.new("struct timeval", 3, 0)          -- 别卡死在没回包的 socket 上
-  C.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, tv, ffi.sizeof(tv))
-  C.setsockopt(fd, SOL_SOCKET, 7, tv, ffi.sizeof(tv)) -- SO_SNDTIMEO = 7
-
-  local addr = ffi.new("struct sockaddr_un")
-  addr.sun_family = AF_UNIX
-  ffi.copy(addr.sun_path, VFD, #VFD)
-
-  if C.connect(fd, addr, ffi.sizeof(addr)) ~= 0 then
-    C.close(fd)
-    log("panel FAILED: connect %s", VFD)
-    return
-  end
-  C.send(fd, req, #req, 0)
-  local rb = ffi.new("char[200]")
-  local r = tonumber(C.recv(fd, rb, 199, 0))
-  C.close(fd)
-  local reply = "no-reply"
-  if r and r > 0 then reply = ffi.string(rb, r):gsub("%s+$", "") end
-  log("panel 'WX %d' -> %s", n, reply)
-end
-
--- ── state（沿用 py 版的 JSON 形状，切过来时 n 不丢）────────────────────────
-local function json_escape(s) return (s:gsub('\\', '\\\\'):gsub('"', '\\"')) end
-
-local function load_state()
-  local d = { day = nil, n = 0, hashes = {} }
-  local s = read_file(STATE)
-  if s then
-    d.day = s:match('"day"%s*:%s*"([^"]*)"')
-    local n = s:match('"n"%s*:%s*(%d+)')
-    if n then d.n = tonumber(n) end
-    for k, v in s:gmatch('"([^"]+)"%s*:%s*"(%x+)"') do d.hashes[k] = v end
-  end
-  local today = os.date("%Y-%m-%d")
-  if d.day ~= today then d = { day = today, n = 0, hashes = {} } end
-  d.day = today
-  return d
-end
-
-local function save_state(d)
-  local keys = {}
-  for k in pairs(d.hashes) do keys[#keys + 1] = k end
-  table.sort(keys)
-  local p = {}
-  for _, k in ipairs(keys) do
-    p[#p + 1] = string.format('"%s":"%s"', json_escape(k), d.hashes[k])
-  end
-  local s = string.format('{"day":"%s","n":%d,"hashes":{%s}}',
-                          d.day, d.n, table.concat(p, ","))
-  write_file(STATE .. ".tmp", s)
-  os.rename(STATE .. ".tmp", STATE)
-end
-
--- ── 主循环 ────────────────────────────────────────────────────────────────
 local function sleep_ms(ms) C.poll(nil, 0, ms) end
 
-local function same_set(a, b)
-  if #a ~= #b then return false end
-  for i = 1, #a do if a[i] ~= b[i] then return false end end
-  return true
+local function shq(s) return "'" .. tostring(s):gsub("'", "'\\''") .. "'" end
+
+local function popen_ok(cmd)
+  local p = io.popen(cmd .. " 2>/dev/null")
+  if not p then return false end
+  local out = p:read("*a") or ""
+  local ok = p:close()
+  return ok and true or false, out
 end
 
--- 外层 = 找库；内层 = 盯库。微信没登录/没建库时不再 return 1 退出（那会让
--- Restart=always 每 5 秒空转一次），而是原地等；微信重登换号会新建 db_storage，
--- 旧路径整个消失 -> 内层靠「重扫发现集合变了」自己解绑重建。
-local function main()
-  local st = load_state()
-  local dirty = {}
-  local pfd = ffi.new("struct pollfd[1]")
-  local ibuf = ffi.new("char[65536]")
-  local pending_until = 0
-  local WAIT_MS = REDISCOVER * 1000
-  local waiting = false
+-- ── Wayland env ───────────────────────────────────────────────────────────
+-- 微信（box 用户）跑在 /run/user/1000 的 sway 上；grim 要连的就是那个 socket。
+-- 写死一处、另一处就 "failed to create display"，所以先探再定。
+local function pick_wayland()
+  local forced = env("WX_WAYLAND")
+  if forced then return forced end
+  for _, d in ipairs({ "/run/user/1000", "/run/user/0" }) do
+    if io.popen("test -S " .. d .. "/wayland-1 && echo yes"):read("*l") then
+      local e = "XDG_RUNTIME_DIR=" .. d .. " WAYLAND_DISPLAY=wayland-1"
+      local ok = popen_ok(e .. " timeout 5 grim -g '0,0 8x8' /dev/null")
+      if ok then return e end
+    end
+  end
+  return nil
+end
 
-  while true do
-    local files = discover()
-    if #files == 0 then
-      if not waiting then
-        waiting = true
-        log("waiting for wechat db under %s (<wxid>/db_storage/message/message_0.db-wal)"
-            .. " (rescan every %ds)", table.concat(WX_ROOTS, " 或 "), REDISCOVER)
-      end
-      sleep_ms(WAIT_MS)
-    else
-      waiting = false
-      local ifd = C.inotify_init1(O_NONBLOCK)
-      if ifd < 0 then log("inotify_init1 failed -> exit") return 1 end
+-- ── 抓图 + PPM 解析 ───────────────────────────────────────────────────────
+-- grim 只给 -g（"-g 配 -o 会被静默忽略，退回整屏 11MB"）；格式是 "x,y WxH"。
+-- 没有超时它会一直等帧回调 -> 必须套 timeout。
+local TMP = env("WX_TMP") or ("/tmp/wx-detect-" .. tostring(C.getpid()) .. ".ppm")
 
-      local bywd, ok = {}, 0
-      for _, p in ipairs(files) do
-        local w = C.inotify_add_watch(ifd, p, ADD_MASK)
-        if w > 0 then
-          bywd[w] = p
-          ok = ok + 1
-          log("watch + %s (wd=%d)", short(p), w)
-        else
-          log("watch FAILED %s", p)
-        end
-      end
+local function grab(way, x, y, w, h, out)
+  return popen_ok(string.format("%s timeout %d grim -g '%d,%d %dx%d' -t ppm %s",
+    way, GRAB_TIMEOUT, x, y, w, h, shq(out)))
+end
 
-      if ok == 0 then
-        C.close(ifd)
-        log("no watch established on %d candidate(s) -> retry in %ds",
-            #files, REDISCOVER)
-        sleep_ms(WAIT_MS)
-      else
-        log("start watching %d/%d files", ok, #files)
+-- P6 头是 "P6\n<w> <h>\n<max>\n"，maxval 后面「一个」空白才是像素数据。
+local function ppm_header(d)
+  local i, n, tok = 1, 0, {}
+  while n < 4 do
+    local s, e = d:find("[^%s]+", i)
+    if not e then return nil end
+    tok[#tok + 1] = d:sub(s, e)
+    i, n = e + 1, n + 1
+  end
+  if tok[1] ~= "P6" then return nil end
+  return tonumber(tok[2]), tonumber(tok[3]), i + 1
+end
 
-        -- 基线：只给新出现的文件算哈希（重启不重算大 WAL，也不会一启动就误报），
-        -- 顺手清掉已消失路径的旧哈希（换微信号时旧 wxid 目录会整个没了）
-        local known = {}
-        for _, p in ipairs(files) do
-          known[p] = true
-          if st.hashes[p] == nil then st.hashes[p] = body_hash(p) end
-        end
-        for p in pairs(st.hashes) do
-          if not known[p] then st.hashes[p] = nil end
-        end
-        save_state(st)
-        log("baseline body hashes recorded, n=%d", st.n)
+-- 未读角标：微信红底 #FA5151（r250 g81 b81）。
+-- 白字、灰时间戳、蓝/绿气泡都不满足 r-g 与 r-b 同时很大。
+local function is_badge_red(r, g, b)
+  return r >= 150 and r - g >= 55 and r - b >= 55 and g <= 130
+end
 
-        dirty = {}
-        local live = ok
-        local next_scan = mono() + REDISCOVER
-        local rebind = false
+-- 未读角标实测（2026-12-10 14:44，125 / 2560x1440，抓 62,81 354x65）：
+--   红点贴在**头像右上角**，不是行的右端：屏幕 x101..115 y87..101（15x15 实心圆，
+--   (250,82,82)，白数字挖掉后实心像素 146）。相对抓图区只有 x39..53 ——
+--   所以判据必须扫整行；只扫右端 25% 会永远「红像素=0」（第一版就栽在这儿）。
+local DOT_MIN_W, DOT_MAX_W = 9, 28   -- 角标 bbox 宽高范围（px）
+local DOT_MIN_N = 60                 -- 角标实心像素下限（15x15 圆实测 146）
+local DOT_GAP = 2                    -- 连通容差：抗锯齿会把圆边断成几段
 
-        while not rebind do
-          pfd[0].fd, pfd[0].events, pfd[0].revents = ifd, POLLIN, 0
-          C.poll(pfd, 1, 500)                 -- 500ms 一拍，和 py 的 select 0.5 一致
-          local now = mono()
-
-          if pfd[0].revents > 0 then
-            local r = tonumber(C.read(ifd, ibuf, 65536))
-            if r and r > 0 then
-              local i = 0
-              while i + 16 <= r do
-                local wd, mask, ln =
-                  ffi.cast("int *", ibuf + i)[0],
-                  ffi.cast("uint32_t *", ibuf + i + 4)[0],
-                  ffi.cast("uint32_t *", ibuf + i + 12)[0]
-                i = i + 16 + ln
-                if BAND(mask, IN_IGNORED) ~= 0 then
-                  log("watch lost wd=%d", wd)
-                  if bywd[wd] then bywd[wd] = nil live = live - 1 end
-                elseif BAND(mask, IN_DELETE_SELF) ~= 0 or BAND(mask, IN_MOVE_SELF) ~= 0 then
-                  log("watch moved/deleted wd=%d", wd)
-                elseif BAND(mask, WATCH_MASK) ~= 0 then
-                  if bywd[wd] then
-                    dirty[bywd[wd]] = true
-                    pending_until = now + DEBOUNCE
-                  end
+-- 返回 { red=红像素数, dots={ {x0,y0,x1,y1,n}, ... } }
+local function scan_red(d)
+  local w, h, off = ppm_header(d)
+  if not w or not h then return nil end
+  local seen, pts = {}, {}
+  for y = 0, h - 1 do
+    local row = off + y * w * 3
+    for x = 0, w - 1 do
+      local i = row + x * 3
+      local r, g, b = d:byte(i, i + 2)
+      if r and is_badge_red(r, g, b) then pts[#pts + 1] = y * w + x end
+    end
+  end
+  -- 连通块（容差 DOT_GAP）：角标是唯一「够方够实够小」的紧凑红块，
+  -- 头像照片里的红要么面积超上限、要么形状不成块，会被下面的尺寸判定滤掉。
+  local dots = {}
+  for _, start in ipairs(pts) do
+    if not seen[start] then
+      local stack, n = { start }, 0
+      local x0, y0, x1, y1 = w, h, -1, -1
+      seen[start] = true
+      while #stack > 0 do
+        local cur = table.remove(stack)
+        n = n + 1
+        local cx, cy = cur % w, math.floor(cur / w)
+        if cx < x0 then x0 = cx end
+        if cx > x1 then x1 = cx end
+        if cy < y0 then y0 = cy end
+        if cy > y1 then y1 = cy end
+        for dy = -DOT_GAP, DOT_GAP do
+          for dx = -DOT_GAP, DOT_GAP do
+            local nx, ny = cx + dx, cy + dy
+            if nx >= 0 and nx < w and ny >= 0 and ny < h then
+              local k = ny * w + nx
+              if not seen[k] then
+                local i = off + k * 3
+                local r, g, b = d:byte(i, i + 2)
+                if r and is_badge_red(r, g, b) then
+                  seen[k] = true
+                  stack[#stack + 1] = k
                 end
               end
             end
           end
-
-          if next(dirty) and now >= pending_until then
-            local changed = {}
-            local keys = {}
-            for p in pairs(dirty) do keys[#keys + 1] = p end
-            table.sort(keys)
-            for _, p in ipairs(keys) do
-              local h = body_hash(p)
-              if h and h ~= st.hashes[p] then
-                st.hashes[p] = h
-                changed[#changed + 1] = basename(p)
-              end
-            end
-            dirty = {}
-            if #changed > 0 then
-              st.n = st.n + 1
-              local line = string.format(
-                '{"t":"%s","n":%d,"files":["%s"],"src":"db-body"}\n',
-                os.date("%Y-%m-%d %H:%M:%S"), st.n, table.concat(changed, '","'))
-              local f = io.open(EVENTS, "a")
-              if f then f:write(line) f:close() end
-              save_state(st)
-              log("new message #%d via %s", st.n, table.concat(changed, ","))
-              panel(st.n)
-            else
-              log("event(s) settled but body unchanged (checkpoint) -> ignored")
-            end
-          end
-
-          if live <= 0 then
-            log("all watches lost -> rediscover")
-            rebind = true
-          elseif now >= next_scan then
-            local nf = discover()
-            if not same_set(files, nf) then
-              log("db set changed (%d -> %d files) -> rebind", #files, #nf)
-              rebind = true
-            end
-            next_scan = now + REDISCOVER
-          end
         end
-        C.close(ifd)
+      end
+      dots[#dots + 1] = { x0 = x0, y0 = y0, x1 = x1, y1 = y1, n = n }
+    end
+  end
+  return { red = #pts, dots = dots }
+end
+
+local function is_dot(d)
+  local dw, dh = d.x1 - d.x0 + 1, d.y1 - d.y0 + 1
+  return d.n >= DOT_MIN_N
+     and dw >= DOT_MIN_W and dh >= DOT_MIN_W
+     and dw <= DOT_MAX_W and dh <= DOT_MAX_W
+end
+
+-- 有一个「够方、够实、够小」的红块 = 有未读角标
+local function has_badge(st)
+  if not st then return false end
+  for _, d in ipairs(st.dots) do
+    if is_dot(d) then return true end
+  end
+  return false
+end
+
+-- ── 状态 ──────────────────────────────────────────────────────────────────
+-- 只存 { n = 已报条数, unread = 上次采样是否红 }
+-- 兼容旧格式：以前存的是 JSON {"day":..,"n":124,"hashes":{..}}，
+-- 换判据后只认 n 和 unread；旧文件的 n 要接着数下去（否则 bridge 那边 n 突然归零）。
+local function load_state()
+  local s = read_file(STATE) or ""
+  local n = tonumber(s:match("n=(%d+)") or s:match('"n"%s*:%s*(%d+)') or "0") or 0
+  local unread = s:match("unread=(%d)") == "1" or s:match('"unread"%s*:%s*(%d)') == "1"
+  return { n = n, unread = unread }
+end
+
+local function save_state(st)
+  write_file(STATE .. ".tmp", string.format("n=%d\nunread=%d\n", st.n, st.unread and 1 or 0))
+  os.rename(STATE .. ".tmp", STATE)
+end
+
+-- ── 虚拟屏提示（装了才发） ────────────────────────────────────────────────
+local panel_seen = nil
+local function panel(n)
+  if panel_seen == nil then
+    local f = io.open(VFD, "r")               -- 只是探存在性
+    panel_seen = f ~= nil
+    if f then f:close() end
+    if not panel_seen then
+      log("panel %s 不存在（未装 vfdd）-> 只写 %s", VFD, EVENTS)
+    end
+  end
+  if not panel_seen then return end
+  local fd = C.socket(1, 1, 0)
+  if fd < 0 then log("panel FAILED: socket") return end
+  local sa = ffi.new("struct sockaddr_un")
+  sa.sun_family = 1
+  ffi.copy(sa.sun_path, VFD)
+  local tv = ffi.new("struct timeval", { 1, 0 })
+  C.setsockopt(fd, 1, 20, tv, ffi.sizeof(tv))
+  if C.connect(fd, sa, ffi.sizeof(sa)) < 0 then
+    log("panel FAILED: connect %s", VFD)
+    C.close(fd)
+    return
+  end
+  local msg = string.format('{"cmd":"panel","text":"WX %d"}\n', n)
+  C.send(fd, msg, #msg, 0)
+  local buf = ffi.new("char[256]")
+  local r = C.recv(fd, buf, 255, 0)
+  C.close(fd)
+  log("panel 'WX %d' -> %s", n, r > 0 and ffi.string(buf, r):gsub("%s+$", "") or "-")
+end
+
+-- ── 探针模式 ──────────────────────────────────────────────────────────────
+local function probe(path)
+  local d
+  if path then
+    d = read_file(path)
+  else
+    local way = pick_wayland()
+    if not way then log("probe: 找不到 wayland socket（sway/微信没起？）") return 1 end
+    local out = "/tmp/wx-probe" .. tostring(os.time()) .. ".ppm"
+    local ok = grab(way, ROW_X, ROW_Y, ROW_W, ROW_H, out)
+    if not ok then log("probe: grim 抓图失败") return 1 end
+    log("probe: %s", out)
+    d = read_file(out)
+  end
+  if not d then log("probe: 读不到图") return 1 end
+  local w, h = ppm_header(d)
+  local st = scan_red(d)
+  if not st then log("probe: 不是 P6 ppm") return 1 end
+  log("probe: %dx%d 红色像素=%d 连通块=%d -> 未读=%s",
+      w, h, st.red, #st.dots, has_badge(st) and "YES" or "no")
+  for k, d in ipairs(st.dots) do
+    log("  dot#%d x%d..%d y%d..%d %dx%d 像素=%d%s", k, d.x0, d.x1, d.y0, d.y1,
+        d.x1 - d.x0 + 1, d.y1 - d.y0 + 1, d.n, is_dot(d) and " <- 角标" or "")
+  end
+  return 0
+end
+
+-- ── 主循环 ────────────────────────────────────────────────────────────────
+local function main()
+  local st = load_state()
+  log("start: row=%d,%d %dx%d poll=%dms confirm=%d n=%d unread=%d",
+      ROW_X, ROW_Y, ROW_W, ROW_H, POLL_MS, CONFIRM, st.n, st.unread and 1 or 0)
+
+  local way, red_run, said_noway = nil, 0, false
+  while true do
+    -- 没人接 wayland（微信/会话没起）就只等，不猜、不报
+    if not way then
+      way = pick_wayland()
+      if not way then
+        if not said_noway then
+          log("no wayland socket（微信没起？）-> 每 %dms 重探", POLL_MS)
+          said_noway = true
+        end
+      else
+        said_noway = false
+        log("wayland: %s", way)
       end
     end
+
+    if way then
+      if not grab(way, ROW_X, ROW_Y, ROW_W, ROW_H, TMP) then
+        log("grim 失败 -> 重探 wayland")
+        way = nil
+      else
+        local red = has_badge(scan_red(read_file(TMP) or ""))
+        os.remove(TMP)
+        if red then
+          red_run = red_run + 1
+          if red_run >= CONFIRM and not st.unread then
+            st.n = st.n + 1
+            st.unread = true
+            save_state(st)
+            local line = string.format(
+              '{"t":"%s","n":%d,"files":[],"src":"unread-dot"}\n',
+              os.date("%Y-%m-%d %H:%M:%S"), st.n)
+            local f = io.open(EVENTS, "a")
+            if f then f:write(line) f:close() end
+            log("new message #%d（第一行红色未读角标）", st.n)
+            panel(st.n)
+          end
+        else
+          red_run = 0
+          if st.unread then
+            st.unread = false
+            save_state(st)
+            log("未读角标消失 -> 重新武装（已报 %d）", st.n)
+          end
+        end
+      end
+    end
+
+    sleep_ms(POLL_MS)
   end
 end
 
-os.exit(main() or 0)
+-- ── 入口 ──────────────────────────────────────────────────────────────────
+local arg1, arg2 = ...
+if arg1 == "--probe" then
+  os.exit(probe(arg2))
+end
+main()

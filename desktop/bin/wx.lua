@@ -988,78 +988,44 @@ local function chat()
            math.max(120, r.w - x0 - G.CHAT_R), math.max(120, r.h - G.CHAT_TOP - G.CHAT_BOT) }
 end
 
-local function last_bubble_px()
-  local c = chat()
-  local X, Y, W, H = c[1], c[2], c[3], c[4]
-  local out = "/tmp/wx-last" .. UID_SUF .. ".ppm"
-  if not grab(X, Y, W, H, out) then return nil end
-  local d = slurp(out)
-  if not d then return nil end
-  local i = ppm_body(d)
-  if not i then return nil end
-
-  local rowbytes = W * 3
-  local function row(yy)
-    local cnt, sx = 0, 0
-    for xx = 0, W - 1 do
-      local o = i + yy * rowbytes + xx * 3
-      local r, g, b = d:byte(o), d:byte(o + 1), d:byte(o + 2)
-      if is_green(r, g, b) or (r > 251 and g > 251 and b > 251) then
-        cnt = cnt + 1; sx = sx + xx
-      end
-    end
-    return cnt, (cnt > 0) and math.floor(sx / cnt) or nil
-  end
-
-  -- 阈值不能写死。原来定 cnt>=60 是照着「copytest-1705」那种长消息量的，
-  -- 结果短消息（"test" 最宽一行只有 52 个绿像素）整段被跳过，于是往上找到
-  -- 倒数第二条，copy 读回来的永远是上一条。
-  -- 改成：逐行只要见到绿色/纯白就算进气泡（背景是 249 灰，不会误中），
-  -- 靠「连续行」把同一个气泡攒成一段；段内最宽一行还要够宽（>=24）才认，
-  -- 免得把图标、绿点之类的小色块当气泡。
-  local MIN_ROW, MIN_WIDE, GAP = 15, 24, 10
-  local top, bottom, midx, nrow, gap, wide = nil, nil, 0, 0, 0, 0
-  for yy = H - 1, 0, -1 do
-    local cnt, mx = row(yy)
-    if cnt >= MIN_ROW then
-      if not bottom then bottom = yy end
-      top, gap = yy, 0
-      midx, nrow = midx + mx, nrow + 1
-      if cnt > wide then wide = cnt end
-    elseif bottom then
-      gap = gap + 1
-      if gap > GAP then break end        -- 气泡之间的空档，不是同一个气泡了
-    end
-  end
-  if not bottom or nrow == 0 or wide < MIN_WIDE then return nil end
-  return X + math.floor(midx / nrow), Y + math.floor((top + bottom) / 2)
-end
-
--- 最末一条消息的落点：认头像列，不认文字。
--- 微信聊天区最右侧 64px 只有头像：自己发的气泡右沿固定在「窗右-73」（1280 宽窗上
--- 实测 1207），头像右贴窗沿、x 1221..1279 宽 59，两者不重叠；聊天背景是 249 中性
--- 灰、气泡是绿/白，头像是有内容的彩图 —— 所以「非中性灰」这一条就够分开。
--- §5.1 实测（1280x1440）：头像段 y 1252..1286 高 35、气泡段 y 1252..1286 高 35，
--- 上下沿逐像素相同；头像左沿 1221，往左 100px = 1121，正落在气泡 987..1207 中间。
--- 所以：从下往上第一个「高 25..45 行的非灰底段」就是最后一条消息的头像。
--- 为什么不用 OCR 认头像：头像里没有字，100x1230 的纯头像列 OCR 返回 0 个框（实测）。
+-- 最末一条消息的落点：**一次截屏、两路判据，取更靠下的那条**。
+--
+-- 为什么要两路：微信里我方消息头像在右边（窗右 64px），对方消息头像在左列、
+-- 右边那块是空白。早先是「头像路命中就 return，后面两路永远轮不到」，于是
+-- 最后一条若是对方发来的，头像路从下往上扫到的第一段是**上一条我方消息**，
+-- copy 读回的旧文本与上一轮相同，bridge 判定「没新消息」→ 新消息静默漏掉。
+-- 现在两路都算出来，按段的下沿比大小：谁在上面谁是旧消息。
+--
+-- 为什么合成一次截屏：grim 单帧 1.1~1.5s 是**固定延迟、与分辨率无关**，
+-- 分成两次 grim 就白花 1.2s；而头像列本来就在聊天区截图范围内，只要按 x
+-- 划一条分界 AVL —— 左边扫气泡色（绿/纯白），右边 AV_W 宽扫头像。
+--
+-- §5.1/§5.6 实测（1280x1440，2026-12-10）：聊天背景恒 (250,250,250)；
+-- 头像矩形 36x36 恒在 x1221..1256，头像内与背景同色的像素只占 1.5%
+-- （全在圆角抗锯齿边），最稀一行仍有 31 个非背景像素（阈值 AV_MINROW=20）；
+-- 绿气泡右沿只到 x1206，与头像列差 10px 不重叠。
 local AV_W      = 64    -- 头像列宽（气泡右沿在窗右-73，取 64 截不到气泡）
 local AV_HMIN   = 25    -- 头像高度下限（35 是常态，缩略图/圆角会差一两像素）
 local AV_HMAX   = 45    -- 上限：再高说明两段被并成一段了
 local AV_MINROW = 20    -- 一行里至少这么多个非灰底像素才算「这行有头像」
 local AV_GAP    = 4     -- 段内允许的断行（圆角、白衣服会断一两行）
-local AV_DX     = 100   -- 头像左沿往左这么多 = 气泡正文区
+-- 头像左沿往左多少 = 气泡正文区。实测（2026-12-10 14:51，125）：
+--   「1+1=」气泡屏幕 x1140..1212，头像左沿 1221，气泡右沿距头像左沿只有 9px。
+--   早先写 100（假设气泡很宽）→ 落点 1121 掉到气泡左边的空白区，
+--   **右键不弹菜单**，menu_win 抓到的是页面别的灰块（1432..1438 高 7），
+--   copy 恒失败、bridge 全记「取不到正文」。
+--   取 35：头像左沿-35 落在最短气泡（约 72px 宽）的中心偏右，长气泡更不可能落空。
+local AV_DX     = 35    -- 头像左沿往左这么多 = 气泡正文区
 
-local function last_avatar_px()
+local function last_msg_px()
   local r = win()
-  local X = r.x + r.w - AV_W
-  local Y = r.y + G.CHAT_TOP
-  local W = AV_W
-  -- 下沿卡到窗底-150：再往下是输入框上边框 y=1299、底栏图标行 y=1397..1420、
-  -- 下边框 y=1429，在本列里全是「非灰底」，不截就会被当成一个头像。
-  local H = r.h - G.CHAT_TOP - G.CHAT_BOT
-  if W < 8 or H < 120 then return nil end
-  local out = "/tmp/wx-av" .. UID_SUF .. ".ppm"
+  local c = chat()
+  local X, Y, W, H = c[1], c[2], c[3], c[4]
+  local AVL = (r.x + r.w - AV_W) - X        -- 头像列左界（图内坐标）
+  if AVL < 120 or AVL >= W - 20 then AVL = W - AV_W end   -- 窗比预期窄时的兜底
+  if W < 120 or H < 120 then return nil end
+
+  local out = "/tmp/wx-last" .. UID_SUF .. ".ppm"
   if not grab(X, Y, W, H, out) then return nil end
   local d = slurp(out)
   if not d then return nil end
@@ -1072,7 +1038,7 @@ local function last_avatar_px()
     return d:byte(o), d:byte(o + 1), d:byte(o + 2)
   end
   -- 头像里有天空、白衣服这类近白块，所以不能判「暗」，只能判「不是中性灰」：
-  -- 纯白头像(255,255,255) 与灰底(249,249,249) 差 6，够开；再要求三通道相等才算底，
+  -- 纯白头像(255,255,255) 与灰底(250,250,250) 差 5，够开；再要求三通道相等才算底，
   -- 偏色的底也漏不过去。
   local function head(xx, yy)
     local rr, g, b = at(xx, yy)
@@ -1082,51 +1048,100 @@ local function last_avatar_px()
     return true
   end
 
-  local cnt = {}
-  for yy = 0, H - 1 do
-    local c = 0
-    for xx = 0, W - 1 do if head(xx, yy) then c = c + 1 end end
-    cnt[yy] = c
-  end
-
-  -- 从下往上收段。实测连续两条消息的头像之间空 20 行（1231..1252），
-  -- 所以 AV_GAP 只用来接圆角断行，不会把两条消息并成一条。
-  local segs, cur = {}, nil
-  for yy = H - 1, 0, -1 do
-    if cnt[yy] >= AV_MINROW then
-      if not cur then cur = { top = yy, bot = yy, gap = 0 } end
-      cur.top, cur.gap = yy, 0
-    elseif cur then
-      cur.gap = cur.gap + 1
-      if cur.gap > AV_GAP then segs[#segs + 1] = cur; cur = nil end
+  -- 路一：头像列。返回 落点x, 落点y, 段下沿
+  local function avatar_pt()
+    local cnt = {}
+    for yy = 0, H - 1 do
+      local n = 0
+      for xx = AVL, W - 1 do if head(xx, yy) then n = n + 1 end end
+      cnt[yy] = n
     end
-  end
-  if cur then segs[#segs + 1] = cur end
-
-  for _, s in ipairs(segs) do
-    local h = s.bot - s.top + 1
-    if h >= AV_HMIN and h <= AV_HMAX then
-      -- 头像左沿：段内至少 60% 的行有东西的最左一列（圆角会啃掉角上几行）
-      local need, left = math.max(3, math.floor(h * 0.6)), nil
-      for xx = 0, W - 1 do
-        local c = 0
-        for yy = s.top, s.bot do if head(xx, yy) then c = c + 1 end end
-        if c >= need then left = xx; break end
+    -- 从下往上收段。实测连续两条消息的头像之间空 20 行（1231..1252），
+    -- 所以 AV_GAP 只用来接圆角断行，不会把两条消息并成一条。
+    local segs, cur = {}, nil
+    for yy = H - 1, 0, -1 do
+      if cnt[yy] >= AV_MINROW then
+        if not cur then cur = { top = yy, bot = yy, gap = 0 } end
+        cur.top, cur.gap = yy, 0       -- 从下往上扫，bot 停在建段那一行 = 段下沿
+      elseif cur then
+        cur.gap = cur.gap + 1
+        if cur.gap > AV_GAP then segs[#segs + 1] = cur; cur = nil end
       end
-      if left then
-        local cx = X + left - AV_DX
-        local cy = Y + math.floor((s.top + s.bot) / 2)
-        -- 落点必须还在聊天区里，偏出去宁可让下一路判据接手
-        if cx > r.x + G.SB + 8 and cx < X then
-          trace("头像段 %d..%d 高 %d 左沿 %d → 内容落点 %d,%d",
-            Y + s.top, Y + s.bot, h, X + left, cx, cy)
-          return cx, cy
+    end
+    if cur then segs[#segs + 1] = cur end
+
+    for _, s in ipairs(segs) do
+      local h = s.bot - s.top + 1
+      if h >= AV_HMIN and h <= AV_HMAX then
+        -- 头像左沿：段内至少 60% 的行有东西的最左一列（圆角会啃掉角上几行）
+        local need, left = math.max(3, math.floor(h * 0.6)), nil
+        for xx = AVL, W - 1 do
+          local n = 0
+          for yy = s.top, s.bot do if head(xx, yy) then n = n + 1 end end
+          if n >= need then left = xx; break end
         end
-        trace("头像段 %d..%d 左沿 %d 换算出的落点 %d 越界，跳过", Y + s.top, Y + s.bot, X + left, cx)
+        if left then
+          local cx = X + left - AV_DX
+          local cy = Y + math.floor((s.top + s.bot) / 2)
+          -- 落点必须还在聊天区里，偏出去宁可让气泡路接手
+          if cx > r.x + G.SB + 8 and cx < X + left then
+            trace("头像段 %d..%d 高 %d 左沿 %d → 内容落点 %d,%d（下沿 %d）",
+              Y + s.top, Y + s.bot, h, X + left, cx, cy, Y + s.bot)
+            return cx, cy, Y + s.bot
+          end
+          trace("头像段 %d..%d 左沿 %d 换算出的落点 %d 越界，跳过", Y + s.top, Y + s.bot, X + left, cx)
+        end
+      else
+        trace("跳过非头像段 %d..%d 高 %d", Y + s.top, Y + s.bot, h)
       end
-    else
-      trace("跳过非头像段 %d..%d 高 %d", Y + s.top, Y + s.bot, h)
     end
+  end
+
+  -- 路二：气泡色（绿=我方，纯白=对方）。只在头像列左边扫，免得把头像里的
+  -- 白块算成气泡、把落点 x 平均到头像上。
+  local function bubble_pt()
+    -- 阈值不能写死。原来定 cnt>=60 是照着「copytest-1705」那种长消息量的，
+    -- 结果短消息（"test" 最宽一行只有 52 个绿像素）整段被跳过，于是往上找到
+    -- 倒数第二条，copy 读回来的永远是上一条。
+    -- 改成：逐行只要见到绿色/纯白就算进气泡（背景是 250 灰，不会误中），
+    -- 靠「连续行」把同一个气泡攒成一段；段内最宽一行还要够宽（>=24）才认，
+    -- 免得把图标、绿点之类的小色块当气泡。
+    local MIN_ROW, MIN_WIDE, GAP = 15, 24, 10
+    local top, bottom, midx, nrow, gap, wide = nil, nil, 0, 0, 0, 0
+    for yy = H - 1, 0, -1 do
+      local n, sx = 0, 0
+      for xx = 0, AVL - 1 do
+        local rr, g, b = at(xx, yy)
+        if is_green(rr, g, b) or (rr > 251 and g > 251 and b > 251) then
+          n = n + 1; sx = sx + xx
+        end
+      end
+      if n >= MIN_ROW then
+        if not bottom then bottom = yy end
+        top, gap = yy, 0
+        midx, nrow = midx + math.floor(sx / n), nrow + 1
+        if n > wide then wide = n end
+      elseif bottom then
+        gap = gap + 1
+        if gap > GAP then break end        -- 气泡之间的空档，不是同一个气泡了
+      end
+    end
+    if not bottom or nrow == 0 or wide < MIN_WIDE then return nil end
+    return X + math.floor(midx / nrow), Y + math.floor((top + bottom) / 2), Y + bottom
+  end
+
+  local ax, ay, ab = avatar_pt()
+  local bx, by, bb = bubble_pt()
+  -- 取更靠下的那条；下沿相同时用头像路（我方消息两路本来就对齐，
+  -- 头像路给的落点落在气泡内部，不依赖平均色）。
+  if ax and (not bx or ab >= bb) then
+    trace("最新消息=头像路 下沿 %d（气泡路下沿 %s）", ab, bb or "-")
+    return ax, ay
+  end
+  if bx then
+    trace("最新消息=气泡路 下沿 %d（头像路下沿 %s）→ 最后一条是对方发的",
+      bb, ab or "-")
+    return bx, by
   end
   return nil
 end
@@ -1155,6 +1170,10 @@ local function menu_win(x, y)
 end
 
 -- 右键菜单第一项（Copy）的 y。x 沿用右键点的 x —— 菜单一定盖住它。
+-- 只截一次、只扫一次，认不出就返回 nil。重拍交给调用方（copy_once 的轮询），
+-- 不要把重试埋在两层里：早先这里是 10 次重拍，外面 copy_once 又轮询 8 轮、
+-- copy_last 再重试 3 次 = 一次 copy 最多几十次鼠标事件，一按 esc 就留下
+-- 一串没人接管的点击（2026-12-10 15:01 就是这么点出「退出登录」的）。
 local function menu_first_item_px(x, y)
   local X, Y, W, H = menu_win(x, y)
 
@@ -1212,6 +1231,15 @@ local function menu_first_item_px(x, y)
     if not ctop or (g.bot - g.top) > (cbot - ctop) then ctop, cbot = g.top, g.bot end
   end
   if not ctop then return nil end
+  -- 卡片最低也要装得下一项（实测 5 项菜单 348px、单项也 >=48）。矮于 40 的只能
+  -- 是别的东西的边（实测 grim 抢在菜单绘制前拍，唯一一组是输入框下边框 1432..1438 h=7），
+  -- 拿它找「第一簇暗像素」必然落空还把 trace 搅乱。
+  if cbot - ctop < 40 then
+    if os.getenv("WX_TRACE") then
+      io.stderr:write(string.format("wx[trace]:   卡片最矮一组只有 h=%d（<40），当作菜单还没画出来\n", cbot - ctop + 1))
+    end
+    return nil
+  end
   if os.getenv("WX_TRACE") then
     for _, g in ipairs(mg) do
       io.stderr:write(string.format("wx[trace]:   card grp %d..%d h=%d\n", Y + g.top, Y + g.bot, g.bot - g.top + 1))
@@ -1228,8 +1256,17 @@ local function menu_first_item_px(x, y)
   end
   if not clo or chi - clo < 60 then return nil end
 
-  -- 卡片内第一簇暗像素就是第一项（Copy）。
-  local first, last
+  -- 卡片内第一簇暗像素就是第一项（Copy）。**要把簇收全**，不能见到第一簇就 break：
+  -- 真实右键菜单必然有多项（Copy/Forward/...），只认「一簇」等于放弃了唯一的
+  -- 结构判据 —— 聊天区里任何一块 247 灰（气泡间空隙、卡片边）都能凑出一簇，
+  -- 点下去就点到界面别的地方。实测菜单卡片宽 180（1167..1346），单项高 >=40。
+  if chi - clo < 120 then
+    if os.getenv("WX_TRACE") then
+      io.stderr:write(string.format("wx[trace]:   卡片只有 %d 宽（<120），不像右键菜单\n", chi - clo + 1))
+    end
+    return nil
+  end
+  local clusters, cur = {}, nil
   for yy = ctop, cbot do
     local xs = {}
     for xx = clo + 4, chi - 4 do
@@ -1238,13 +1275,20 @@ local function menu_first_item_px(x, y)
     end
     local mx = xs[math.floor(#xs / 2) + 1]
     if #xs >= 4 and mx and card(mx, yy - 8) and card(mx, yy + 8) then
-      if not first then first = yy end
-      last = yy
-    elseif first then
-      break                              -- 第一项的上下沿之间不会断开
+      if not cur then cur = { top = yy, bot = yy } end
+      cur.bot = yy
+    elseif cur then
+      clusters[#clusters + 1] = cur; cur = nil
     end
   end
-  if not first then return nil end
+  if cur then clusters[#clusters + 1] = cur end
+  if #clusters < 2 then
+    if os.getenv("WX_TRACE") then
+      io.stderr:write(string.format("wx[trace]:   卡片里只收到 %d 簇暗像素（<2），不像右键菜单\n", #clusters))
+    end
+    return nil
+  end
+  local first, last = clusters[1].top, clusters[1].bot
   if os.getenv("WX_TRACE") then
     io.stderr:write(string.format("wx[trace]:   卡片 x %d..%d，第一项 y %d..%d\n",
       X + clo, X + chi, Y + first, Y + last))
@@ -1284,17 +1328,19 @@ end
 --   2. 绿/白气泡段（对外方消息；我方的最后一条永远有右侧头像，先走 1）
 --   3. 底部 200px 小窗 OCR（前两条都没命中时的兜底，4~5s）
 local function last_bubble()
-  local x, y = last_avatar_px()
+  local x, y = last_msg_px()
   if x then return x, y end
-  trace("头像列没认出最后一条，退回气泡色判据")
-  x, y = last_bubble_px()
-  if x then return x, y end
-  trace("气泡色判据也没命中，退回底部小窗 OCR")
+  trace("头像/气泡两路都没命中，退回底部小窗 OCR")
   return last_bubble_ocr(200)
 end
 
--- 右键菜单第一项：直接认 "Copy"/"复制"，认不到再退回 247 卡片色判据。
-local function menu_first_item(x, y)
+-- 右键菜单第一项：**像素优先，OCR 只做兜底**（用户口径 2026-12-10）。
+-- 为什么翻过来：菜单卡片底色恒 247、第一项就是最上面那簇暗像素，判据与文案无关，
+-- 一轮只要 1s grim + 扫一小块；而 OCR 要加载 dict（6623 字）再跑一遍，实测 2~4s，
+-- 且经常把 "Copy" 认成 "Copv"/空 —— 每轮都在等一个注定失败的识别。
+-- OCR 只在像素判据结构异常（卡片没扫到 / 找不到暗像素簇）时才上，
+-- 那时菜单可能换过主题，认字比认色靠谱。
+local function menu_first_item_ocr(x, y)
   local X, Y, W, H = menu_win(x, y)
   local bs = ocr_boxes(X, Y, W, H, "menu")
   if bs then
@@ -1305,9 +1351,18 @@ local function menu_first_item(x, y)
         return b.sy + math.floor(b.h / 2), b.sx + math.floor(b.w / 2)
       end
     end
-    trace("OCR 菜单里没认到 Copy，退回卡片色判据")
+    trace("OCR 菜单里也没认到 Copy")
   end
-  return menu_first_item_px(x, y)
+  return nil
+end
+
+-- 组合入口：像素认一次，认不出再 OCR 一次。copy_once 不走这条 ——
+-- 它要先把「像素截 8 拍」跑完再考虑 OCR（见那里的注释）。
+local function menu_first_item(x, y)
+  local py, px_ = menu_first_item_px(x, y)
+  if py then return py, px_ end
+  trace("像素判据没认出菜单第一项，退回 OCR 认 Copy")
+  return menu_first_item_ocr(x, y)
 end
 
 -- 单次尝试。返回正文（失败返回 nil）。多行消息保留原样，不做 trim 之外的改动。
@@ -1326,14 +1381,26 @@ local function copy_once()
   -- 菜单是异步画的，不是点完就在。实测 150ms 时 grim 抓到的还是旧画面
   -- （PPM 甚至没写完整），250ms 才稳定命中，固定 sleep 就是在赌机器快慢。
   -- 改成轮询抓，直到真的看见卡片里的第一项，最多约 1.6s。
+  --
+  -- 铁律（2026-12-10 15:01 血的教训）：**认不出菜单第一项就一次左键都不点**。
+  -- 菜单弹不出来 / 已经自己关掉时，任何「盲点一下兜底」都会落在界面别处 ——
+  -- 那一轮点出的就是「退出登录」确认框。宁可这一轮失败返回 nil，
+  -- ESC 收菜单，交给上层重新右键。
+  -- 顺序是硬的：**先把像素截满 8 拍**（每拍 1s grim + 扫一小块），全落空才许上 OCR。
+  -- 早先每拍都「像素不中就地转 OCR」，而第一拍几乎必然不中（菜单还没画出来），
+  -- 等于每轮都白跑一次 OCR：实测 11.3s，纯像素路径只要 8.4s。
   local cy, cx
   for _ = 1, 8 do
     ffi.C.usleep(150000)
-    cy, cx = menu_first_item(x, y)
+    cy, cx = menu_first_item_px(x, y)
     if cy then break end
   end
   if not cy then
-    trace("右键菜单第一项没找到")
+    trace("像素 8 拍都没认出菜单，退一次 OCR")
+    cy, cx = menu_first_item_ocr(x, y)
+  end
+  if not cy then
+    trace("右键菜单第一项没找到，ESC 收菜单，本轮不点左键")
     M.key("ESC")
     return nil
   end
@@ -1369,13 +1436,17 @@ function M.copy_last(name)
       trace("copy 前没进到 %q，照旧去抓末气泡", name)
     end
   end
-  for i = 1, 3 do
+  -- 重试上限 2 轮 = 最多 4 次鼠标事件（2 次右键 + 2 次左键）。
+  -- 早先是 3 轮，而且每轮内部还套着 8 次轮询 × 10 次重拍，一次 copy 能点出
+  -- 几十下；中途被打断就会有一串没人接管的点击落到界面上。用户给的预算是
+  -- 「右键 + 左键 + 一次重试」，一次重试本身就要自己的右键 + 左键，所以取 2 轮。
+  for i = 1, 2 do
     local t = copy_once()
     if t ~= nil then
-      if i > 1 then trace("第 %d 次取正文成功", i) end
+      if i > 1 then trace("第 %d 轮取正文成功", i) end
       return t
     end
-    if i < 3 then
+    if i < 2 then
       M.key("ESC")            -- 收掉可能还挂着的右键菜单
       ffi.C.usleep(400000)
       trace("取正文第 %d 次失败，重试", i)

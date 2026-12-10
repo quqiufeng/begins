@@ -24,10 +24,11 @@ local WX     = os.getenv("WX_LUA") or "luajit /opt/desktop/bin/wx.lua"
 local CHAT   = os.getenv("WX_CHAT") or "文件传输助手"   -- 盒子上是中文界面，别再写英文
 local SERVE  = os.getenv("LITE_SERVE_URL") or "http://127.0.0.1:8765"
 local TICK   = tonumber(os.getenv("WX_BRIDGE_TICK") or "1")
--- 不做去重（用户口径 2026-12-10）：有新消息就 open 文件传输助手 → copy 最新一条
--- → 投给 lite。判断「是不是已经发过」是微信检测机制自己的事，这里再比一次
--- last_text 只会把「同一条内容发两遍」的合法消息吞掉（实测：连发两句一样的，
--- 第二句被 60s 窗口当重复跳过，用户以为 bridge 死了）。
+-- 不做任何内容比对（用户口径 2026-12-10）：有新消息就 open 文件传输助手 →
+-- copy 最新一条 → 投给 lite。检测机制数的是**未读红点**（wx-detect 的
+-- src=unread-dot），自己发的消息不产生未读点，所以 n 递增必然是一条没处理过的
+-- 对方消息 —— 再拿正文去比 last_text / 比对「我方已发账本」，只会把合法消息
+-- 吞掉（连发两句一样的，第二句被当重复跳过，用户以为 bridge 死了）。
 
 local ffi = require("ffi")
 ffi.cdef [[
@@ -104,64 +105,14 @@ end
 
 local function load_state()
 	local s = readfile(STATE) or ""
-	local n = tonumber(s:match("n=(%d+)") or "0") or 0
-	local txt = s:match("\ntext=(.*)$") or ""
-	return n, txt
+	return tonumber(s:match("n=(%d+)") or "0") or 0
 end
 
-local function save_state(n, txt)
+local function save_state(n)
 	local f = io.open(STATE, "w")
 	if not f then return end
-	f:write(string.format("n=%d\ntext=%s\n", n, (txt or ""):gsub("\n", " ")))
+	f:write(string.format("n=%d\n", n))
 	f:close()
-end
-
--- ---- 认领「自己刚发出去的回信」 ------------------------------------------
--- 套娃的根源不在 bridge：lite 收到指令后用 wx.lua send 回一句话，这句话立刻
--- 进了微信库，wx-detect 记成「新消息 n+1」，bridge 下一轮照投 —— 于是自己回复
--- 自己的回复。以前的挡法是「正文与上一条相同就跳过」，但那是内容去重，用户连发
--- 两句一样的话会被吞（2026-12-10 明确要求不许这样）。
--- 现在的口径：发送方（wx.lua send）记账，这里只认领「我方发出去的那一笔」。
--- 认领到的这一条丢弃并消费掉；用户发的其它消息（哪怕逐字相同）一条不少。
-local SENT = os.getenv("WX_SENT") or "/home/box/.cache/wx-sent.jsonl"
-local ECHO_TTL = tonumber(os.getenv("WX_BRIDGE_ECHO_TTL") or "300")
-
--- 正文归一化：空白折叠。
--- 为什么要有它：copy 取回的正文和 wx.lua 记账的原文，换行/首尾空格常不一致
--- （12-10 08:22 实测：同一句 223B 正文，账本里带 \n 折行、copy 取回连成一行），
--- 逐字比对必然落空 -> 自己的回信被当成新指令投回来，套娃。
-local function norm(s)
-	if not s then return "" end
-	s = s:gsub("[s\194\160]+", " ")
-	return (s:gsub("^ ", ""):gsub(" $", ""))
-end
-
--- 相似度：字符二元组 Jaccard。OCR 会多字漏字，逐字比对必落空。
-local function sim(a, b)
-	if a == b then return 1 end
-	if not a or not b or #a < 6 or #b < 6 then return 0 end
-	-- 两边都必须先折成集合再算交并，否则重复二元组会被数多次，相似度能超过 1
-	local ga, gb = {}, {}
-	for i = 1, #a - 1 do ga[a:sub(i, i + 1)] = true end
-	for i = 1, #b - 1 do gb[b:sub(i, i + 1)] = true end
-	local inter, na, nb = 0, 0, 0
-	for g in pairs(ga) do
-		na = na + 1
-		if gb[g] then inter = inter + 1 end
-	end
-	for _ in pairs(gb) do nb = nb + 1 end
-	if na + nb == 0 then return 0 end
-	return 2 * inter / (na + nb)
-end
--- 0.45 而不是 0.6：copy 取回常是半截气泡/带 OCR 噪声（实测整句+标点=1.00、
--- 空格差异=0.92、截断+错字=0.54、用户新指令=0.14），0.6 会漏掉截断那种。
--- 再加长度比下限，防短句互撞。
-local SIM_MIN = tonumber(os.getenv("WX_BRIDGE_SIM") or "0.45")
-local function same_text(a, b)
-	if a == b then return true end
-	if not a or not b or #a < 6 or #b < 6 then return false end
-	if math.min(#a, #b) / math.max(#a, #b) < 0.4 then return false end
-	return sim(a, b) >= SIM_MIN
 end
 
 -- 判决台账：每轮「有条新消息 -> 认领掉 / 真投出去」都留一行，谁发完回信想核对
@@ -176,35 +127,6 @@ local function save_claim(n, verdict, txt)
 	f:write(string.format("%d\t%d\t%s\t%s\n", os.time(), n, verdict,
 		(txt or ""):gsub("[\r\n]", " "):sub(1, 80)))
 	f:close()
-end
-
-local function claim_out(text)
-	local raw = readfile(SENT) or ""
-	local want = norm(text)
-	if raw == "" then return false end
-	local keep, hit, now = {}, false, os.time()
-	for line in (raw .. "\n"):gmatch("([^\n]*)\n") do
-		if line ~= "" then
-			local ts, txt = line:match("^(%d+)\t(.*)$")
-			local match = nil
-			if ts and txt then
-				txt = txt:gsub("\\n", "\n")
-				-- 归一化后整句相等，或前 40 字相等（copy 可能被截断）
-				local a, b = norm(txt), want
-				-- (sim() 在下面算，先取出来避免长行嵌套)
-				local same = same_text(a, b)
-				if not hit and same and (now - (tonumber(ts) or 0)) <= ECHO_TTL then
-					hit, match = true, true
-				end
-			end
-			if not match then keep[#keep + 1] = line end
-		end
-	end
-	if hit then
-		local f = io.open(SENT, "w")
-		if f then f:write(#keep > 0 and (table.concat(keep, "\n") .. "\n") or ""); f:close() end
-	end
-	return hit
 end
 
 -- ---- 取正文：先 open 进会话再 copy ---------------------------------------
@@ -582,29 +504,10 @@ if arg and arg[1] == "selftest" then
 end
 
 logf("启动：events=%s chat=%q serve=%s", EVENTS, CHAT, SERVE)
-local DUP_TTL = tonumber(os.getenv("WX_BRIDGE_DUP_TTL") or "180")
--- 回声表：认领成功的那一句正文（归一化）记在这里。账本是一笔一销的，
--- 同一条回显若被 detect 数了两次，第二次就没账可认 —— 2026-12-10 08:26 实测：
--- 08:25:29 认领成功，08:26:12 同样的 223B 正文又被当成新消息投了出来。
-local ECHO_TTL2 = tonumber(os.getenv("WX_BRIDGE_ECHO_TTL") or "300")
-local echoes = {}
-local function echo_seen(body)
-	local k, now = norm(body), os.time()
-	for kk, ts in pairs(echoes) do
-		if now - ts > ECHO_TTL2 then
-			echoes[kk] = nil
-		elseif same_text(kk, k) then
-			return true
-		end
-	end
-	return false
-end
-local function echo_mark(body) echoes[norm(body)] = os.time() end
-local seen_n, last_text = load_state()
-local last_at = os.time()
+local seen_n = load_state()
 -- 起手先落一行 init：lite 想核对去重时 `cat` 永远有内容可读（文件不存在会让它
 -- 以为写坏了去排错）。init 的 epoch 顺便告诉人「bridge 是哪一刻起来的」。
-save_claim(seen_n, "init", last_text)
+save_claim(seen_n, "init", "")
 while true do
 	local n = last_n()
 	-- detect 每随微信会话重启一次，jsonl 的 n 就从 1 重新数（它的基线是本次启动）。
@@ -616,38 +519,22 @@ while true do
 		logf("detect 重启过（n=%d < 上一轮 %d），重置基准", n, seen_n)
 		seen_n = 0
 	end
-	-- n 变大 = 有新消息（检测机制给判据），拿到就 open→copy→投，不再比对内容。
+	-- n 变大 = 有新消息。判据只有一条：detect 数的是**未读红点**（src=unread-dot），
+	-- 自己发的消息不产生未读点，所以 n 递增必然对应一条没处理过的对方消息，
+	-- 拿到就 open→copy→投，不需要拿正文去猜「这是不是我自己刚回的那句」。
 	if n > seen_n then
 		sleep(0.6) -- 让微信把 WAL 落完、画面稳定
 		local body = grab_body()
 		if body and body ~= "" then
-			if claim_out(body) then
-				-- 自己刚发的回信（wx.lua send 记的账），不是用户指令
-				echo_mark(body)
-				last_text, last_at = body, os.time()
-				logf("新消息 n=%d 认领为我方刚发的回信，丢弃不投递", n)
-				save_claim(n, "claimed", body)
-			elseif echo_seen(body) then
-				logf("新消息 n=%d 是我方已发回信的重放（回声表命中），丢弃不投递", n)
-				save_claim(n, "claimed", body)
-			elseif last_at and norm(body) == norm(last_text)
-				and (os.time() - last_at) <= DUP_TTL then
-				logf("新消息 n=%d 正文与上条完全相同（库抖动/自回显，%ds 内），跳过", n, os.time() - last_at)
-				save_claim(n, "claimed", body)
-			else
-				logf("新消息 n=%d %dB", n, #body)
-				save_claim(n, "delivered", body)
-				deliver(body)
-				last_text = body
-				last_at = os.time()
-				echo_mark(body)
-			end
+			logf("新消息 n=%d %dB", n, #body)
+			save_claim(n, "delivered", body)
+			deliver(body)
 		else
 			logf("新消息 n=%d，但取不到正文（copy 未命中）", n)
 			save_claim(n, "nobody", "")
 		end
 		seen_n = n
-		save_state(seen_n, last_text)
+		save_state(seen_n)
 	end
 	sleep(TICK)
 end
