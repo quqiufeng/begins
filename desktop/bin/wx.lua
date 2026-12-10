@@ -150,8 +150,9 @@ local WIN
 -- 必须逐个「真连一下」挑活的 socket：sway 重启会留死 socket，
 -- 2026-12-09 实测 /run/user/1000 下同时有 .1000.607898.sock（死）和
 -- .1000.693378.sock（活），原来 `ls | head -1` 永远选中死那个 →
--- swaymsg 空输出 → win_rect 返回 nil → 回退成全屏 2560x1440 →
--- 对小窗/别的东西做全屏 OCR + 像素扫描，CPU 打满直到被超时杀掉。
+-- swaymsg 空输出 → win_rect 返回 nil → 按 PANE_W×PANE_H（屏宽/2 × 屏高，
+-- 本机 1280x1440）当矩形用的同时做整屏 OCR + 像素扫描，CPU 打满直到被超时杀掉。
+-- 注：以前这里写「回退成全屏 2560x1440」，那是旧值，早改成屏宽/2 了，注释没跟上。
 local function sway_sock()
   local sk = os.getenv("SWAYSOCK")
   if sk and sk ~= "" then return sk end
@@ -335,8 +336,20 @@ local function win()
   -- grim 会向右多截一块（把 lite 那栏、甚至另一扇空壳窗截进来），geo() 于是在
   -- 别的东西上「量出」侧栏线和 2 个假图标 —— 落点全偏。真实矩形下窗口内坐标
   -- 加 r.x/r.y 就是屏幕坐标，多平铺一格也不影响。
-  WIN = { x = r and r.x or 0, y = r and r.y or 0,
-          w = (r and r.w) or PANE_W, h = (r and r.h) or PANE_H }
+  --
+  -- 拿不到矩形时**绝不静默回退**（2026-12-10 17:0x）：旧代码把 PANE_W×PANE_H
+  -- 当窗口用、照样做换算和点击，还会 `if WIN then return WIN end` 把这个猜测
+  -- 缓存成「量过了」。本机屏宽/2 恰好等于真值所以看不出错，换屏/窗口不在 0,0/
+  -- 多输出时就是整套假坐标，而窗口边界附近正好是「☰→设置→(670,550)」和
+  -- 退出登录确认框「确定(366,755)/取消(486,755)」的地盘 —— 猜的落点能点掉它。
+  -- 现在：回退只用来算「窗口该多大」给 trace 看，trusted=false，click_in_range
+  -- 一律拒发，且不缓存（下次调用重新问 sway，动画/映射间隙过去就能恢复）。
+  if not r then
+    trace("！sway 没报 %s 的窗口矩形：尺寸按屏宽/2 猜成 %dx%d @0,0，"
+      .. "但 trusted=false，本轮一个坐标都不点", app, PANE_W, PANE_H)
+    return { x = 0, y = 0, w = PANE_W, h = PANE_H, trusted = false }
+  end
+  WIN = { x = r.x, y = r.y, w = r.w, h = r.h, trusted = true }
   trace("窗口 %dx%d @%d,%d（屏幕 %dx%d/%s，屏宽/2 应为 %dx%d）",
     WIN.w, WIN.h, WIN.x, WIN.y, SCRW, SCRH, SCR_SRC, PANE_W, PANE_H)
   if r and math.abs(r.w - PANE_W) > PANE_W * 0.05 then
@@ -534,11 +547,24 @@ M.trace = trace   -- trace 定义在文件前部（窗口几何那节要用）
 --   input 聊天输入框            bar  底栏：图标/Send/语音
 --   menu  右键菜单项（另有「离右键点太远就是认错」校验，见 copy_once）
 -- 越界就**丢弃**，绝不夹边界 —— 夹边界正是「右键 +5,+5 被屏幕边缘推回、
--- 落到第 3 项」那类事故的来源，也是「点开底栏菜单第一项=退出登录」的通道。
+-- 落到第 3 项」那类事故的来源。
+-- 退出登录到底在哪（2026-12-10 16:54–16:56 逐帧实测，journalctl -u vmoused
+-- 九条指令 + 九张截图一一对应）：左栏左下 ☰(30,1404) 开出的菜单只有
+-- 聊天文件/聊天记录管理/锁定/意见反馈/设置 五项，**里面没有退出登录**；
+-- 真正入口是 设置(100,1391) → 左栏「账号与存储」→ 账号行右侧按钮 (670,550)
+-- → 确认框「确定」(366,755) /「取消」(486,755)。
+-- 所以误点左栏底部本身不会直接退出，但它会开出「☰ → 设置」这条路，
+-- 退出登录就挂在路尽头 —— 后面任何一次算错的落点都能点掉它。照样一次都不许点。
 local CLICK_TAGS = { chat = true, row = true, input = true, bar = true, menu = true }
 
 local function click_in_range(x, y, tag)
   local r = win()
+  -- 矩形不可信（sway 没报窗口，win() 只给了个猜的框）→ 一律不发。
+  -- 这是最后一道闸：宁可这一轮什么都不做，也不许拿猜的坐标去点。
+  if r.trusted == false then
+    trace("！丢弃 %s %d,%d：窗口矩形不可信（sway 没报），不点", tag, x, y)
+    return false
+  end
   local xmin, xmax = r.x + G.SB + 8, r.x + r.w - 4
   local ok
   if tag == "row" then
@@ -569,7 +595,11 @@ function M.click(x, y, tag)
   return vm(string.format("click %d %d", x, y))
 end
 function M.key(name)     return vm("key " .. name:upper()) end
-function M.dclick(x, y)  return vm(string.format("dclick %d %d", x, y)) end
+-- 双击同样只许落在聊天列（它只在 CLI 排错路径上用，但闸门一致）
+function M.dclick(x, y)
+  if not click_in_range(x, y, "chat") then return false end
+  return vm(string.format("dclick %d %d", x, y))
+end
 -- 右键同样只有一处调用（copy_once），也走聊天正文区判据：右键只该点在气泡上。
 -- 落到侧栏/底栏会弹出「头像/更多」那类菜单 —— 那些菜单的第一项就是「退出登录」，
 -- 只要菜单开得出来，后面任何一次算错坐标的左键都可能把它点掉。不开这个头。
@@ -821,8 +851,9 @@ local function geo()
    -- 微信被平铺成 853 宽时，geo() 一进去就把 win() 的 853 改写成 1280，
    -- 之后再没人知道窗口右沿其实在 853+853=1706 之前。copy_once 的落点校验
    -- 用 r.x + r.w - 4 当右界，于是「1186 落在窗口内」被判为合法 —— 那一下
-   -- 右键打在**相邻那扇微信窗的会话列**里，会话列底部就是三横线「更多」，
-   -- 菜单第一项是「退出登录」（2026-12-10 15:36 实测点出来的就是这个）。
+   -- 右键打在**相邻那扇微信窗的会话列**里，会话列底部就是左栏 ☰。
+   -- （此处原先写「菜单第一项是退出登录」，2026-12-10 16:5x 实测推翻：☰ 菜单
+   -- 只有聊天文件/聊天记录管理/锁定/意见反馈/设置，退出登录在 设置→账号与存储 里。）
    WIN = { x = cd.x, y = cd.y, w = cd.w or PANE_W, h = cd.h or PANE_H }
    if ci > 1 then trace("几何：第 1 扇量不出底栏，换第 %d 扇 @%d,%d", ci, cd.x, cd.y) end
    for attempt = 1, 10 do
@@ -861,7 +892,7 @@ local function tb_ok(r)
   -- 无关（图标 446..603、输入区从侧栏 418 起）。只要窗口右沿还容得下最右那个
   -- 图标，常量就有效。以前按「宽 == 屏宽/2」判，微信被平铺成 853 时判假，
   -- 于是每次都要退到 geo() 截图实测 —— 而 geo() 自己又把窗口改写成 1280，
-  -- 两个错叠起来才点出「退出登录」。
+  -- 两个错叠起来才把落点送到左栏底部（☰ → 设置 → 账号与存储里的退出登录）。
   local last = G.ICON_X[#G.ICON_X]
   return r.w >= last + 40 and r.w > G.SB + 40
 end
@@ -1271,19 +1302,20 @@ local function last_bubble()
   end
   if not x then return nil end
 
-  -- 铁律（2026-12-10 15:01 / 15:24 两次点出「退出登录」的真凶）：
+  -- 铁律（2026-12-10 15:01 / 15:24 两次把落点送进左栏底部的真凶）：
   -- 落点必须落在**聊天列**里，否则一次都不点。
   -- 抓下来的 wx-ocr-menu.*.png 显示的整块是会话列表（顶部还是「魔声&这是个
   -- 吃货 沟通群」「丰主播（抖学）」那些行），由 menu_win 的 X=x-200=20 反推
-  -- 落点 x≈220 —— 也就是气泡定位偏进了左栏。而会话列表底部就是那头像/三横线
-  -- 「更多」按钮，点开第一项正是「退出登录」，这跟菜单认没认出无关：
-  -- 只要右键/左键的**坐标本身**在左栏底部，菜单弹不弹都是在拿微信赌运气。
+  -- 落点 x≈220 —— 也就是气泡定位偏进了左栏。而会话列表底部就是 ☰，
+  -- 点开是 设置 → 账号与存储 → 退出登录 这条链（2026-12-10 16:5x 实测），
+  -- 这跟菜单认没认出无关：只要右键/左键的**坐标本身**在左栏底部，
+  -- 菜单弹不弹都是在拿微信赌运气。
   -- 三级路径（头像/气泡/OCR）都可能偏，所以校验放在出口统一做一次。
   local r = win()
   local xmin, xmax = r.x + G.SB + 8, r.x + r.w - 4
   -- y 必须也在聊天列里：上界是聊天区顶，下界取输入框上边框（chat() 的底）。
-  -- 只卡 x 不够 —— 左栏底部「更多」（三横线）和底栏图标都在 y≈1400 一带，
-  -- x 落在聊天列、y 偏到底栏，照样点开「更多 → 退出登录」。
+  -- 只卡 x 不够 —— 左栏底部 ☰(30,1404) 和底栏图标都在 y≈1400 一带，
+  -- x 落在聊天列、y 偏到底栏，照样会开出 ☰ → 设置 → 退出登录 那条路。
   local c = chat()
   local ymin, ymax = c[2], c[2] + c[4] - 8
   if x < xmin or x > xmax or y < ymin or y > ymax then
@@ -1297,33 +1329,43 @@ end
 -- 右键菜单第一项：**像素优先，OCR 只做兜底**（用户口径 2026-12-10）。
 -- 为什么翻过来：菜单卡片底色恒 247、第一项就是最上面那簇暗像素，判据与文案无关，
 -- 一轮只要 1s grim + 扫一小块；而 OCR 要加载 dict（6623 字）再跑一遍，实测 2~4s，
--- 且经常把 "Copy" 认成 "Copv"/空 —— 每轮都在等一个注定失败的识别。
--- OCR 只在像素判据结构异常（卡片没扫到 / 找不到暗像素簇）时才上，
--- 那时菜单可能换过主题，认字比认色靠谱。
-local function menu_first_item_ocr(x, y)
+-- 菜单第一项「高亮条」判据（键盘路径的门禁，2026-12-10 16:4x 实测）。
+-- 为什么还要判：ENTER 在微信里带着输入框焦点就是「发送消息」，菜单没弹出来时
+-- 按下去就等于替人发一条，绝不能赌。所以 ENTER 前必须看见高亮条。
+-- 高亮色实测 #01c376 / #00c275（r≈0 g≈195 b≈118）；我方绿气泡是 #9df29f
+-- （r≈157），r<60 一刀就把它排掉；底栏发送按钮的绿只有 47px 宽、语音波形更窄，
+-- 而高亮条是整条。实测高亮条只有 152px 宽（#01c376，y 1071..1102，x 1135..1286）：
+-- 菜单开在聊天列右缘，被窗口边界裁掉一半。所以门限取 100，不能像先前那样给 200，
+-- 否则菜单明明弹出来了也永远判不中。
+-- 返回高亮的屏幕 y 与该行绿像素数；判不出返回 nil。
+local function menu_highlight_y(x, y)
   local X, Y, W, H = menu_win(x, y)
-  local bs = ocr_boxes(X, Y, W, H, "menu")
-  if bs then
-    for _, b in ipairs(bs) do
-      local t = b.text:gsub("%s+", "")
-      if t:lower() == "copy" or t == "复制" then
-        trace("OCR 菜单 Copy 行 %d,%d", b.sx + math.floor(b.w / 2), b.sy + math.floor(b.h / 2))
-        return b.sy + math.floor(b.h / 2), b.sx + math.floor(b.w / 2)
-      end
+  local out = "/tmp/wx-menu" .. UID_SUF .. ".ppm"
+  if not grab(X, Y, W, H, out) then return nil end
+  local d = slurp(out)
+  if not d then return nil end
+  local i = ppm_body(d)
+  if not i then return nil end
+  local rowbytes = W * 3
+  local best, besty = 0, nil
+  for yy = 0, H - 1 do
+    local n, o = 0, i + yy * rowbytes
+    for _ = 0, W - 1 do
+      local r, g, b = d:byte(o), d:byte(o + 1), d:byte(o + 2)
+      if r < 60 and g > 170 and b > 60 and b < 160 then n = n + 1 end
+      o = o + 3
     end
-    trace("OCR 菜单里也没认到 Copy")
+    if n > best then best, besty = n, yy end
+  end
+  if besty and best >= 100 then
+    trace("菜单高亮条 y=%d（该行绿 %d px，区域 %dx%d @%d,%d）",
+      Y + besty, best, W, H, X, Y)
+    return Y + besty, best
+  end
+  if os.getenv("WX_TRACE") then
+    io.stderr:write(string.format("wx[trace]:   菜单区没扫到高亮条（最绿的一行只有 %d px）\n", best))
   end
   return nil
-end
-
--- 组合入口（2026-12-10 15:36 / 15:59 两轮修正后的定稿）：**右键菜单只认字**。
--- 用户口径：右键菜单弹出来之后，直接 OCR 认那一行「复制/Copy」，别的都不准。
--- 所以这里不做任何前置判据 —— 不先用像素探「卡片画出来没」，不先扫暗像素簇。
--- 上一版把像素当门禁，结果菜单明明弹出来了，像素判据不中 → OCR 根本没机会跑
--- → 每轮都「没找到第一项」，一次都没复制成功。
--- 只剩最后一道兜底：认出来的行离右键点超过 MENU_W/MENU_H 就判认错，不点。
-local function menu_first_item(x, y)
-  return menu_first_item_ocr(x, y)
 end
 
 -- 单次尝试。返回正文（失败返回 nil）。多行消息保留原样，不做 trim 之外的改动。
@@ -1337,41 +1379,32 @@ local function copy_once()
   trace("最末气泡 %d,%d", x, y)
 
   clip_set(CLIP_SENTINEL)
-  M.right(x, y)
-
-  -- 菜单是异步画的，不是点完就在。实测 150ms 时 grim 抓到的还是旧画面
-  -- （PPM 甚至没写完整），250ms 才稳定命中，固定 sleep 就是在赌机器快慢。
-  -- 改成轮询抓，直到真的看见卡片里的第一项，最多约 1.6s。
-  --
-  -- 铁律（2026-12-10 15:01 血的教训）：**认不出菜单第一项就一次左键都不点**。
-  -- 菜单弹不出来 / 已经自己关掉时，任何「盲点一下兜底」都会落在界面别处 ——
-  -- 那一轮点出的就是「退出登录」确认框。宁可这一轮失败返回 nil，
-  -- ESC 收菜单，交给上层重新右键。
-  -- 菜单是异步画的，OCR 每轮要加载 dict 再跑一次（2~4s），所以只轮询 3 轮：
-  -- 等 300ms 让菜单画完再认，认不到就重拍一张重认，别把重试堆成几十次鼠标事件。
-  local cy, cx
-  for i = 1, 3 do
-    ffi.C.usleep(300000)
-    cy, cx = menu_first_item(x, y)
-    if cy then break end
-    trace("第 %d 轮 OCR 没认到「复制」", i)
-  end
-  if not cy then
-    trace("右键菜单第一项没找到，ESC 收菜单，本轮不点左键")
-    M.key("ESC")
+  if not M.right(x, y) then
+    trace("右键 %d,%d 被判据挡下（不在聊天列），本轮不做", x, y)
     return nil
   end
-  -- 邻近校验：菜单就开在右键点旁边，隔着几百像素认出来的「Copy」一定是认到了
-  -- 窗口别处（会话行标题/工具栏）。宁可这轮不复制，也不许把左键打到别的地方。
-  if math.abs(cx - x) > MENU_W or math.abs(cy - y) > MENU_H then
-    trace("菜单项 %d,%d 离右键点 %d,%d 超出 %dx%d，判定认错，不点", cx, cy, x, y, MENU_W, MENU_H)
-    M.key("ESC")
-    return nil
-  end
-  trace("菜单 Copy 行 %d,%d", cx, cy)
 
-  M.click(cx, cy, "menu")
+  -- 键盘路径（用户口径 2026-12-10 16:4x）：菜单弹出来后不用认字、不用算菜单项
+  -- 坐标，选中第一项再 ENTER —— 第一项恒为「复制」。
+  -- 实测（125/文件传输助手，逐帧截图核对）：右键后菜单「没有」默认选中项，
+  -- 按一次 DOWN 就停在首项「复制」（再 DOWN 才是「放大阅读」）；按 UP 反而
+  -- 从末尾回绕，落「删除」（红字）。所以这里只按一次 DOWN，不按 UP、不数项。
+  -- 顺序自顶向下：复制→放大阅读→翻译→搜一搜→转发→收藏→多选→提醒→引用→删除。
+  -- 早先这条路完全失效，根因不在微信：uinput 设备没声明 103/108 这些 keybit，
+  -- 内核静默丢弃、vmoused 却照样记 exec ok（见 vmouse.lua 的键位声明修复）。
+  ffi.C.usleep(400000)          -- 等菜单画出来（异步）
+  M.key("DOWN")
   ffi.C.usleep(300000)
+
+  -- 门禁：必须看见第一项高亮条才按 ENTER。菜单没弹出时 UP 只落在聊天区（无害），
+  -- 但 ENTER 会顶着输入框焦点把内容发出去 —— 那一发就撤不回，绝不上赌。
+  if not menu_highlight_y(x, y) then
+    trace("没看到菜单第一项高亮，ESC 收场，本轮不按 ENTER")
+    M.key("ESC")
+    return nil
+  end
+  M.key("ENTER")
+  ffi.C.usleep(400000)
 
   local t = clip_get()
   if t == "" or t:find(CLIP_SENTINEL, 1, true) then
@@ -1399,7 +1432,8 @@ function M.copy_last(name)
     if not M.open(name) then
       -- 2026-12-10 16:0x：这里原先是「照旧去抓末气泡」—— open 明明没进去，
       -- 聊天区还是空的，last_bubble 却在空聊天区里瞎定位，落点直接压到底栏，
-      -- 点开「更多」第一项 = 退出登录。进不去就没有正文可取，本轮直接放弃。
+      -- 落点被压到左栏底部 ☰ 一带，等于把「☰ → 设置 → 账号与存储 → 退出登录」
+      -- 这条路摆到屏幕上。进不去就没有正文可取，本轮直接放弃。
       trace("copy 前没进到 %q，不做任何抓取与点击", name)
       return nil
     end
