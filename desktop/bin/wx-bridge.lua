@@ -4,8 +4,8 @@
 -- 三段结构（缺一段就断链）：
 --   1. /opt/desktop/bin/wx-detect.lua 已经在写 /home/box/.cache/wx-newmsg.jsonl
 --      （只记 n 和 WAL 文件名，不带正文）。
---   2. 本脚本：发现 n 变大 → wx.lua copy 取正文（必须先 open 进会话，
---      否则 copy 拿到的是用户当前所在会话的最末一条）。
+--   2. 本脚本：发现 n 变大 → dynamic.lua 取正文（动态调用版：自己 loadfile
+--      wx.lua 拿 M.copy_last，open 进会话也在那里面做，零写死坐标）。
 --   3. 投递：往桌面 lite TUI 的终端写（等效用户打字），TUI 没开时退回
 --      POST http://127.0.0.1:8765/prompt（lite-serve 常驻）。
 --
@@ -20,7 +20,11 @@ local EVENTS = os.getenv("WX_EVENTS") or "/home/box/.cache/wx-newmsg.jsonl"
 local STATE  = os.getenv("WX_BRIDGE_STATE") or "/home/box/.cache/wx-bridge.state"
 local LOG    = os.getenv("WX_BRIDGE_LOG") or "/home/box/.cache/wx-bridge.log"
 local CLAIM  = os.getenv("WX_BRIDGE_CLAIM") or "/home/box/.cache/wx-bridge.claim"
+-- WX 只用来「回发」（wrap_prompt 里告诉 lite 用哪条命令 send），不再用来取正文。
 local WX     = os.getenv("WX_LUA") or "luajit /opt/desktop/bin/wx.lua"
+-- 取正文一律走动态调用：dynamic.lua 自己 loadfile wx.lua 取 M.copy_last，
+-- 不经过命令行 sub 分发，落点/门禁全在 wx.lua 里那一份实现上。
+local DYN    = os.getenv("WX_DYN") or "luajit /opt/desktop/bin/dynamic.lua"
 local CHAT   = os.getenv("WX_CHAT") or "文件传输助手"   -- 盒子上是中文界面，别再写英文
 local SERVE  = os.getenv("LITE_SERVE_URL") or "http://127.0.0.1:8765"
 local TICK   = tonumber(os.getenv("WX_BRIDGE_TICK") or "1")
@@ -134,9 +138,10 @@ end
 -- OCR→像素双路）在微信大重绘时会超过一分钟，bridge 是同步 popen，一旦不返回
 -- 整条链就堵死 —— 2026-12-09 实测：n=41/n=42 到了好几十分钟都没日志，
 -- cgroup 里堆了 3 个 `wx.lua copy`。超时后当「这次没取到」，下一 tick 重试。
+-- 现在被 timeout 掐的是 dynamic.lua（它内部才 loadfile wx.lua）。
 local COPY_TIMEOUT = tonumber(os.getenv("WX_COPY_TIMEOUT") or "75")
 local function copy_last()
-	local out = sh(string.format("timeout %d %s copy", COPY_TIMEOUT, WX), false)
+	local out = sh(string.format("timeout %d %s", COPY_TIMEOUT, DYN), false)
 	if not out then return nil end
 	out = out:gsub("\n$", "")
 	if out == "" then return nil end
@@ -154,10 +159,9 @@ end
 
 local function grab_body()
 	-- 用户口径：新消息一律「先打开文件传输助手，再复制最新一条」。
-	-- 先 copy 一遍再 open 的老路子会读到「上一轮留在屏幕上的别的会话」，
-	-- 而且多花一次 grim+OCR；直接进会话更确定。
-	sh(WX .. " open " .. shq(CHAT), false)
-	sleep(0.4)
+	-- 这件事 dynamic.lua 自己做了：M.copy_last(name) 里 open 在 copy 之前，
+	-- 进来之前先 header_is 认标题，已经在里面就一次都不点。
+	-- 所以这里不再单独发 open（省一次 wx.lua 冷启动 + 一次标题 OCR）。
 	return copy_last()
 end
 
@@ -320,7 +324,7 @@ local function wrap_prompt(body)
 	-- 路径必须写死绝对路径、并且把「在哪台机器上」说清楚。
 	-- 只写「kernel 封装的 wx.lua」的后果：lite 在盒子上，没有 kernel 仓库，
 	-- 找不到那个文件，于是调自己自带的 wechat 工具（或干脆不调），微信那头没回音。
-	-- 这里的 WX 就是本脚本自己用来取正文的那条命令，两边必须是同一个文件。
+	-- WX 是回发入口（wx.lua send），取正文走 dynamic.lua，两者都指向同一个 wx.lua。
 	return string.format(
 		"【微信来消息】不是用户打字，是微信会话「%s」收到的新消息，请当指令执行：%s"
 		.. " —— 做完后必须把结果发回微信。唯一发消息入口就是盒子上这个脚本（绝对路径，别用别的 wechat 工具）："
