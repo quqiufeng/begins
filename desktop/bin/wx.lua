@@ -15,7 +15,7 @@
 --   4. 整串 "File Transfer" 在本地一条都不命中，只出互联网建议，点了也进不去。
 --      要么搜 "trans"/"Transfer"，要么按空格切词退化成最后一个词再搜；
 --      命中行按绿色图标动态找 y（不写死：Features 段在顶部时 y≈140，
---      前面插了 Service Accounts 就漂到 260 多），点 (150,y) 进会话。
+--      (150,y) 进会话。
 --
 -- 等待策略：不用固定 sleep。
 --   · 点击/按键走 vmoused 队列，轮询队列排空（usleep 10ms）确认已执行；
@@ -23,12 +23,12 @@
 --     超时才放弃。区域挑有真信号的：光标/高亮/标题/按钮颜色。
 --
 -- 用法：
---   wx.lua open  <会话名>        进会话（点列表第一行）
+--   wx.lua open  [会话名]        进会话（点列表第一行；省略=文件传输助手）
 --   wx.lua send  <会话名> <文字> 进会话并发送（唯一发消息入口）
 --   wx.lua say   <会话名> <文字> 同上，旧名字
 --   wx.lua type  <文字>          只输入不发
 --   wx.lua clear                 清空输入框
---   wx.lua copy                  复制最末一条消息正文（右键 -> 菜单第一项 Copy）
+--   wx.lua copy  [会话名]        复制最末一条正文（省略=文件传输助手，自带进会话）
 --   wx.lua click X Y             点一下（排错用）
 --   wx.lua shot  OUT.png [x y w h]
 --   wx.lua map                   打印坐标表
@@ -242,11 +242,9 @@ local MAP = {
   -- 实测值，故意不叫 first_hit：wx-map.lua 里校准器 OCR 出来的 first_hit
   -- 是「没搜索、没高亮」时的文字框中心（167,126），按下去点在建议行/空白上，
   -- 和这里是两个不同的界面状态。所以另起名字，并在读表后强制成实测值。
-  list_first = { 200,  224 },
+  list_first = { 200,  224 },  -- 仅「搜索后」首行落点，open 不搜索，别拿它当行坐标
   input      = { 1152, 1403 },  -- 聊天输入框
   send       = { 2513, 1409 },  -- Send 按钮（绿色那个）
-  pin_title  = { 140,  104 },   -- 收起态顶部 "NN pinned chats" 标题行（点它展开）
-  pin_hide   = { 167, 1302 },   -- 展开态底部 "Hide pinned chats"（点它收起）
   tool_file  = { 503,  1409 },  -- 工具栏第三个图标：文件夹（发文件/图片）
   dlg_name   = { 1220,  872 },  -- GTK 选择框底部 File name 输入框
 }
@@ -506,60 +504,14 @@ end
 
 --------------------------------------------------------------------- 动作
 
--- 置顶组要先收起，否则整个左侧列表被第一组撑满：
--- 展开时常用会话（File Transfer）被挤到屏幕最底 y≈1356，只剩半行，
--- 后面所有「点会话首行」的坐标全部落空。2026-12-01 用户两次指出这一点。
---
--- 判据（顶部那条=灰字还是彩色头像）和落点（底部 Hide 行的 y 是活的）全在
--- wx-pin.lua，这里只负责抓图。以前两边各写一份同参数实现，改一边忘一边就是
--- 两套真值打架 —— 「状态判不出来还去点」的老病根就是这么来的。
--- 判据拿不到就返回 nil、不点：宁可不收，也不能在不知道状态时乱点。
-local pin = dofile(os.getenv("WX_PIN") or "/opt/desktop/bin/wx-pin.lua")
-
-function M.pin_state()
-  local d = snap(pin.TOP, TMP)
-  if not d then return nil end
-  return pin.state(d, pin.TOP)
-end
-
--- 返回 hx, hy；扫不到就 nil（调用方必须当失败处理，不许拿默认值顶上）
-function M.pin_hide_point()
-  local d = snap(pin.SCAN, TMP)
-  if not d then return nil end
-  return pin.find_hide(d, pin.SCAN)
-end
-
-function M.hide_pinned()
-  local st, r = M.pin_state()
-  if not st then
-    trace("置顶组状态判不出来（抓图失败），跳过收起")
-    return nil
-  end
-  if st == "collapsed" then
-    trace("置顶组已收起 (color=%.4f)", r)
-    return true
-  end
-  local hx, hy = M.pin_hide_point()
-  if not hx then
-    die("找不到 \"Hide pinned chats\" 那一行（底部扫描没有灰字）")
-    return false
-  end
-  trace("Hide pinned chats 落点 %d,%d", hx, hy)
-  M.click(hx, hy)
-  ffi.C.usleep(700000)
-  local st2, r2 = M.pin_state()
-  if st2 == "collapsed" then
-    trace("置顶组已收起 (color %.4f -> %.4f)", r, r2)
-    return true
-  end
-  die(string.format("置顶组没收起（color %.4f -> %s）", r, st2 and string.format("%.4f", r2) or "?"))
-  return false
-end
-
 --------------------------------------------------------------------- 搜本地会话行
 
 -- 会话列表首行卡片的 x 起点（左栏 88，工具栏绿图标在 40，别混）。
 local ROW_X = 88
+
+-- 取消息的落点永远是「文件传输助手」，它常驻列表第一行，不需要谁报名字。
+-- open/copy 的名字参数因此可以省：省了就用它。别的会话要显式给名。
+local DEFAULT_CHAT = "文件传输助手"
 
 -- P6 头是 "P6\n<w> <h>\n<max>\n"，第四个头字段（maxval）后面还有「一个」空白
 -- 才是像素数据。find 循环结束时 i 已经落在那个空白上，必须再 +1 跳过它。
@@ -874,7 +826,20 @@ end
 -- 所以整体重试 3 次，中间把可能残留的菜单 ESC 掉再等一拍。
 -- 注意别把「确实没新消息」当成失败重试：那条路径是 last_bubble 返回 nil，
 -- 重试只会多花 1 秒，然后照样返回 nil，不冤枉。
-function M.copy_last()
+-- header_is / name_hit 定义在下面（第一个要用它的地方是 open），但 copy_last
+-- 比它们早：Lua 的 local 必须先声明后使用，所以这里先把名字占住，下面改成赋值。
+local header_is
+
+function M.copy_last(name)
+  -- copy 不再要求调用方先 open：文件传输助手常驻第一行，自己进去就行。
+  -- 已经在里面时 open 只做一次标题 OCR 就返回（header_is 命中），
+  -- 不会重复点行把右侧重新载入 —— send 那条「点了行→空窗」的坑就是这么来的。
+  if not name or name == "" then name = DEFAULT_CHAT end
+  if not header_is(name) then
+    if not M.open(name) then
+      trace("copy 前没进到 %q，照旧去抓末气泡", name)
+    end
+  end
   for i = 1, 3 do
     local t = copy_once()
     if t ~= nil then
@@ -904,7 +869,7 @@ end
 -- 占位图那块浅灰（约 240）和白底（249）差得不多，早先按「非底色像素占比」
 -- 判定恒为 0，怎么写都判成没选中。
 local HEADER = { 430, 30, 500, 60 }
-local function header_is(name)
+function header_is(name)
   local bs = ocr_boxes(HEADER[1], HEADER[2], HEADER[3], HEADER[4], "hdr")
   if not bs then return false end
   for _, b in ipairs(bs) do
@@ -913,10 +878,23 @@ local function header_is(name)
   return false
 end
 
-local FIRST = rect(ROW_X, 84, ROW_X + 420, 84 + 104)  -- 首行卡片的标题带（已换算到当前窗口）
+-- 首行卡片的标题带。数字是 2026-12-10 07:39 微信**真在主界面**时实测的（盒子登录态
+-- 未掉、会话列表没滚动，2560x1440 全屏 grim + 盒上 wx-ocr.lua）：
+--   行 1「文件传输助手」 框 y=88  h=51 → 中心 113
+--   行 2「出国冲浪群 5D」框 y=140 h=67 → 中心 173      行距 ≈ 60
+-- 带子只圈行 1：中心 113 ± ROW_HALF(26) = 87..139，落在行 1 自己的 88..139 里，
+-- 一个像素都不进行 2（140 起）。
+-- 为什么必须只圈一行：下面认名字用的是 name_hit，但「框中心 → 点击 y」用的是**整带
+-- 吐出来的框**；带子跨两行时 OCR 会把两行都吐出来，一旦首行没识别出目标名，落点就
+-- 顺到第二行去 —— 这正是「发微信消息点到第二行」的由来。
+-- 也别再拿 MAP.list_first(200,224) 当行坐标：那是「打完搜索词 + DOWN 之后」搜索结果
+-- 首行的落点，另一个界面状态；open 早就不搜索了，对它无效。
+local ROW_CY   = 113
+local ROW_HALF = 26
+local FIRST = rect(ROW_X, ROW_CY - ROW_HALF, ROW_X + 420, ROW_CY + ROW_HALF)
 
 function M.open(name)
-  if not name or name == "" then die("open 需要一个会话名") end
+  if not name or name == "" then name = DEFAULT_CHAT end
   if not main_ok() then die(not_main()) end
 
   -- 已经是这个会话就直接回，别再点行。
@@ -1077,7 +1055,10 @@ elseif sub == "say" or sub == "send" then
   local name, text = argv[2], argv[3]
   if not (name and text) then die("用法: wx.lua " .. sub .. " <会话名> <文字>") end
   local ok = M.send(name, text)
-  print(ok and (sub .. " ok") or (sub .. " 未确认（库没写）"))
+  -- ok = 微信库真被写了（M.send 内部走 wait_wal 判据），这就是送达凭证。
+  -- 带上 ts=<epoch>：想让 bridge 的认领台账（wx-bridge.claim 第一列）核对
+  -- 「我这条回信有没有被认领掉」时，只需比大小，不用 sleep 等下一轮日志。
+  print(ok and (sub .. " ok ts=" .. os.time()) or (sub .. " 未确认（库没写）"))
 elseif sub == "file" or sub == "image" then
   local name, path = argv[2], argv[3]
   if not (name and path) then die("用法: wx.lua " .. sub .. " <会话名> <绝对路径>") end
@@ -1093,7 +1074,7 @@ elseif sub == "snap" then
   local ok = M.screenshot(name, region)
   print(ok and "snap ok" or "snap 未确认（message 库没写）")
 elseif sub == "copy" then
-  local t = M.copy_last()
+  local t = M.copy_last(argv[2])
   if t then
     print(t)
   else
@@ -1143,13 +1124,6 @@ elseif sub == "ocr" then
       print(string.format("%d %d %d %d\t%s", b.sx, b.sy, b.w, b.h, b.text))
     end
   end
-elseif sub == "pin" then
-  local st, r = M.pin_state()
-  print(string.format("置顶组 %s (color=%s)", st or "判不出",
-    r and string.format("%.4f", r) or "?"))
-  if argv[2] == "hide" then
-    print(M.hide_pinned() and "已收起" or "未收起")
-  end
 elseif sub == "map" then
   if MAP._source then print("来源 " .. MAP._source) else print("来源 内置兜底") end
   local ks = {}
@@ -1163,7 +1137,7 @@ elseif sub == "map" then
 else
   print([[
 用法:
-  wx.lua open  <会话名>         进会话（点列表第一行）
+  wx.lua open  [会话名]         进会话（点列表第一行；省略=文件传输助手）
   wx.lua send  <会话名> <文字>  进会话并发送
   wx.lua say   <会话名> <文字>  同 send
   wx.lua file  <会话名> <路径>  进会话并发文件/图片
@@ -1172,8 +1146,7 @@ else
   wx.lua type  <文字>           只输入
   wx.lua clear                  清空输入框
   wx.lua key   DOWN|ENTER|ESC   按键
-  wx.lua copy                   复制最末一条消息正文（右键 -> 菜单第一项 Copy）
-  wx.lua pin   [hide]           看/收起置顶组
+  wx.lua copy  [会话名]         复制最末一条正文（省略=文件传输助手，自带进会话）
   wx.lua click X Y              点一下
   wx.lua dclick X Y             双击
   wx.lua shot  OUT.png [x y w h]

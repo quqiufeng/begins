@@ -8,5 +8,4 @@ return {
   first_hit = { 167, 126 },  -- ocr
   input     = { 1152, 1403 },  -- derived
   send      = { 2513, 1409 },  -- ocr
-  pin_header = { 140, 103 },  -- ocr
 }

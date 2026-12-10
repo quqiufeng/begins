@@ -362,8 +362,6 @@ set("search", 164, 54, "default")
 set("first_hit", 150, 136, "default")
 set("input", 1163, 1394, "default")
 set("send", 2518, 1414, "default")
-set("pin_title", 140, 104, "default")
-set("pin_hide", 167, 1302, "default")
 
 -- 0.5 残留状态复位：只点搜索框、清空，不许按 ESC。
 -- ESC 在微信里不是"关搜索框"，是退出登录：实测按两下 ESC 弹出了
@@ -387,56 +385,6 @@ if hit then
   log("search      %d,%d  (ocr '%s')", hit.gx, hit.gy, hit.text)
 else
   log("search      没 OCR 到，用默认 %d,%d", MAP.search[1], MAP.search[2])
-end
-
--- 2. 置顶组状态（必须在搜索前量：搜索下拉框展开后列表首行会变成搜索结果）：不能靠 OCR 找 "pinned" —— 聊天记录里出现过 "hide pinned chats"
--- 这条测试消息，会被当成控件，坐标直接落到聊天气泡上。改成看列表首行：
--- 收起态首行是 "Official Accounts"，展开态首行是置顶的第一条会话。
-local top_items = ocr_region(0, 90, 400, 70, "listtop")
-local first_row = nil
-if top_items then
-  -- 取 y 最小的一条（OCR 顺序不保证，自己挑最上面的）
-  for _, it in ipairs(top_items) do
-    if not first_row or it.gy < first_row.gy then first_row = it end
-  end
-end
-local pinned_open
-if first_row then
-  pinned_open = not find_text({ first_row }, "official accounts")
-  log("列表首行 '%s' @ %d,%d -> 置顶组%s",
-    first_row.text, first_row.gx, first_row.gy, pinned_open and "展开" or "已收起")
-else
-  log("列表首行没读到，置顶状态未知")
-end
-
--- 置顶这一排控件只跟搜索框的相对位置有关，跟列表首行是谁无关：
--- 收起态顶部那行 "NN pinned chats" 实测 search+(30,47)（110,57 -> 140,104）。
--- 展开态底下那行 "Hide pinned chats" 在列表底部，y 随列表高度漂（实测 1302 与 1397
--- 都出现过），所以不写死，抓底部一条带从下往上找灰字行。
-set("pin_title", MAP.search[1] + 30, MAP.search[2] + 47, "derived")
-log("pin_title   %d,%d  (derived: search+(30,47))", MAP.pin_title[1], MAP.pin_title[2])
-
--- 落点扫描复用 wx-pin.lua：wx.lua 运行时用的是同一份实现。
--- 这里再抄一遍的话，改一边忘一边就又变成两套真值（以前吃过这个亏）。
--- 扫描区域固定 {20,1300,340,130}，所以抓图也照它抓。
-local PIN = dofile(os.getenv("WX_PIN") or "/opt/desktop/bin/wx-pin.lua")
-
-local function scan_pin_hide()
-  local r = PIN.SCAN
-  local p = string.format("%s-hidescan.ppm", OUT_PNG)
-  if not shok(string.format("%s grim -t ppm -g '%d,%d %dx%d' %s",
-       WAYLAND_ENV, r[1], r[2], r[3], r[4], shq(p))) then return nil end
-  local f = io.open(p, "rb")
-  if not f then return nil end
-  local d = f:read("*a"); f:close()
-  return PIN.find_hide(d, r)
-end
-local hx, hy = scan_pin_hide()
-if hx then
-  set("pin_hide", hx, hy, "scan")
-  log("pin_hide    %d,%d  (scan: 底部灰字行)", hx, hy)
-else
-  log("pin_hide    底部没扫到灰字行，用默认 %d,%d", MAP.pin_hide[1], MAP.pin_hide[2])
 end
 
 -- 3. 点搜索框、清空、输入
@@ -526,7 +474,7 @@ local lines = {
   string.format("  w = %d, h = %d,", SW, SH),
   string.format("  generated = %q,", stamp),
 }
-for _, name in ipairs({ "search", "first_hit", "input", "send", "pin_title", "pin_hide" }) do
+for _, name in ipairs({ "search", "first_hit", "input", "send" }) do
   local p = MAP[name]
   lines[#lines + 1] = string.format("  %-9s = { %d, %3d },  -- %s", name, p[1], p[2], SRC[name])
 end
@@ -543,7 +491,7 @@ else
   log("已写 %s", MAP_OUT)
 end
 
-for _, n in ipairs({ "search", "first_hit", "input", "send", "pin_title", "pin_hide" }) do
+for _, n in ipairs({ "search", "first_hit", "input", "send" }) do
   print(string.format("%-10s %5d %5d  %s", n, MAP[n][1], MAP[n][2], SRC[n]))
 end
 

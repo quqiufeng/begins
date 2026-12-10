@@ -176,7 +176,6 @@ desktop/deploy/lite-pane.service                /etc/systemd/system/lite-pane.se
 desktop/deploy/wx-session.sh                    /opt/desktop/bin/wx-session.sh                    755
 # 微信卡在登录页时自动点绿按钮（root 侧常驻：点击要 /dev/uinput，box 点不了）
 desktop/bin/wxmouse.lua                         /opt/desktop/bin/wxmouse.lua                      755
-desktop/bin/wx-pin.lua                          /opt/desktop/bin/wx-pin.lua                       644
 # 目录同步：本地目录/  远端目录/  默认权限  find -name 模式（省略=*.lua）
 desktop/core/                                   /opt/desktop/core/                               644
 desktop/ui/                                     /opt/desktop/ui/                                 644
