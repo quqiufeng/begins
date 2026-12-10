@@ -1445,9 +1445,30 @@ do_play() {
 				_vw=1920; _vh=1080
 				say "宽高探测不到，按 1920x1080 保守 1:1 上屏（不做 DPU 缩放）"
 			fi
+			# 小片源不切分辨率：GL 只填「等比放进屏里」那一块矩形，填充量
+			# 随矩形面积走、不随屏走。实测 464x848@30 在 2560x1440 上 fit
+			# 成 787x1440（1.13M px）→ 30.00fps、drop=0、late=0，与切到
+			# 1080p 的 29.87fps 无差别；可切模式会把桌面分辨率改掉、还闪
+			# 一下。所以「放大后占屏 ≤ 1080p」就原地放大，只有真用到接近
+			# 满屏（1080p 源 fit 满 3.7M）才值得切。
+			_rw=0; _rh=0
+			if [ "$SCREEN_W" -gt 0 ] && [ "$SCREEN_H" -gt 0 ] &&
+			   [ "$_vw" -gt 0 ] && [ "$_vh" -gt 0 ]; then
+				if [ "$((SCREEN_W * _vh))" -le "$((SCREEN_H * _vw))" ]; then
+					_rw=$SCREEN_W; _rh=$(( _vh * SCREEN_W / _vw ))
+				else
+					_rh=$SCREEN_H; _rw=$(( _vw * SCREEN_H / _vh ))
+				fi
+			fi
+			_small=0
+			if [ "$_rw" -gt 0 ] && [ "$((_rw * _rh))" -le "$((1920 * 1080))" ]; then
+				_small=1
+				say "输出模式：${_vw}x${_vh} 放大后只占 ${_rw}x${_rh}（≤1080p），保持屏 ${SCREEN_GEO} 不切，GL 放大"
+			fi
 			# 只有"屏上确实有这个尺寸的模式"才切：-M 是纯协商（只读，不抢
 			# master），拿它问一句最准，别自己猜 EDID 里有啥。
-			if [ "$SCREEN_W" -gt 0 ] && [ "$SCREEN_H" -gt 0 ] &&
+			if [ "$_small" = 0 ] &&
+			   [ "$SCREEN_W" -gt 0 ] && [ "$SCREEN_H" -gt 0 ] &&
 			   [ "$_vw" -gt 0 ] && [ "$_vh" -gt 0 ] &&
 			   [ "$((_vw * _vh))" -lt "$((SCREEN_W * SCREEN_H))" ]; then
 				# 跟随目标不一定是片源尺寸：DE33 的 plane 不能缩放
