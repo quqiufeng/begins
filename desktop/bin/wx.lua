@@ -51,6 +51,7 @@ typedef long ssize_t;
 int open(const char *path, int flags);
 ssize_t read(int fd, void *buf, size_t count);
 int close(int fd);
+int flock(int fd, int op);
 ]]
 
 -- wayland socket 不固定：合成器以谁的身份跑就在谁的 /run/user/<uid>/ 下。
@@ -538,8 +539,37 @@ end
 
 --------------------------------------------------------------------- 输入设备
 
+-- 串行闸门（2026-12-10 20:1x）：所有鼠标/键盘都往同一个 /tmp/vmouse.cmd 队列追加，
+-- vmoused 按行顺序执行。两个 wx.lua 进程同时点（bridge 的 copy 撞上人工 luajit -e）
+-- 时，两边的「右键→DOWN→ENTER」会在同一队列里交错，落点全乱 —— 那次
+-- 「确认框一直挂着，最后一下点到确定、微信被登出」就是这么来的。
+-- 用 flock 按**进程**持有：每个 wx.lua 都是短命进程，第一次注入时拿锁，退出即释放，
+-- 拿不到就排队等（默认 20s），等不到宁可死掉也不插队点。
+local LOCK_PATH = os.getenv("WX_LOCK") or "/tmp/vmouse.lock"
+local LOCK_WAIT = tonumber(os.getenv("WX_LOCK_WAIT") or "20000")
+local lock_fd, lock_held = nil, false
+local function lock_take()
+  if lock_held then return end
+  local f = io.open(LOCK_PATH, "a")
+  if f then f:close() end
+  local fd = ffi.C.open(LOCK_PATH, 0)          -- O_RDONLY 也能 flock
+  if fd < 0 then die("打不开锁文件 " .. LOCK_PATH) end
+  local spent = 0
+  while ffi.C.flock(fd, 2 + 4) ~= 0 do         -- LOCK_EX|LOCK_NB
+    if spent >= LOCK_WAIT then
+      ffi.C.close(fd)
+      die(string.format("等 %dms 仍拿不到注入锁 %s：另一个 wx 正在点击，本进程不插队",
+        LOCK_WAIT, LOCK_PATH))
+    end
+    ffi.C.usleep(100000)
+    spent = spent + 100
+  end
+  lock_fd, lock_held = fd, true
+end
+
 -- 追加一行给常驻 vmoused，然后轮询到队列被吃干净（不是固定延时）
 local function vm(line, timeout_ms)
+  lock_take()
   local f = io.open(VM_CMD, "a")
   if not f then die("打不开 " .. VM_CMD .. "（vmoused 没跑？systemctl status vmoused）") end
   f:write(line .. "\n")
@@ -1373,7 +1403,24 @@ end
 -- 菜单开在聊天列右缘，被窗口边界裁掉一半。所以门限取 100，不能像先前那样给 200，
 -- 否则菜单明明弹出来了也永远判不中。
 -- 返回高亮的屏幕 y 与该行绿像素数；判不出返回 nil。
-local function menu_highlight_y(x, y)
+-- 右键**之前**先在同一个矩形拍一张底片。为什么必须有这张：
+-- 「看到品牌绿就按 ENTER」这个判据是假的 —— 设置页「账号与存储」右边那颗
+-- 「退出登录」按钮、确认框的「确定」按钮，用的就是同一个 #01c376。屏幕若停在
+-- 设置页/确认框上，右键点不出菜单，menu_highlight_y 却照样扫到一大片绿、
+-- 判成「菜单已弹出」，ENTER 就把那颗绿按钮按了 —— 这就是 wx.lua 一跑微信就
+-- 退出的机制。颜色本身分不出「菜单高亮条」和「绿色按钮」，只有「这块画面
+-- 变了没有」能分：真弹出菜单，整个 380x560 区域必被卡片盖掉一大片。
+local function menu_snap(x, y, out)
+  local X, Y, W, H = menu_win(x, y)
+  if not grab(X, Y, W, H, out) then return nil end
+  local d = slurp(out)
+  if not d then return nil end
+  local i = ppm_body(d)
+  if not i then return nil end
+  return d, i, X, Y, W, H
+end
+
+local function menu_highlight_y(x, y, before)
   local X, Y, W, H = menu_win(x, y)
   local out = "/tmp/wx-menu" .. UID_SUF .. ".ppm"
   if not grab(X, Y, W, H, out) then return nil end
@@ -1383,24 +1430,67 @@ local function menu_highlight_y(x, y)
   if not i then return nil end
   local rowbytes = W * 3
   local best, besty = 0, nil
+  local band_l, band_r = nil, nil     -- 最宽那一行里绿像素的左右沿（判宽度用）
   for yy = 0, H - 1 do
-    local n, o = 0, i + yy * rowbytes
-    for _ = 0, W - 1 do
-      local r, g, b = d:byte(o), d:byte(o + 1), d:byte(o + 2)
-      if r < 60 and g > 170 and b > 60 and b < 160 then n = n + 1 end
+    local n, o, l, r = 0, i + yy * rowbytes, nil, nil
+    for xx = 0, W - 1 do
+      local rr, g, b = d:byte(o), d:byte(o + 1), d:byte(o + 2)
+      if rr < 60 and g > 170 and b > 60 and b < 160 then
+        n = n + 1
+        if not l then l = xx end
+        r = xx
+      end
       o = o + 3
     end
-    if n > best then best, besty = n, yy end
+    if n > best then best, besty, band_l, band_r = n, yy, l, r end
   end
-  if besty and best >= 100 then
-    trace("菜单高亮条 y=%d（该行绿 %d px，区域 %dx%d @%d,%d）",
-      Y + besty, best, W, H, X, Y)
-    return Y + besty, best
+
+  -- 判据一：颜色与量（沿用实测：#01c376，高亮条 #01c376 单行 100~152 px）
+  if not (besty and best >= 100) then
+    if os.getenv("WX_TRACE") then
+      io.stderr:write(string.format("wx[trace]:   菜单区没扫到高亮条（最绿的一行只有 %d px）\n", best))
+    end
+    return nil
   end
-  if os.getenv("WX_TRACE") then
-    io.stderr:write(string.format("wx[trace]:   菜单区没扫到高亮条（最绿的一行只有 %d px）\n", best))
+
+  -- 判据二：形状。菜单项高亮条是**窄长条**（实测伸出 152 px、被窗口右缘裁掉半截），
+  -- 而设置页的绿按钮是 167x35 的实心块、底栏发送键更小。宽度超过 220 或绿像素
+  -- 铺满整行 → 那是一整片绿色区域（对话框/按钮/背景），不是菜单项。
+  local span = (band_l and band_r) and (band_r - band_l + 1) or 0
+  if span > 220 then
+    trace("菜单区最绿的一行宽 %d px（>220），像按钮/背景不像菜单项，不认", span)
+    return nil
   end
-  return nil
+
+  -- 判据三：**画面必须真的变了**。右键前那张底片里同一位置若有绿（说明屏幕本来
+  -- 就停在设置页/确认框那种带绿控件的界面），且变化量极小 → 菜单没弹出。
+  if before then
+    local bd, bi = before
+    if bd and bi then
+      local changed, total = 0, W * H
+      for p = 0, total - 1 do
+        local o = i + p * 3
+        local q = bi + p * 3
+        local dr = d:byte(o) - bd:byte(q)
+        local dg = d:byte(o + 1) - bd:byte(q + 1)
+        local db = d:byte(o + 2) - bd:byte(q + 2)
+        if dr > 24 or dr < -24 or dg > 24 or dg < -24 or db > 24 or db < -24 then
+          changed = changed + 1
+        end
+      end
+      -- 菜单卡片实测盖掉整块的一半以上；门限取 15%（1/7），远高于抖动、远低于真弹出。
+      local pct = changed * 100 / total
+      if pct < 15 then
+        trace("右键前后菜单区只变了 %.1f%%（<15%%），判定菜单没弹出，不按 ENTER", pct)
+        return nil
+      end
+      trace("菜单区变化 %.1f%%（%d/%d px），菜单确实弹出", pct, changed, total)
+    end
+  end
+
+  trace("菜单高亮条 y=%d（该行绿 %d px，宽 %d，区域 %dx%d @%d,%d）",
+    Y + besty, best, span, W, H, X, Y)
+  return Y + besty, best
 end
 
 -- 单次尝试。返回正文（失败返回 nil）。多行消息保留原样，不做 trim 之外的改动。
@@ -1414,6 +1504,17 @@ local function copy_once()
   trace("最末气泡 %d,%d", x, y)
 
   clip_set(CLIP_SENTINEL)
+
+  -- 右键前先在菜单将要出现的那块矩形拍底片（见 menu_highlight_y 判据三）。
+  -- 拿不到就 fail closed：没有底片就没法区分「菜单弹出」和「屏幕本来就停在
+  -- 带绿色按钮的设置页/确认框」，这一轮宁可不复制。
+  local before_out = "/tmp/wx-menu-before" .. UID_SUF .. ".ppm"
+  local bd, bi = menu_snap(x, y, before_out)
+  if not bd then
+    trace("拍不到右键前的底片（grim 失败），本轮不做，不按 ENTER")
+    return nil
+  end
+
   if not M.right(x, y) then
     trace("右键 %d,%d 被判据挡下（不在聊天列），本轮不做", x, y)
     return nil
@@ -1433,8 +1534,8 @@ local function copy_once()
 
   -- 门禁：必须看见第一项高亮条才按 ENTER。菜单没弹出时 UP 只落在聊天区（无害），
   -- 但 ENTER 会顶着输入框焦点把内容发出去 —— 那一发就撤不回，绝不上赌。
-  if not menu_highlight_y(x, y) then
-    trace("没看到菜单第一项高亮，ESC 收场，本轮不按 ENTER")
+  if not menu_highlight_y(x, y, { bd, bi }) then
+    trace("菜单判据没过（无高亮条／形状不对／画面没变），ESC 收场，本轮不按 ENTER")
     M.key("ESC")
     return nil
   end

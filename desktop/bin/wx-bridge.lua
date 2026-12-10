@@ -507,6 +507,21 @@ if arg and arg[1] == "selftest" then
 	os.exit(0)
 end
 
+-- 代码指纹：bridge 是常驻进程，自身不含任何坐标，所有落点都在 wx.lua 里，
+-- 而 wx.lua 是每次 popen 子进程重新 loadfile 的。所以「bridge 进程老」不等于
+-- 「点的坐标老」——但「磁盘上的 wx.lua 老」就是真老。这两件事历史上混在一起，
+-- 结果是对不准时无从判断该重启 bridge 还是该 scp。启动时把三份文件的 md5 打
+-- 进日志：跟仓库 `md5sum desktop/bin/*.lua` 一比就知道谁旧了。
+do
+	local fp = {}
+	for _, f in ipairs({ "/opt/desktop/bin/wx.lua", "/opt/desktop/bin/dynamic.lua",
+	                     "/opt/desktop/bin/wx-bridge.lua" }) do
+		local out = sh("md5sum " .. shq(f) .. " 2>/dev/null", false)
+		local h = out and out:match("^(%x%x%x%x%x%x%x%x)")
+		fp[#fp + 1] = string.format("%s=%s", f:match("[^/]+$"), h or "?")
+	end
+	logf("代码指纹：%s", table.concat(fp, " "))
+end
 logf("启动：events=%s chat=%q serve=%s", EVENTS, CHAT, SERVE)
 local seen_n = load_state()
 -- 起手先落一行 init：lite 想核对去重时 `cat` 永远有内容可读（文件不存在会让它
