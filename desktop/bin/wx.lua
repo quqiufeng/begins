@@ -1231,132 +1231,6 @@ local function menu_win(x, y)
   return X, Y, MENU_W, MENU_H
 end
 
--- 右键菜单第一项（Copy）的 y。x 沿用右键点的 x —— 菜单一定盖住它。
--- 只截一次、只扫一次，认不出就返回 nil。重拍交给调用方（copy_once 的轮询），
--- 不要把重试埋在两层里：早先这里是 10 次重拍，外面 copy_once 又轮询 8 轮、
--- copy_last 再重试 3 次 = 一次 copy 最多几十次鼠标事件，一按 esc 就留下
--- 一串没人接管的点击（2026-12-10 15:01 就是这么点出「退出登录」的）。
-local function menu_first_item_px(x, y)
-  local X, Y, W, H = menu_win(x, y)
-
-  local out = "/tmp/wx-menu" .. UID_SUF .. ".ppm"
-  if not grab(X, Y, W, H, out) then return nil end
-  local d = slurp(out)
-  if not d then return nil end
-  local i = ppm_body(d)
-  if not i then return nil end
-
-  local rowbytes = W * 3
-  local function at(xx, yy)
-    local o = i + yy * rowbytes + xx * 3
-    return d:byte(o), d:byte(o + 1), d:byte(o + 2)
-  end
-  -- 菜单卡片的底色是 247，聊天区背景是 249，气泡是 255/绿。
-  -- 这里必须卡死在 247 附近「且排除 249」，早先写成 243..251 把聊天背景也
-  -- 算成卡片，结果聊天气泡的文字行先被命中，first 落在窗口顶部，
-  -- 点下去点的是聊天背景，菜单直接被关掉。
-  local function card(xx, yy)
-    if xx < 0 or xx >= W or yy < 0 or yy >= H then return false end
-    local r, g, b = at(xx, yy)
-    return r >= 244 and r <= 248 and g >= 244 and g <= 248 and b >= 244 and b <= 248
-  end
-
-  -- 找出卡片的纵向范围。注意不能「遇到 gap 就 break」：卡片里 Search 和
-  -- Forward 之间有一条分隔线，那一行 247 不足 60 个像素，早先直接 break
-  -- 结果只看到窗口顶上一条 9 行的阴影，卡片根本没扫到。
-  -- 正确做法：先把 >=60 的行收成组，间距 <=6 行（分隔线）的组并起来，
-  -- 再取高度最大的那一组当卡片（阴影组只有几行，自然落选）。
-  local rows = {}
-  for yy = 0, H - 1 do
-    local c = 0
-    for xx = 0, W - 1 do if card(xx, yy) then c = c + 1 end end
-    rows[yy] = c
-  end
-  local gs, cur = {}, nil
-  for yy = 0, H - 1 do
-    if rows[yy] >= 60 then
-      if not cur then cur = { top = yy, bot = yy } end
-      cur.bot = yy
-    elseif cur then
-      gs[#gs + 1] = cur; cur = nil
-    end
-  end
-  if cur then gs[#gs + 1] = cur end
-  local mg = {}
-  for _, g in ipairs(gs) do
-    local last = mg[#mg]
-    if last and g.top - last.bot - 1 <= 6 then last.bot = g.bot
-    else mg[#mg + 1] = { top = g.top, bot = g.bot } end
-  end
-  local ctop, cbot
-  for _, g in ipairs(mg) do
-    if not ctop or (g.bot - g.top) > (cbot - ctop) then ctop, cbot = g.top, g.bot end
-  end
-  if not ctop then return nil end
-  -- 卡片最低也要装得下一项（实测 5 项菜单 348px、单项也 >=48）。矮于 40 的只能
-  -- 是别的东西的边（实测 grim 抢在菜单绘制前拍，唯一一组是输入框下边框 1432..1438 h=7），
-  -- 拿它找「第一簇暗像素」必然落空还把 trace 搅乱。
-  if cbot - ctop < 40 then
-    if os.getenv("WX_TRACE") then
-      io.stderr:write(string.format("wx[trace]:   卡片最矮一组只有 h=%d（<40），当作菜单还没画出来\n", cbot - ctop + 1))
-    end
-    return nil
-  end
-  if os.getenv("WX_TRACE") then
-    for _, g in ipairs(mg) do
-      io.stderr:write(string.format("wx[trace]:   card grp %d..%d h=%d\n", Y + g.top, Y + g.bot, g.bot - g.top + 1))
-    end
-    io.stderr:write(string.format("wx[trace]:   选中卡片 %d..%d\n", Y + ctop, Y + cbot))
-  end
-
-  -- 卡片左右边界：同一行里 247 的最外两列。暗像素只在卡片内部找，
-  -- 否则窗口右侧/下方的任何深色（黑边、头像、缩略图）都会把 median 拽出去。
-  local midy = math.floor((ctop + cbot) / 2)
-  local clo, chi
-  for xx = 0, W - 1 do
-    if card(xx, midy) then clo = clo or xx; chi = xx end
-  end
-  if not clo or chi - clo < 60 then return nil end
-
-  -- 卡片内第一簇暗像素就是第一项（Copy）。**要把簇收全**，不能见到第一簇就 break：
-  -- 真实右键菜单必然有多项（Copy/Forward/...），只认「一簇」等于放弃了唯一的
-  -- 结构判据 —— 聊天区里任何一块 247 灰（气泡间空隙、卡片边）都能凑出一簇，
-  -- 点下去就点到界面别的地方。实测菜单卡片宽 180（1167..1346），单项高 >=40。
-  if chi - clo < 120 then
-    if os.getenv("WX_TRACE") then
-      io.stderr:write(string.format("wx[trace]:   卡片只有 %d 宽（<120），不像右键菜单\n", chi - clo + 1))
-    end
-    return nil
-  end
-  local clusters, cur = {}, nil
-  for yy = ctop, cbot do
-    local xs = {}
-    for xx = clo + 4, chi - 4 do
-      local r, g, b = at(xx, yy)
-      if (r + g + b) / 3 < 150 then xs[#xs + 1] = xx end
-    end
-    local mx = xs[math.floor(#xs / 2) + 1]
-    if #xs >= 4 and mx and card(mx, yy - 8) and card(mx, yy + 8) then
-      if not cur then cur = { top = yy, bot = yy } end
-      cur.bot = yy
-    elseif cur then
-      clusters[#clusters + 1] = cur; cur = nil
-    end
-  end
-  if cur then clusters[#clusters + 1] = cur end
-  if #clusters < 2 then
-    if os.getenv("WX_TRACE") then
-      io.stderr:write(string.format("wx[trace]:   卡片里只收到 %d 簇暗像素（<2），不像右键菜单\n", #clusters))
-    end
-    return nil
-  end
-  local first, last = clusters[1].top, clusters[1].bot
-  if os.getenv("WX_TRACE") then
-    io.stderr:write(string.format("wx[trace]:   卡片 x %d..%d，第一项 y %d..%d\n",
-      X + clo, X + chi, Y + first, Y + last))
-  end
-  return Y + math.floor((first + last) / 2), X + math.floor((clo + chi) / 2)
-end
 
 --------------------------------------------------------------------- 落点三级
 
@@ -1407,8 +1281,14 @@ local function last_bubble()
   -- 三级路径（头像/气泡/OCR）都可能偏，所以校验放在出口统一做一次。
   local r = win()
   local xmin, xmax = r.x + G.SB + 8, r.x + r.w - 4
-  if x < xmin or x > xmax then
-    trace("落点 %d,%d 掉出聊天列（%d..%d），本轮不点", x, y, xmin, xmax)
+  -- y 必须也在聊天列里：上界是聊天区顶，下界取输入框上边框（chat() 的底）。
+  -- 只卡 x 不够 —— 左栏底部「更多」（三横线）和底栏图标都在 y≈1400 一带，
+  -- x 落在聊天列、y 偏到底栏，照样点开「更多 → 退出登录」。
+  local c = chat()
+  local ymin, ymax = c[2], c[2] + c[4] - 8
+  if x < xmin or x > xmax or y < ymin or y > ymax then
+    trace("落点 %d,%d 掉出聊天列（x %d..%d, y %d..%d），本轮不点",
+      x, y, xmin, xmax, ymin, ymax)
     return nil
   end
   return x, y
@@ -1517,7 +1397,11 @@ function M.copy_last(name)
   if not name or name == "" then name = DEFAULT_CHAT end
   if not header_is(name) then
     if not M.open(name) then
-      trace("copy 前没进到 %q，照旧去抓末气泡", name)
+      -- 2026-12-10 16:0x：这里原先是「照旧去抓末气泡」—— open 明明没进去，
+      -- 聊天区还是空的，last_bubble 却在空聊天区里瞎定位，落点直接压到底栏，
+      -- 点开「更多」第一项 = 退出登录。进不去就没有正文可取，本轮直接放弃。
+      trace("copy 前没进到 %q，不做任何抓取与点击", name)
+      return nil
     end
   end
   -- 重试上限 2 轮 = 最多 4 次鼠标事件（2 次右键 + 2 次左键）。
