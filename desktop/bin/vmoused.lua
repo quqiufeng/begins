@@ -244,6 +244,11 @@ local function drain()
       if not called then
         log("指令 %q 抛错：%s", line, tostring(res)); badn = badn + 1
       elseif res then
+        -- 逐条记录**真实执行的指令和坐标**：只统计条数等于没有日志。
+        -- 2026-12-10 15:23 微信左下角被点出「退出登录」确认框，屏幕上
+        -- 确实多出 8 次点击，但日志只有 "exec ok 1 行"，查不出是谁点的、
+        -- 点的哪里，只能靠猜。以后每条都落，坐标一亮就知道落点对不对。
+        log("do %s", line)
         okn = okn + 1
       else
         -- execute 明确说不认识：绝不能再报 ok，否则 "key ESC" 这种
