@@ -438,22 +438,16 @@ local function main()
   log("start: row=%d,%d %dx%d poll=%dms confirm=%d n=%d unread=%d",
       ROW_X, ROW_Y, ROW_W, ROW_H, POLL_MS, CONFIRM, st.n, st.unread and 1 or 0)
 
-  -- 启动就把 OCR 模型读进来，而不是等第一条消息的上升沿才 dofile。
-  -- 2026-12-11 20:11 实测（盒上 drop_caches 后）：dofile 加载 1.08s，**首次
-  -- boxes() 4.5s**；这两笔原来全压在「红点亮起 -> 过名字门」那一下，用户看到
-  -- 的就是「发了两条消息没反应」。detect 是常驻的，在这里付一次，之后每轮只花
-  -- 一次推理钱；顺带把 .so/词表/模型的页缓存焐热，wx-bridge 那个短命进程
-  -- dofile 同一份文件时也快（两进程共享只读页）。
-  -- 名字门不是必需的（判不出就放行），所以这里加载失败也不退出，只记一行。
-  do
-    local t0 = os.clock()
-    local m = ocr()
-    log("OCR 预热：%s（%.2fs）", m and "就绪" or "不可用，名字门跳过", os.clock() - t0)
-  end
-
   -- gate：这一轮红点的名字门结论（nil=还没判/判不出，true=认，false=明确是别的会话）。
   -- 红点一直亮时不能每 2s 都 OCR 一遍，所以判一次就缓存，红点消失才清零。
-  local way, red_run, said_noway, gate = nil, 0, false, nil
+  -- warmed：OCR 预热只做一次，且**等微信起来（wayland socket 出现）之后**才做。
+  -- detect 是开机就常驻的，那时候微信还没起、warmup 白读 1.1s 模型，一点用没有；
+  -- 真正需要模型的时刻是「red 上升沿 -> 过名字门」，所以把预热挂在 socket 出现
+  -- 那一刻：1.08s 的 dofile 从「用户发消息后的关键路径」挪到「微信刚起来的空闲
+  -- 时刻」，顺带焐热 .so/词表/模型页缓存，wx-bridge 那个短命进程 dofile 同一份
+  -- 文件时也快（两进程共享只读页）。
+  -- 名字门不是必需的（判不出就放行），所以预热失败也不退出，只记一行。
+  local way, red_run, said_noway, gate, warmed = nil, 0, false, nil, false
   while true do
     -- 没人接 wayland（微信/会话没起）就只等，不猜、不报
     if not way then
@@ -466,6 +460,14 @@ local function main()
       else
         said_noway = false
         log("wayland: %s", way)
+        -- 微信刚起来，趁现在（用户还没发消息）把模型读进内存。
+        -- 失败不退出：名字门判不出本来就放行。
+        if not warmed then
+          warmed = true
+          local t0 = os.clock()
+          local m = ocr()
+          log("OCR 预热：%s（%.2fs）", m and "就绪" or "不可用，名字门跳过", os.clock() - t0)
+        end
       end
     end
 
