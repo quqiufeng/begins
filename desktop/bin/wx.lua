@@ -1383,9 +1383,14 @@ local function last_msg_px()
       local n, sx = 0, 0
       for xx = 0, AVL - 1 do
         local rr, g, b = at(xx, yy)
-        -- 只认对方气泡（纯白 >251）。我方是绿气泡（is_green），必须排除：
-        -- 最后一条常常是 lite 自己的回复，认绿就等于把回声复制回来当用户新消息。
-        if rr > 251 and g > 251 and b > 251 then
+        -- 2026-12-11：原来只认对方纯白气泡（>251），把绿气泡（is_green）排除掉，
+        -- 理由是「最后一条常常是我的回复」。但「文件传输助手」这个会话里
+        -- **手机发来的消息同步下来也是右侧绿气泡**，白气泡一个都没有
+        -- （实测整块聊天区纯白像素最多的一行只有 3 个），于是 bubble_pt 恒空、
+        -- last_bubble 恒 nil、copy 永远取不到正文。
+        -- 改成绿/白都认：取最靠下那一段就是屏幕上的最新一条。
+        -- 回声（我自己刚发出去的回复）由 bridge 按正文内容去重，不靠颜色分敌我。
+        if (rr > 251 and g > 251 and b > 251) or is_green(rr, g, b) then
           n = n + 1; sx = sx + xx
         end
       end
@@ -1403,11 +1408,10 @@ local function last_msg_px()
     return X + math.floor(midx / nrow), Y + math.floor((top + bottom) / 2), Y + bottom
   end
 
-  -- 只要对方最新一条（白气泡）。右侧头像列是我方头像，头像路扫到的
-  -- 第一条往往就是 lite 自己的回复，所以这条路直接不用，免得把回声当新消息。
+  -- 最靠下的那一段气泡（绿或白）= 屏幕上的最新一条消息。
   local bx, by, bb = bubble_pt()
   if bx then
-    trace("最新消息=对方白气泡 下沿 %d → %d,%d", bb, bx, by)
+    trace("最新消息气泡 下沿 %d → %d,%d", bb, bx, by)
     return bx, by
   end
   return nil
@@ -1442,43 +1446,14 @@ end
 
 local TIME_ONLY = "^%d?%d:%d%d$"
 
--- 兜底才用 OCR，而且只扫聊天区**底部一条**（862x200 实测 4~5s）。
--- 早先是「整块聊天区 OCR 优先」：840x1230 一块 OCR 实测 33s，加 grim 1s，
--- 一条消息端到端 44s，桥的 COPY_TIMEOUT=75 都要摸到了。头像判据跟文字无关，
--- 所以 OCR 退成最后一路。
-local function last_bubble_ocr(band)
-  local c = chat()
-  local h = math.min(c[4], band or 200)
-  local bs = ocr_boxes(c[1], c[2] + c[4] - h, c[3], h, "bubble")
-  if not bs then return nil end
-  local best
-  for _, b in ipairs(bs) do
-    local t = b.text:gsub("%s+", "")
-    -- 居中时间戳 HH:MM 是分隔符不是消息，认它就会点到两条消息中间
-    -- 另：只要对方气泡。我方绿气泡在聊天区右半边，落点 x 超过 70% 一律跳过，
-    -- 不然兜底这一路又会把 lite 自己的回复当成新消息。
-    if t ~= "" and not t:match(TIME_ONLY)
-       and (b.sx + math.floor(b.w / 2)) < c[1] + c[3] * 0.7 then
-      if not best or (b.sy + b.h) > (best.sy + best.h) then best = b end
-    end
-  end
-  if not best then return nil end
-  trace("OCR 兜底 %q @ %d,%d", best.text,
-    best.sx + math.floor(best.w / 2), best.sy + math.floor(best.h / 2))
-  return best.sx + math.floor(best.w / 2), best.sy + math.floor(best.h / 2)
-end
-
--- 最末气泡落点三级：
---   1. 头像列（判据是「非中性灰」，不认字，1s grim + 扫 64x1230）
---   2. 绿/白气泡段（对外方消息；我方的最后一条永远有右侧头像，先走 1）
---   3. 底部 200px 小窗 OCR（前两条都没命中时的兜底，4~5s）
+-- 最末气泡落点：只剩像素一路（2026-12-11 按用户要求删掉 OCR 兜底）。
+--   last_msg_px 里只有 bubble_pt：绿/白气泡都认，取最靠下那一段 = 最新一条。
 local function last_bubble()
   local x, y = last_msg_px()
   if not x then
-    trace("头像/气泡两路都没命中，退回底部小窗 OCR")
-    x, y = last_bubble_ocr(200)
+    trace("气泡路没命中，本轮不点（OCR 兜底已按用户要求移除）")
+    return nil
   end
-  if not x then return nil end
 
   -- 铁律（2026-12-10 15:01 / 15:24 两次把落点送进左栏底部的真凶）：
   -- 落点必须落在**聊天列**里，否则一次都不点。
@@ -1563,9 +1538,12 @@ local function menu_highlight_y(x, y, before)
         changed = changed + 1
       end
     end
-    -- 菜单卡片实测盖掉整块的一半以上；门限取 15%（1/7），远高于抖动、远低于真弹出。
+    -- 门限别照抄旧注释的「盖掉整块一半以上」。2026-12-11 15:19 实测：380x560
+    -- 的抓图矩形里右键菜单只占 13.48%（changed=28676/212800），旧门限 15% 于是
+    -- 判成「菜单没弹出」→ 一个键都不按 → copy 恒失败 → bridge 每轮「取正文失败
+    -- 3 次全败」，游标停在 0，新消息永远进不来。抖动只有零点几个百分点，8% 够。
     changed_pct = changed * 100 / total
-    appeared = changed_pct >= 15
+    appeared = changed_pct >= 8
   end
   local best, besty = 0, nil
   local band_l, band_r = nil, nil     -- 最宽那一行里绿像素的左右沿（判宽度用）
@@ -2025,7 +2003,11 @@ local function find_dlg_con(r)
     local at = j:find('"id":%s*' .. id, 1)
     local seg = at and j:sub(at, at + 2000) or ""
     local w, h = seg:match('"width":%s*(%d+),%s*"height":%s*(%d+)')
-    local is_wx = seg:find('"app_id":%s*"wechat"', 1, true) ~= nil
+    -- 注意：这里第三个参数**不能**给 true。给了 true 就是 plain find，%s* 被当
+    -- 字面量去匹配，永远 nil → is_wx 恒 false → 「浮窗永远不存在」→ cancel_exist
+    -- 恒返回 absent，一个键都不发，框就一直挂着。2026-12-11 15:17 实测：
+    -- 树里 floating_con id=8 330x214，plain_find=nil，pattern_find=1260。
+    local is_wx = seg:find('"app_id":%s*"wechat"') ~= nil
     if is_wx and w and tonumber(w) < lim and tonumber(h) < r.h then
       return tonumber(id), true
     end
