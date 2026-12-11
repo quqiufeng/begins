@@ -1877,6 +1877,109 @@ local function list_rows()
   return rows
 end
 
+------------------------------------------------------------------ 取消「退出登录」
+-- 用户口径（2026-12-11 12:4x）：屏上挂着「退出登录后将无法收到新消息，确定退出
+-- 登录？」时，**不许用鼠标点「取消」**。那个框的「确定」是 green 按钮，和菜单
+-- 高亮条、发送键同一种绿（#01c376）；落点差一格就点成「确定」，微信当场登出 ——
+-- 12-10 16:56、12-11 12:48 两次掉登录都是这么掉的。收掉它的唯一稳手段是键盘
+-- ESC：Qt 模态框的 ESC 语义恒定是「取消」，与窗口多宽、被平铺成几栏、按钮压在
+-- 哪个像素全无关。
+--
+-- 三处不能省：
+--   1. **先要焦点**。ESC 是键盘事件，只给焦点窗口。wx.lua 由 bridge/后台拉起时
+--      焦点不在微信，那发 ESC 会落到别的窗口（同一发 ESC 在 12-11 12:5x 关掉过
+--      微信主窗）。所以先 main_con + focus，再按键，顺序反了就是盲打。
+--   2. **认字才按键**。只有窗口中间那条带子里 OCR 出「无法收到」「确定退出登录」
+--      这种**模态框独有**的字样才按 ESC。设置页「账号与存储」里也有「退出登录」
+--      三个字，但它不在这条带子里、也不带问句 —— 认字认的是问句。
+--   3. **认不出就一个键都不发**（返回 "absent"）。不许「顺手按一下」——
+--      盲 ESC 在微信里的语义是「关掉当前这层」，退到底就是关主窗。
+local EXIST_PAT = { "无法收到", "确定退出登录", "确定退出" }
+
+-- 确认框恒居中（12-10 实测：853 宽的窗口里 确定(366,755)/取消(486,755)，
+-- 中轴 426 = w/2），所以按比例取窗口中间一条带子，与分辨率/平铺栏数无关。
+local function exist_band(r, grow)
+  local w = math.floor(r.w * 0.62)
+  local h = math.floor(r.h * (grow and 0.34 or 0.18))
+  return r.x + math.floor((r.w - w) / 2), r.y + math.floor((r.h - h) / 2), w, h
+end
+
+-- 认这条带子里有没有「退出登录」问句。返回 命中的整行文字 / nil，第二个值给账本。
+local function exist_hit(r, grow, tag)
+  local x, y, w, h = exist_band(r, grow)
+  local bs = ocr_boxes(x, y, w, h, tag)
+  if not bs then return nil end
+  local acc = {}
+  for _, b in ipairs(bs) do
+    local t = (b.text or ""):gsub("%s+", "")
+    if t ~= "" then acc[#acc + 1] = t end
+  end
+  local s = table.concat(acc, "")
+  for _, p in ipairs(EXIST_PAT) do
+    if s:find(p, 1, true) then return s end
+  end
+  return nil, s
+end
+
+-- 把键盘焦点交给微信真实主窗（和 open 同一段逻辑，抽出来给 cancel_exist 用）。
+local function focus_wx()
+  local cid = main_con()
+  local sk = sway_sock()
+  if not (cid and sk) then return false end
+  os.execute(string.format("SWAYSOCK=%s timeout 3 swaymsg '[con_id=%d] focus' >/dev/null 2>&1", sk, cid))
+  ffi.C.usleep(150000)
+  return true
+end
+
+-- 取消「退出登录」确认框。返回：
+--   "cancelled" 确实挂着框，ESC 后认不出问句了（已取消）
+--   "absent"    屏上没有这个框 —— 一个键都没发
+--   "failed"    按了 ESC 框还在（多半焦点没要过来，见账本）
+--   nil         前置条件不成立（窗口不可信 / OCR 不可用 / 不在主界面），一个键都没发
+function M.cancel_exist()
+  local r = win()
+  if not r.trusted then
+    trace("cancel_exist：窗口矩形不可信，一个键都不发")
+    return nil
+  end
+  if not main_ok() then
+    trace("cancel_exist：微信不在主界面（%dx%d），没有可取消的确认框", r.w, r.h)
+    return nil
+  end
+  if not ocr() then
+    trace("cancel_exist：OCR 不可用，认不出框就不按 ESC（盲按会关掉聊天窗/主窗）")
+    return nil
+  end
+
+  local hit = exist_hit(r, false, "exist")
+  if not hit then
+    hit = exist_hit(r, true, "exist2")      -- 有跨行的框，往下多扫一圈再判
+  end
+  if not hit then
+    dbg("cancel_exist：没认出「退出登录」问句 → 一个键都不发")
+    return "absent"
+  end
+  dbg("cancel_exist：认出确认框（%s）→ 要焦点发 ESC", hit)
+
+  if not focus_wx() then
+    trace("cancel_exist：拿不到微信 con_id/焦点，ESC 会打到别的窗口，放弃")
+    return nil
+  end
+
+  for i = 1, 2 do
+    M.key("ESC")
+    ffi.C.usleep(400000)
+    local still = exist_hit(r, true, "exist_after" .. i)
+    if not still then
+      dbg("cancel_exist：第 %d 发 ESC 后确认框已收 → 取消成功", i)
+      return "cancelled"
+    end
+    trace("cancel_exist：第 %d 发 ESC 后框还在（%s），再试一次", i, still)
+  end
+  dbg("cancel_exist：ESC 两发都没收掉 → 交给调用方处置（不点鼠标）")
+  return "failed"
+end
+
 function M.open(name)
   if not name or name == "" then name = DEFAULT_CHAT end
   if not main_ok() then die(not_main()) end
@@ -2155,6 +2258,11 @@ local sub = argv[1]
 if sub == "open" then
   local ok = M.open(argv[2] or "")
   print(ok and "open ok" or "open 未确认（标题未变）")
+elseif sub == "cancel_exist" or sub == "cancel-logout" then
+  -- 只发键盘 ESC，一个鼠标事件都没有（见 M.cancel_exist 头注释）。
+  local res = M.cancel_exist()
+  print(res and ("cancel_exist " .. res) or "cancel_exist 未执行（窗口不可信/OCR 不可用/不在主界面）")
+  if res == "failed" then os.exit(1) end
 elseif sub == "say" or sub == "send" then
   local name, text = argv[2], argv[3]
   if not (name and text) then die("用法: wx.lua " .. sub .. " <会话名> <文字>") end
@@ -2310,6 +2418,7 @@ else
   wx.lua clear                  清空输入框
   wx.lua key   DOWN|ENTER|ESC   按键
   wx.lua copy  [会话名]         复制最末一条正文（省略=文件传输助手，自带进会话）
+  wx.lua cancel_exist          取消挂着的「退出登录」确认框（只发键盘 ESC，不点鼠标）
   wx.lua click  X Y [区]        点一下（区：chat/row/input/bar，默认 chat）
   wx.lua dclick X Y [区]        双击（同上，别拿它点按钮，没有整窗放行那一档）
   wx.lua shot  OUT.png [x y w h]
