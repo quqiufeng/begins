@@ -45,10 +45,11 @@
 --   「点搜索框 -> 打字 -> 下拉里找本地会话行」从来没稳定工作过，已删。
 
 local ffi = require("ffi")
+-- open 声明成变参：带 O_CREAT 时要给 mode（见下方的几何共享页）。
 ffi.cdef [[
 int usleep(unsigned int usec);
 typedef long ssize_t;
-int open(const char *path, int flags);
+int open(const char *path, int flags, ...);
 ssize_t read(int fd, void *buf, size_t count);
 int close(int fd);
 int flock(int fd, int op);
@@ -1048,6 +1049,209 @@ end
 -- 那一刻整个聊天区是一片空白 —— 底栏图标全没了。早先第一版就在这里量到
 -- sb=418 但 toolbar=nil，还把这个半成品缓存下来，于是后面「底栏 1 个图标全试过」
 -- 恒失败、图片永远发不出去。所以：量不全不算数，等它重绘完再量。
+
+-- 几何落盘缓存（2026-12-11）：GEO 只是**进程内**缓存，而 wx.lua 的真实调用形态
+-- 是一条命令一个进程（wx-bridge -> `timeout 75 luajit dynamic.lua`），进程一退
+-- GEO 就没了。于是每条新消息都要重新抓一张整窗图、逐像素扫一遍才拿到侧栏线/
+-- 底栏图标 —— 实测 16.1s 里有 1.7s 纯花在这一步（grim#1 14.85 -> grim#2 16.57，
+-- 中间没有一次 swaymsg，全是 Lua 里扫像素）。
+-- 用户口径：「各种尺寸就启动的时候调用一次就可以了」。所以按**窗口真实矩形**
+-- （x,y,w,h，sway 报的）分条落盘：同一尺寸量一次就够，之后任何进程读文件即可；
+-- 窗口被拖、被平铺成别的宽度、换屏 → 矩形变了 → 键不命中 → 自己重新量一条。
+-- 只认「量全」的样本（有工具栏行且图标数 > 0），跟 GEO 的缓存条件一致；
+-- 落盘值再做一次合理性检查（侧栏线必须在窗口内、图标不能超出右沿），
+-- 坏样本直接丢掉重测，绝不让一条脏记录带偏落点（那条的后果是点进退出登录）。
+-- 强制重测：WX_GEO_REFRESH=1。
+-- 跨进程共享走 ffi mmap(MAP_SHARED)：一条命令一个进程（见上），但几何是
+-- **跨进程只读**的数据 —— 谁先量到谁写，后来的进程直接映射同一页读走。
+-- 文件只当 backing store（一个 4KB 页，常驻 page cache，读它不碰磁盘），
+-- 不再有 open/read/parse：拿到指针就是 cdata，比读文本少一次系统调用和一次
+-- 字符串切分。用户口径：「有缓存就可以了，lua 是单线程的」。
+--
+-- 布局（全 int32，一页装得下）：
+--   wgeo_map_t { magic, ver, pad[6] }  + 8 * wgeo_rec_t
+--   wgeo_rec_t { x,y,w,h, sb,ty,n, seq, icons[16], crc }
+-- 键 = 窗口真实矩形 (x,y,w,h)。窗口换尺寸/换屏/被平铺 → 键不命中 → 自己量一条；
+-- 8 条槽按 seq 淘汰最旧的，多分辨率并存。
+--
+-- 写序：先写字段，**最后**写 crc（x86 store 有序）。读者只认 crc 对得上的记录，
+-- 于是两个进程撞同一槽时最坏结果是「读不到 → 重量一次（1.5s）」，
+-- 绝不会拿半截字段去算落点（那后果是点进退出登录）。单线程进程内没有别的风险：
+-- GEO 一旦填上就再也不进这段代码。
+local GEO_MM     = os.getenv("WX_GEO_MM") or "/home/box/.cache/wx-geo.mm"
+local GEO_REFRESH = os.getenv("WX_GEO_REFRESH") == "1"
+local GEO_SLOTS   = 8
+local GEO_ICONS   = 16
+local GEO_MAGIC   = 0x5747454F            -- 'WGEO'（普通数字：uint32 字段跟
+local GEO_VER     = 1                    --   int64 cdata 比较恒 false，用数字）
+
+ffi.cdef[[
+typedef struct {
+  int32_t  x, y, w, h, sb, ty, n, seq;
+  int32_t  icons[16];
+  uint32_t crc;
+} wgeo_rec_t;
+typedef struct {
+  uint32_t  magic, ver, pad[6];
+  wgeo_rec_t rec[8];
+} wgeo_map_t;
+int ftruncate(int fd, long length);
+void *mmap(void *addr, size_t length, int prot, int flags, int fd, long offset);
+int munmap(void *addr, size_t length);
+char *strerror(int e);
+]]
+
+local GEO_O_RDWR, GEO_O_CREAT, GEO_O_RDONLY = 2, 0x40, 0
+local GEO_PROT_RW, GEO_PROT_R     = 3, 1        -- PROT_READ|PROT_WRITE / PROT_READ
+local GEO_MAP_SHARED              = 1
+
+local geo_map_p, geo_map_w, geo_ro_dead   -- 映射指针、是否可写、只读路径已确认没有文件
+
+local function geo_detach()
+  if geo_map_p then ffi.C.munmap(geo_map_p, ffi.sizeof("wgeo_map_t")) end
+  geo_map_p, geo_map_w = nil, nil
+end
+
+-- 读：只 mmap 一页，不读文件内容。失败一律返回 false（退化成「每次都量」，不报错死）。
+-- 注意**不能把失败一律记住**：同一个进程里先 geo_load（只读、文件还没建 → 失败）
+-- 再 geo_save（要写、本该 O_CREAT 建出来）是正常顺序，记住只读失败就会让
+-- 保存永远走不到 open（2026-12-11 20:32 踩到：errno 显示 Success 而文件根本没建）。
+local function geo_attach(want_write)
+  if geo_map_p then
+    if want_write and not geo_map_w then geo_detach()   -- 只读映射升可写：重开一次
+    else return geo_map_p, geo_map_w end
+  elseif geo_ro_dead and not want_write then
+    return false, false
+  end
+  local size = ffi.sizeof("wgeo_map_t")
+  local fd
+  if want_write then
+    -- 第三个参数必须 ffi.cast 成 int：cdef 里 open 是 `...`，LuaJIT 对变参
+    -- 位置的 Lua number 一律按 double 传，mode=384 到内核手里变成 0
+    -- → 文件落成 `----------`（2026-12-11 20:31 实测踩到）。
+    fd = ffi.C.open(GEO_MM, bit.bor(GEO_O_RDWR, GEO_O_CREAT), ffi.cast("int", 384)) -- 0600
+  end
+  if not fd or fd < 0 then
+    fd = ffi.C.open(GEO_MM, GEO_O_RDONLY)
+  end
+  if not fd or fd < 0 then
+    local e = ffi.string(ffi.C.strerror(ffi.errno()))
+    if not want_write then
+      geo_ro_dead = true                         -- 只读且没文件：本进程不再试（省日志）
+    else
+      trace("几何缓存：%s 建不了/开不了可写（%s），本进程仍用刚量到的值", GEO_MM, e)
+    end
+    return false, false
+  end
+  local prot = GEO_PROT_R
+  if want_write then
+    if ffi.C.ftruncate(fd, size) == 0 then prot = GEO_PROT_RW end
+  end
+  local p = ffi.C.mmap(nil, size, prot, GEO_MAP_SHARED, fd, 0)
+  ffi.C.close(fd)
+  if p == nil or ffi.cast("intptr_t", p) == -1 then
+    return false, false
+  end
+  geo_map_p = ffi.cast("wgeo_map_t *", p)
+  geo_map_w = (prot == GEO_PROT_RW)
+  if geo_map_w and geo_map_p.magic ~= GEO_MAGIC then
+    -- 首次使用（或别人写过一半）：初始化头，记录的 crc 全 0 → 读者一律不认。
+    ffi.fill(geo_map_p.rec, ffi.sizeof("wgeo_rec_t") * GEO_SLOTS)
+    geo_map_p.ver   = GEO_VER
+    geo_map_p.magic = GEO_MAGIC
+  end
+  return geo_map_p, geo_map_w
+end
+
+-- FNV-1a over rec 的前 96 字节（x..seq 共 8 个 int32 + 16 个 icons）
+local geo_crc_off = 4 * 8 + 4 * GEO_ICONS      -- 96
+local function geo_crc(rec)
+  local b = ffi.cast("const uint8_t *", rec)
+  local h = 0x811C9DC5
+  for i = 0, geo_crc_off - 1 do
+    h = bit.bxor(h, b[i])
+    h = bit.tobit(h * 0x01000193)
+  end
+  return h
+end
+
+local function geo_key(r)
+  if not (r and r.trusted ~= false) then return nil end
+  return r.x, r.y, r.w, r.h
+end
+
+local function geo_plausible(g, r)
+  if not (g and g.sb and g.toolbar_y and #(g.icons or {}) > 0) then return false end
+  if g.sb < 100 or g.sb >= r.w - 100 then return false end
+  if g.toolbar_y < r.h / 2 or g.toolbar_y >= r.h then return false end
+  for _, x in ipairs(g.icons) do
+    if x < g.sb or x >= r.w then return false end
+  end
+  return true
+end
+
+local function geo_load(r)
+  if GEO_REFRESH then return nil end
+  local kx, ky, kw, kh = geo_key(r)
+  if not kx then return nil end
+  local m = geo_attach(false)
+  if not m or m.magic ~= GEO_MAGIC then return nil end
+  for i = 0, GEO_SLOTS - 1 do
+    local rec = m.rec[i]
+    if rec.n > 0 and rec.n <= GEO_ICONS and rec.crc == geo_crc(rec)
+       and rec.x == kx and rec.y == ky and rec.w == kw and rec.h == kh then
+      local g = { w = kw, h = kh, sb = rec.sb,
+                  toolbar_y = rec.ty, icons = {} }
+      for j = 0, rec.n - 1 do g.icons[#g.icons + 1] = rec.icons[j] end
+      if geo_plausible(g, r) then
+        trace("几何缓存：共享页 slot %d 命中（%d,%d,%d,%d → sb=%d ty=%d）",
+          i, kx, ky, kw, kh, g.sb, g.toolbar_y)
+        return g
+      end
+      trace("几何缓存：%d,%d,%d,%d 那条不可信（sb=%d ty=%d %d 个图标），丢掉重测",
+        kx, ky, kw, kh, rec.sb, rec.ty, rec.n)
+      return nil
+    end
+  end
+  return nil
+end
+
+local function geo_save(r, g)
+  local kx, ky, kw, kh = geo_key(r)
+  if not kx then return end
+  if not geo_plausible(g, r) then
+    trace("几何缓存：本次样本不合格，不写共享页")
+    return
+  end
+  local m, w = geo_attach(true)
+  if not m or not w or m.magic ~= GEO_MAGIC then
+    trace("几何缓存：%s 映射不可写（权限？），本进程仍用刚量到的值", GEO_MM)
+    return
+  end
+  -- 先找同键槽；没有就找空槽；都满淘汰 seq 最小的（最旧）。
+  local slot, oldest, oldest_seq
+  local maxseq = 0
+  for i = 0, GEO_SLOTS - 1 do
+    local rec = m.rec[i]
+    if rec.seq > maxseq then maxseq = rec.seq end
+    if rec.n == 0 and rec.crc == 0 and not slot then slot = i end
+    if rec.x == kx and rec.y == ky and rec.w == kw and rec.h == kh then slot = i end
+    if not oldest_seq or rec.seq < oldest_seq then oldest, oldest_seq = i, rec.seq end
+  end
+  if not slot then slot = oldest or 0 end
+  local rec = m.rec[slot]
+  rec.crc = 0                                  -- 先作废，写一半时读者不会认
+  rec.x, rec.y, rec.w, rec.h = kx, ky, kw, kh
+  rec.sb, rec.ty, rec.n       = g.sb, g.toolbar_y, #g.icons
+  rec.seq                     = maxseq + 1
+  for j = 0, GEO_ICONS - 1 do
+    rec.icons[j] = g.icons[j + 1] or 0
+  end
+  rec.crc = geo_crc(rec)                        -- 最后一步，提交
+  trace("几何缓存：共享页 slot %d 已提交（%d,%d,%d,%d → sb=%d ty=%d 图标 %d 个）",
+    slot, kx, ky, kw, kh, g.sb, g.toolbar_y, #g.icons)
+end
+
 function geo()
   if GEO then return GEO end
   -- §3/§4.4 固定锚点先行：窗口被 wechat.conf 钉在左半屏（1280x1440），用户不拖
@@ -1056,11 +1260,24 @@ function geo()
   -- 2026-12-10 21:2x 删掉「窗口≈1280 就用 G 常量」这段捷径。它是所有「落点偏到
   -- 左栏底部 → ☰ → 退出登录」的总源头：捷径一旦命中，侧栏线就永远是 418，
   -- 而窗口实际多宽没人再看。现在**每次都实测**（结果进程内缓存，一次会话量一次）。
+  local r0
   do
     local r = win()
     if r and r.trusted == false then return nil end
+    r0 = r
+  end
+  -- 同一窗口矩形量过一次就直接用文件里那条，不再抓图扫像素（见上面 GEO_CACHE）。
+  do
+    local g = geo_load(r0)
+    if g then
+      trace("几何：命中落盘缓存（窗口 %dx%d @%d,%d）侧栏线 x=%d 工具栏 y=%s 底栏 %d 个",
+        g.w, g.h, r0.x, r0.y, g.sb, tostring(g.toolbar_y), #g.icons)
+      GEO = g
+      return g
+    end
   end
   local sb, ty, icons, w, h
+  local mrect                    -- 真正量出结果的那扇窗（落盘缓存的键用它）
   -- 量到侧栏线但量不出底栏图标的那扇窗（见下面「量不全只清底栏」的注释）。
   local sb_only
   -- 候选窗逐个试：同一进程可能有两扇 toplevel（空壳 + 真界面），只有真界面
@@ -1111,7 +1328,7 @@ function geo()
     end
     if attempt < 10 then ffi.C.usleep(200000) end
    end
-   if ty and #(icons or {}) >= 2 then break end   -- 这扇窗量全了，就用它
+   if ty and #(icons or {}) >= 2 then mrect = cd; break end   -- 这扇窗量全了，就用它
    -- 量不全**只**清底栏，别把已量到的侧栏线一起丢掉。
    -- 2026-12-10 22:0x 实测：微信没打开任何会话时聊天区是空的，微信根本不渲染
    -- 输入栏和图标行 → toolbar() 恒 nil（整条 y=h-64..h-3 的 x=sb+4..sb+420
@@ -1132,7 +1349,14 @@ function geo()
   -- 只缓存量全的结果；量不全也返回（让调用方退到校准表），但不落缓存，
   -- 下次进来重新量，避免一次坏样本污染整条会话。
   local g = { w = w, h = h, sb = sb, toolbar_y = ty, icons = icons or {} }
-  if ty and #g.icons > 0 then GEO = g end
+  if ty and #g.icons > 0 then
+    GEO = g
+    -- 只有「量和缓存键是同一扇窗」才落盘，免得把候选窗的几何记到主窗键下。
+    if mrect and r0 and mrect.x == r0.x and mrect.y == r0.y
+       and mrect.w == r0.w and mrect.h == r0.h then
+      geo_save(r0, g)
+    end
+  end
   trace("实测：窗口 %dx%d 侧栏线 x=%d 工具栏 y=%s 底栏图标 %d 个%s",
     g.w, g.h, g.sb, tostring(ty), #g.icons,
     (#g.icons > 0 and (" 首个 x=" .. g.icons[1]) or ""))
