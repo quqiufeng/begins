@@ -29,6 +29,7 @@ local icons = require("ui.icons")
 local grid = require("ui.grid")
 local chrome = require("ui.chrome")
 local preview = require("ui.preview")
+local powerdlg = require("ui.powerdlg")
 local window = require("ui.window")
 local FS = require("core.fs")
 local launcher = require("core.launcher")
@@ -68,6 +69,7 @@ local g = grid.new(cfg, theme, ttf, txt, img, ico, sdl)
 local bar = chrome.new(cfg, theme, ttf)
 local pv = preview.new(cfg, sdl, img, ttf)
 local launcher_ = launcher.new(cfg, win, bar)
+local pdlg = powerdlg.new(cfg, sdl, ttf, theme)
 
 -- 外部 app（阅读器/播放器）抢 KMS 走的是 window:suspend() → 销毁 renderer +
 -- quit_video()，回来 resume() 建的是**新** renderer：旧纹理全部作废。
@@ -321,6 +323,22 @@ local function go_up()
 	end
 end
 
+-- ---------- HOME 连按两次 = 重启盒子 ----------
+-- 遥控器上没有电源键，重启只能 ssh，沙发上做不到。约定：1.2 秒内连按两下
+-- HOME 弹确认框（默认选中「取消」），左右换项、OK 执行、BACK/ESC 关。
+-- 只按一下还是原来的「回桌面」，所以不会破坏既有习惯。
+local HOME_DBL = 1200   -- 两次 HOME 的最大间隔（毫秒）
+local home_last, home_at = nil, 0
+
+local function do_reboot()
+	logf("重启：HOME 连按两次 + 确认")
+
+	-- 先落日志、给屏幕一句话，再交给 systemd。桌面进程被 reboot 打断不用管。
+	toast("正在重启…", 5, theme.warn)
+	dirty = true
+	os.execute("nohup sh -c 'sleep 1; sync; systemctl reboot' >/dev/null 2>&1 &")
+end
+
 -- HOME = 回桌面首页（cfg.home_dir 那个虚拟目录），不是「光标挪到第一项」。
 -- 之前在任意子目录按 HOME 只把选中项拉回 1，看着像没反应；要回桌面只能
 -- 一路 BACK。/root/.config/desktop 里配的 home_dir 才是桌面本体。
@@ -341,6 +359,24 @@ local function go_home()
 	dirty = true
 	return true
 end
+
+-- HOME 一次 = 回桌面；1.2 秒内两次 = 弹重启确认框（遥控器没电源键）
+local function home_press()
+	local now = sdl.ticks()
+
+	if home_last and now - home_last <= HOME_DBL then
+		home_last = nil
+		pdlg:show()
+		toast("连按两次 HOME：重启盒子？", 2, theme.text_dim)
+		logf("HOME 连按两次 → 重启确认框")
+		dirty = true
+		return true
+	end
+	home_last = now
+	return go_home()
+end
+
+pdlg.on_confirm = do_reboot
 
 function rescan()
 	fs:scan(fs.dir, fs:current() and fs:current().name)
@@ -375,6 +411,8 @@ end
 local function on_key(name)
 	name = tostring(name or ""):upper()
 
+	-- 重启确认框在最上层：开着的时候一个键都不许漏到底下的网格/预览
+	if pdlg.open and pdlg:key(name) then dirty = true; return true end
 	-- 二维码全屏：任意键关掉。必须排在预览前面，否则 LEFT/RIGHT 会被预览吃掉
 	if qr_on then qr_on = false; dirty = true; return true end
 	if pv:key(name) then dirty = true; return true end
@@ -384,7 +422,7 @@ local function on_key(name)
 	elseif name == "DOWN" then g:move(fs, 0, 1)
 	elseif name == "PAGEUP" or name == "CHANNELUP" then g:page(fs, -1)
 	elseif name == "PAGEDOWN" or name == "CHANNELDOWN" then g:page(fs, 1)
-	elseif name == "HOME" then go_home()
+	elseif name == "HOME" then home_press()
 	elseif name == "MENU" then
 		-- 遥控器 ☰ 键（实测报 KEY_3+Ctrl，keybd 派 nav.menu）：只刷新列表。
 		-- 这里以前顺带 theme.cycle(1) 换配色，结果 ☰ 一按主题就变——用户以为
@@ -748,6 +786,8 @@ auto = automation.start(cfg.sock, {
 
 		for k, v in pairs(sem:state()) do st[k] = v end
 		st.preview = pv.open and pv.idx or false
+		-- 重启确认框：开着时 sel=1(确定)/2(取消)，关着是 false
+		st.confirm = pdlg.open and pdlg.sel or false
 		st.window = { w = win.W, h = win.H, driver = win.driver }
 		st.yielded = yielded
 		st.cols, st.rows = g.cols, g.rows
@@ -789,7 +829,8 @@ auto = automation.start(cfg.sock, {
 		if (how == "click" and CLICK_HOME[id]) or (how ~= "click" and KEY_HOME[id]) then
 			local stopped = launcher_:stop()
 
-			go_home()
+			-- 连按两次 HOME 时这里也要能弹框（播放器里按 HOME 是最常见场景）
+			home_press()
 			return { ok = true, home = true, stopped = stopped, state = fs:state() }
 		end
 		-- 让出/收回显示器：外部 app 跑着时也必须能要（yield 幂等）
@@ -921,6 +962,7 @@ local function draw()
 	bar:draw_toast(ren, win.W, win.H, sdl)
 	pv:draw(ren, win.W, win.H)
 	draw_qr(ren)
+	pdlg:draw(ren, win.W, win.H)
 	win:present()
 end
 
@@ -958,11 +1000,19 @@ while running do
 			end
 		elseif ty == sdl.MOUSEBUTTONDOWN then
 			if ev.button.button == 1 then
-				local hit = g:hit(fs, tonumber(ev.button.x), tonumber(ev.button.y))
+				local mx, my = tonumber(ev.button.x), tonumber(ev.button.y)
 
-				if hit then
-					if hit == fs.sel then open_current()
-					else fs:select(hit); dirty = true end
+				if pdlg.open then
+					-- 框开着：点击只给框，不穿透到下面的图标
+					pdlg:click(mx, my, win.W, win.H)
+					dirty = true
+				else
+					local hit = g:hit(fs, mx, my)
+
+					if hit then
+						if hit == fs.sel then open_current()
+						else fs:select(hit); dirty = true end
+					end
 				end
 			end
 		end

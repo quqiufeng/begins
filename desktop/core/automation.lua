@@ -234,6 +234,9 @@ function M:handle(line)
 			cols = st.cols, rows = st.rows,
 			reader = st.reader and true or false,
 			player = st.player and true or false,
+			-- 重启确认框开着时 = 当前选中项（1 确定 / 2 取消），否则 false。
+			-- 控制端要能判「框还挂着吗、停在哪」，否则只能靠截图猜。
+			confirm = st.confirm or false,
 		})
 	end
 	if cmd == "click" then
