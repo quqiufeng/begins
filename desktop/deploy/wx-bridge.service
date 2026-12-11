@@ -13,6 +13,11 @@ Type=oneshot
 Environment="WX_CHAT=文件传输助手"
 Environment=WX_EVENTS=/home/box/.cache/wx-newmsg.jsonl
 Environment=HOME=/root
+# 生产环境不拍调试截图：wx.lua 的 dbg_shot 每张 grim 实测 1.1~1.5s，一次 copy
+# 至少两张（copy-pre + copy-menu），等于白扔 2~3s，还跟 detect 每 2s 的轮询抢
+# compositor（grim 单次固定 0.7~1.5s，跟区域大小无关）。排错时手动加
+# WX_DBG_SHOT=1（或 `env WX_DBG_SHOT=1 luajit /opt/desktop/bin/wx.lua ...`）。
+Environment=WX_DBG_SHOT=0
 # luajit 在 /usr/local/bin，systemd 默认 PATH 不含它 -> 必须绝对路径
 ExecStart=/usr/local/bin/luajit /opt/desktop/bin/wx-bridge.lua
 # 失败不自动重跑：游标没推进，detect 下次角标上升沿会再拉起一次。
