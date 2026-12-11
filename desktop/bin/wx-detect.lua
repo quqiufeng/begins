@@ -232,11 +232,15 @@ end
 -- 主循环里用：上次 append 事件的时刻（跨 detect 重启不保留，重投一次无害）
 local last_notify = 0
 
+-- n **每次启动从 0 开始**（用户口径 2026-12-11 15:12）：detect 起来时屏幕上
+-- 的红点是此刻的状态，跟上一轮数到 192 还是 500 没有任何关系；接着数只会让
+-- 人对着 state 里的 192 去猜「这是第几条消息」，而它根本不是消息计数。
+-- 每次运行 = 一份新的观测：红点亮着 → n=1，红点消 → 重新武装。
+-- bridge 侧本来就有对齐：n < seen_n 就判「detect 重启过」把基准归零，
+-- 所以这里从 0 起不会让新消息被当成旧的跳过。
+-- STATE 仍然写盘，只为人工 `cat` 看「这次运行数到几」和当前红点状态。
 local function load_state()
-  local s = read_file(STATE) or ""
-  local n = tonumber(s:match("n=(%d+)") or s:match('"n"%s*:%s*(%d+)') or "0") or 0
-  local unread = s:match("unread=(%d)") == "1" or s:match('"unread"%s*:%s*(%d)') == "1"
-  return { n = n, unread = unread }
+  return { n = 0, unread = false }
 end
 
 -- 往 EVENTS append 一行：wx-bridge.path 用 inotify 盯着这个文件，一写就拉起
