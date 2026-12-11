@@ -50,6 +50,11 @@ local VFD    = env("WX_VFD")    or "/run/x98h-vfd.sock"
 local ROW_X, ROW_Y, ROW_W, ROW_H = 62, 81, 354, 65
 
 local POLL_MS    = tonumber(env("WX_POLL_MS")) or 2000   -- 采样周期
+-- 角标一直亮、但 bridge 那边没成功（取不到正文/投不出去）时，隔这么久再 append
+-- 一条**同一个 n** 的事件行把 bridge 再叫起来一次。bridge 的游标是「成功才推进」，
+-- 所以同 n 重投在没有失败的情况下是无害的空转；有失败时它就是重试开关。
+-- 没有它，oneshot 的 bridge 失败一次就再也没有第二次机会（以前靠 Restart=always 兜）。
+local RETRY_SEC  = tonumber(env("WX_RETRY_SEC")) or 30
 local CONFIRM    = tonumber(env("WX_CONFIRM")) or 2      -- 连续几次采样都红才认
 local GRAB_TIMEOUT = tonumber(env("WX_GRAB_TIMEOUT")) or 4
 
@@ -224,6 +229,9 @@ end
 -- 只存 { n = 已报条数, unread = 上次采样是否红 }
 -- 兼容旧格式：以前存的是 JSON {"day":..,"n":124,"hashes":{..}}，
 -- 换判据后只认 n 和 unread；旧文件的 n 要接着数下去（否则 bridge 那边 n 突然归零）。
+-- 主循环里用：上次 append 事件的时刻（跨 detect 重启不保留，重投一次无害）
+local last_notify = 0
+
 local function load_state()
   local s = read_file(STATE) or ""
   local n = tonumber(s:match("n=(%d+)") or s:match('"n"%s*:%s*(%d+)') or "0") or 0
@@ -231,9 +239,108 @@ local function load_state()
   return { n = n, unread = unread }
 end
 
+-- 往 EVENTS append 一行：wx-bridge.path 用 inotify 盯着这个文件，一写就拉起
+-- wx-bridge.service 跑一遍（oneshot）。所以「有新消息」这件事只由 detect 说，
+-- bridge 自己不等时间、不轮询，避免两个常驻进程互相空等。
+local function notify(n, why)
+  last_notify = os.time()
+  local line = string.format(
+    '{"t":"%s","n":%d,"files":[],"src":"unread-dot"}\n',
+    os.date("%Y-%m-%d %H:%M:%S"), n)
+  local f = io.open(EVENTS, "a")
+  if f then f:write(line) f:close() end
+  log("new message #%d（%s）", n, why)
+end
+
 local function save_state(st)
   write_file(STATE .. ".tmp", string.format("n=%d\nunread=%d\n", st.n, st.unread and 1 or 0))
   os.rename(STATE .. ".tmp", STATE)
+end
+
+-- ── 名字门：红点只证明「第一行有未读」，不证明那是谁 ──────────────────────
+-- 文件传输助手置顶是常态，但用户一置顶别人 / 拖动排序，第一行就不是它了；
+-- 那时红点照样亮，bridge 却去 open 文件传输助手（那边没未读），取到的是旧正文
+-- —— 看起来就是「收到消息只复制不处理」。所以红点确认后，再 OCR 认一次名字：
+--   名字 = 这一行**最上面一行**里 x 最小的框（实测名字 @55,13，时间 @312,14，
+--   预览正文在 y=35 的下一行，不会被当成名字）。
+-- 成本：整行 354x65 OCR 实测 1.07s，**只在上升沿做一次**，红点消失才重新判。
+-- 失败一律放行（OCR 挂了/抓图失败/认不出字就不拦），绝不因为认不出而把真消息丢掉。
+local OCR_MOD
+local function ocr()
+  if OCR_MOD ~= nil then return OCR_MOD or nil end
+  local src = debug.getinfo(1, "S").source
+  if src:sub(1, 1) == "@" then src = src:sub(2) end
+  local dir = src:match("^(.*)/[^/]*$") or "."
+  local ok, m = pcall(dofile, dir .. "/wx-ocr.lua")
+  if not ok then ok, m = pcall(dofile, "/opt/desktop/bin/wx-ocr.lua") end
+  OCR_MOD = (ok and type(m) == "table" and m.available()) and m or false
+  log("OCR %s", OCR_MOD and "就绪（名字门可用）"
+      or ("不可用: " .. tostring(ok and m and m.error or m) .. " -> 名字门跳过"))
+  return OCR_MOD or nil
+end
+
+local WANT_NAME = env("WX_WANT") or "文件传输助手 / File Transfer"
+-- 少认一个字也放行（「文件传输助」「文件传输」都算）：OCR 漏字时宁可多认一条，
+-- 也不要让真消息静默消失；只有明确读出**别的名字**才拦。
+-- 中英双语，且口径从「文件传输」放宽成**只要带「文件」或「file」就认**
+--（用户口径 2026-12-11 15:07：中文界面是「文件传输助手」，英文界面是
+-- "File Transfer"/"File Transfer Assistant"，还有 OCR 把 File 读成 Fle 的情况；
+--  宁可多认一条，也不要让真消息被名字门静默拦掉）。
+-- 关键词逗号分隔，任一命中即认。比较前两边都去空白 + 转小写：row_name 已经
+-- 去过空白，OCR 也常把 "File Transfer" 读成 "FileTransfer"，带空格比会不命中。
+local WANT_LOOSE = env("WX_WANT_LOOSE") or "文件,file"
+
+-- 名字命中哪个关键词（nil = 不是目标会话）
+local function name_hit(name)
+  local n = (name:lower():gsub("%s+", ""))
+  for pat in WANT_LOOSE:gmatch("[^,]+") do
+    local p = (pat:lower():gsub("%s+", ""))
+    if p ~= "" and n:find(p, 1, true) then return p end
+  end
+  return nil
+end
+
+-- 名字块：y 最小那一行（容差 6px 吃掉抗锯齿/基线差），其中 x 最小者
+local function row_name(bs)
+  local top = math.huge
+  for _, b in ipairs(bs) do if b.y < top then top = b.y end end
+  if top == math.huge then return nil end
+  local best
+  for _, b in ipairs(bs) do
+    if b.y <= top + 6 and (not best or b.x < best.x) then best = b end
+  end
+  return best and (best.text or ""):gsub("%s+", "") or nil
+end
+
+local ROW_PNG = env("WX_ROW_PNG") or ("/tmp/wx-detect-row-" .. tostring(C.getpid()) .. ".png")
+
+-- true=是文件传输助手（放行）/ false=明确是别的会话（拦）/ nil=判不出（放行）
+local function row_is_wanted(way)
+  local m = ocr()
+  if not m then return nil end
+  if not popen_ok(string.format("%s timeout %d grim -g '%d,%d %dx%d' -t png %s",
+      way, GRAB_TIMEOUT, ROW_X, ROW_Y, ROW_W, ROW_H, shq(ROW_PNG))) then
+    log("名字门: 抓图失败 -> 这次放行")
+    return nil
+  end
+  local ok, bs = pcall(m.boxes, ROW_PNG)
+  os.remove(ROW_PNG)
+  if not ok or type(bs) ~= "table" or #bs == 0 then
+    log("名字门: OCR 无结果 -> 这次放行")
+    return nil
+  end
+  local name = row_name(bs)
+  if not name or name == "" then
+    log("名字门: 没认出名字 -> 这次放行")
+    return nil
+  end
+  local hit = name_hit(name)
+  if hit then
+    log("名字门: 第一行是「%s」-> 认（命中 %s）", name, hit)
+    return true
+  end
+  log("名字门: 第一行是「%s」，不是%s -> 不报（红点在别的会话上）", name, WANT_NAME)
+  return false
 end
 
 -- ── 虚拟屏提示（装了才发） ────────────────────────────────────────────────
@@ -270,11 +377,11 @@ end
 
 -- ── 探针模式 ──────────────────────────────────────────────────────────────
 local function probe(path)
-  local d
+  local d, way
   if path then
     d = read_file(path)
   else
-    local way = pick_wayland()
+    way = pick_wayland()
     if not way then log("probe: 找不到 wayland socket（sway/微信没起？）") return 1 end
     local out = "/tmp/wx-probe" .. tostring(os.time()) .. ".ppm"
     local ok = grab(way, ROW_X, ROW_Y, ROW_W, ROW_H, out)
@@ -292,6 +399,14 @@ local function probe(path)
     log("  dot#%d x%d..%d y%d..%d %dx%d 像素=%d%s", k, d.x0, d.x1, d.y0, d.y1,
         d.x1 - d.x0 + 1, d.y1 - d.y0 + 1, d.n, is_dot(d) and " <- 角标" or "")
   end
+  -- 名字门：只对现场抓的图做（给了一个 ppm 路径时没有 wayland env，抓不了）
+  if way then
+    local g = row_is_wanted(way)
+    log("probe: 名字门 = %s", g == true and "是文件传输助手 -> 会报"
+        or g == false and "明确不是 -> 不报" or "判不出 -> 放行")
+  else
+    log("probe: 传了图片路径，跳过名字门（要现场抓才能 OCR）")
+  end
   return 0
 end
 
@@ -301,7 +416,9 @@ local function main()
   log("start: row=%d,%d %dx%d poll=%dms confirm=%d n=%d unread=%d",
       ROW_X, ROW_Y, ROW_W, ROW_H, POLL_MS, CONFIRM, st.n, st.unread and 1 or 0)
 
-  local way, red_run, said_noway = nil, 0, false
+  -- gate：这一轮红点的名字门结论（nil=还没判/判不出，true=认，false=明确是别的会话）。
+  -- 红点一直亮时不能每 2s 都 OCR 一遍，所以判一次就缓存，红点消失才清零。
+  local way, red_run, said_noway, gate = nil, 0, false, nil
   while true do
     -- 没人接 wayland（微信/会话没起）就只等，不猜、不报
     if not way then
@@ -326,20 +443,30 @@ local function main()
         os.remove(TMP)
         if red then
           red_run = red_run + 1
-          if red_run >= CONFIRM and not st.unread then
-            st.n = st.n + 1
-            st.unread = true
-            save_state(st)
-            local line = string.format(
-              '{"t":"%s","n":%d,"files":[],"src":"unread-dot"}\n',
-              os.date("%Y-%m-%d %H:%M:%S"), st.n)
-            local f = io.open(EVENTS, "a")
-            if f then f:write(line) f:close() end
-            log("new message #%d（第一行红色未读角标）", st.n)
-            panel(st.n)
+          if red_run >= CONFIRM then
+            if not st.unread then
+              -- 上升沿候选：先过名字门（只在这一刻 OCR 一次，结果缓存在 gate）
+              if gate == nil then gate = row_is_wanted(way) end
+              if gate ~= false then
+                -- 上升沿：这是「有新消息」唯一的出处
+                st.n = st.n + 1
+                st.unread = true
+                save_state(st)
+                notify(st.n, gate == true and "第一行红色未读角标+名字是文件传输助手"
+                                            or "第一行红色未读角标（名字门判不出，放行）")
+                panel(st.n)
+              end
+              -- gate == false：明确是别的会话的未读，不报；红点消失才重新判
+            elseif os.time() - last_notify >= RETRY_SEC then
+              -- 角标还亮着 = 那条还没被 bridge 成功处理（成功的话 lite 那边回话
+              -- 会把未读消掉）。同一个 n 再叫一次 bridge；它游标没推进就会重取，
+              -- 推进过就只是空转一次，无害。
+              notify(st.n, string.format("未读仍亮，重叫 bridge（%ds）", RETRY_SEC))
+            end
           end
         else
           red_run = 0
+          gate = nil            -- 红点没了，下一轮红点重新过名字门
           if st.unread then
             st.unread = false
             save_state(st)

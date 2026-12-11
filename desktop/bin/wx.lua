@@ -632,7 +632,14 @@ local function lock_take()
   if lock_held then return end
   local f = io.open(LOCK_PATH, "a")
   if f then f:close() end
-  local fd = ffi.C.open(LOCK_PATH, 0)          -- O_RDONLY 也能 flock
+  -- O_CLOEXEC 是**必须**的：以前这里是 open(path, 0)，没有 CLOEXEC，于是锁 fd
+  -- 被 io.popen 起的每一个子进程继承（wl-copy / grim / wl-paste / OCR）。
+  -- 2026-12-11 14:2x 实测：一次 `wl-copy` 不认 SIGTERM（timeout 5 只发 TERM），
+  -- 它父进程早死了，这个孤儿 wl-copy 仍攥着继承来的 flock →
+  -- 之后每一次 copy 都「等 20000ms 仍拿不到注入锁」直接退出，
+  -- bridge 侧表现就是「有消息、剪贴板也有字，但一条都没投出去」。
+  -- 锁只属于 wx.lua 本进程，任何子进程都不该带着它跑。
+  local fd = ffi.C.open(LOCK_PATH, 0x80000)    -- O_RDONLY|O_CLOEXEC
   if fd < 0 then die("打不开锁文件 " .. LOCK_PATH) end
   local spent = 0
   while ffi.C.flock(fd, 2 + 4) ~= 0 do         -- LOCK_EX|LOCK_NB
@@ -804,11 +811,24 @@ end
 -- 而且几何格式是 "x,y WxH"，不是 "WxH+X+Y"。这里只用 -g，不写 -o。
 -- grim 没有超时：撞上 wechat 大重绘时它会一直等帧回调，整个脚本就死在这。
 -- 所以每次抓图都套 timeout，抓超时就算这次没抓到（只用于 shot/snap 调试）。
-local GRAB_TIMEOUT = tonumber(os.getenv("WX_GRAB_TIMEOUT") or "2")
+--
+-- 2026-12-11 14:2x：这个 2 是**错的**，而且错在最贵的地方 —— wx-detect 每 TICK
+-- 也在抓图，微信重绘时同一扇窗口 grim 实测 0.75~2.0s（15 次里 2 次顶到 2.01s 被
+-- timeout 砍掉）。copy_once 一轮至少要两张（右键前底片 + 菜单后高亮），单张 13%
+-- 的墙 → 一次取正文动辄 25%+ 直接死在「右键前底片拍不到，不按 ENTER」，
+-- bridge 那边表现就是「收到消息了、剪贴板也有字，就是没投出去（只复制不处理）」，
+-- 连试 20 轮全败。抓不到图重来一张远比丢一条消息便宜：预算放到 6s，
+-- 并且失败当场重拍一次（不重拍的话 TICK 里 3 次重试也全是同一堵墙）。
+local GRAB_TIMEOUT = tonumber(os.getenv("WX_GRAB_TIMEOUT") or "6")
 
 local function grab(x, y, w, h, out)
-  return popen_ok(string.format("%s timeout %d grim -g '%d,%d %dx%d' -t ppm %s",
-    WAYLAND_ENV, GRAB_TIMEOUT, x, y, w, h, out))
+  local cmd = string.format("%s timeout %d grim -g '%d,%d %dx%d' -t ppm %s",
+    WAYLAND_ENV, GRAB_TIMEOUT, x, y, w, h, out)
+  for i = 1, 2 do
+    if popen_ok(cmd) then return true end
+    if i == 1 then trace("抓图 %d,%d %dx%d 第 1 次没抓到（grim 超时/失败），重拍", x, y, w, h) end
+  end
+  return false
 end
 
 local function slurp(path)
@@ -1254,7 +1274,8 @@ end
 local CLIP_SENTINEL = "wx-copy-sentinel"
 
 local function clip_get()
-  local p = io.popen(WAYLAND_ENV .. " timeout 3 wl-paste -n 2>/dev/null")
+  -- timeout -k：wl-paste 挂住时 TERM 不认也得死（见下面 clip_set 的注释）
+  local p = io.popen(WAYLAND_ENV .. " timeout -k 1 3 wl-paste -n 2>/dev/null")
   local t = p:read("*a") or ""
   p:close()
   return t
@@ -1265,7 +1286,10 @@ end
 -- `wx.lua copy` rc=124（被外层 110s 杀），bridge 同步 popen 跟着堵死半小时，
 -- state 里正文被 2>&1 混进的 `[ocr] …` 日志顶替，投给 lite 的指令成了垃圾。
 local function clip_set(s)
-  return popen_ok(WAYLAND_ENV .. " timeout 5 wl-copy -n " .. shq(s) .. " >/dev/null 2>&1")
+  -- -k 1：wl-copy 不认 SIGTERM 是真的（2026-12-11 14:2x 抓到一个孤儿 wl-copy
+  -- 活着、攥着从父进程继承的 flock，害得后面每次 copy 都拿不到注入锁）。
+  -- 只发 TERM 等于没杀，1s 后补 KILL 才真收得干净。
+  return popen_ok(WAYLAND_ENV .. " timeout -k 1 5 wl-copy -n " .. shq(s) .. " >/dev/null 2>&1")
 end
 
 -- 聊天区：避开右侧头像列和底部输入框（输入框 y≈1360 起）
@@ -1673,11 +1697,23 @@ local function copy_once()
   end
   dbg("copy 高亮 y=%d → ENTER", hl_y)
   M.key("ENTER")
-  ffi.C.usleep(400000)
 
-  local t = clip_get()
+  -- ENTER 之后剪贴板是**异步**落到 wl-copy 服务端的：固定睡 400ms 再读一次，
+  -- 微信重绘/OCR 抢 CPU 时那一下读到哨兵的概率不低，copy_once 就返回 nil，
+  -- 调用方看到的是「复制没生效」——而屏幕上菜单已经点了「复制」。
+  -- 改成最多等 1.5s：每 300ms 读一次，读到非哨兵立刻返回。
+  local t = ""
+  for i = 1, 5 do
+    ffi.C.usleep(300000)
+    t = clip_get()
+    if t ~= "" and not t:find(CLIP_SENTINEL, 1, true) then
+      if i > 1 then trace("剪贴板第 %d 次读到内容（%dB）", i, #t) end
+      break
+    end
+  end
   if t == "" or t:find(CLIP_SENTINEL, 1, true) then
-    trace("剪贴板还是哨兵，复制没生效")
+    trace("剪贴板还是哨兵，复制没生效（等了 1.5s）")
+    dbg("copy 收：剪贴板还是哨兵（等 1.5s、读 5 次）")
     return nil
   end
   return (t:gsub("\n$", ""))
@@ -1697,6 +1733,22 @@ function M.copy_last(name)
   -- 已经在里面时 open 只做一次标题 OCR 就返回（header_is 命中），
   -- 不会重复点行把右侧重新载入 —— send 那条「点了行→空窗」的坑就是这么来的。
   if not name or name == "" then name = DEFAULT_CHAT end
+
+  -- 12-11 用户要求：复制前先拆弹。挂着的「退出登录」确认框是独立浮窗
+  -- （floating_con 330x214 @1115,613），后面 open 点第一行、copy 右键/左键
+  -- 都可能落进那块区域，命中的是同色绿钮「确定」→ 当场登出。这条路实测 3s
+  -- （无框时读一次 sway 树就返回 absent，一个键都不发），所以每轮 copy 前都跑。
+  -- 放在 open 之前：open 那一下点击同样会踩到浮窗。
+  local cx = M.cancel_exist()
+  if cx == "failed" then
+    trace("copy 前确认框拆不掉（ESC 两发仍在），本轮不做任何点击")
+    return nil
+  end
+  if cx == "cancelled" then
+    trace("copy 前拆掉了一个挂着的确认框")
+    ffi.C.usleep(300000)
+  end
+
   if not header_is(name) then
     if not M.open(name) then
       -- 2026-12-10 16:0x：这里原先是「照旧去抓末气泡」—— open 明明没进去，
@@ -1897,16 +1949,33 @@ end
 local EXIST_PAT = { "无法收到", "确定退出登录", "确定退出" }
 
 -- 确认框恒居中（12-10 实测：853 宽的窗口里 确定(366,755)/取消(486,755)，
--- 中轴 426 = w/2），所以按比例取窗口中间一条带子，与分辨率/平铺栏数无关。
-local function exist_band(r, grow)
+-- 中轴 426 = w/2），所以按比例取中间一条带子，与分辨率/平铺栏数无关。
+--
+-- 2026-12-11 14:3x 实测**两条中心都要扫**：微信窗 1280x1440 贴 @0,0（左半屏），
+-- 屏 2560x1440，而这个确认框是**按整屏居中**画的（框 x 1135..1422、中心 1278 ≈ 屏宽/2），
+-- 它整个落在微信窗中间带 x 243..1036 之外 → 只扫窗口带时 OCR 一片空白，
+-- cancel_exist 返回 "absent"、一个键都不发，框就一直挂在那儿。
+-- 所以：先窗口中心带（旧行为，窄窗/单栏时对），不在再扫屏中心带。
+local function exist_band_win(r, grow)
   local w = math.floor(r.w * 0.62)
   local h = math.floor(r.h * (grow and 0.34 or 0.18))
   return r.x + math.floor((r.w - w) / 2), r.y + math.floor((r.h - h) / 2), w, h
 end
 
+local function exist_band_screen(grow)
+  local w = math.floor(SCRW * 0.62)
+  local h = math.floor(SCRH * (grow and 0.34 or 0.18))
+  return math.floor((SCRW - w) / 2), math.floor((SCRH - h) / 2), w, h
+end
+
 -- 认这条带子里有没有「退出登录」问句。返回 命中的整行文字 / nil，第二个值给账本。
-local function exist_hit(r, grow, tag)
-  local x, y, w, h = exist_band(r, grow)
+local function exist_hit(r, grow, tag, on_screen)
+  local x, y, w, h
+  if on_screen then
+    x, y, w, h = exist_band_screen(grow)
+  else
+    x, y, w, h = exist_band_win(r, grow)
+  end
   local bs = ocr_boxes(x, y, w, h, tag)
   if not bs then return nil end
   local acc = {}
@@ -1921,14 +1990,47 @@ local function exist_hit(r, grow, tag)
   return nil, s
 end
 
--- 把键盘焦点交给微信真实主窗（和 open 同一段逻辑，抽出来给 cancel_exist 用）。
-local function focus_wx()
-  local cid = main_con()
+-- 把键盘焦点交给某扇窗（主窗/浮窗都用它）。
+local function focus_con(cid)
   local sk = sway_sock()
   if not (cid and sk) then return false end
   os.execute(string.format("SWAYSOCK=%s timeout 3 swaymsg '[con_id=%d] focus' >/dev/null 2>&1", sk, cid))
-  ffi.C.usleep(150000)
+  ffi.C.usleep(300000)
   return true
+end
+
+-- 把键盘焦点交给微信真实主窗（和 open 同一段逻辑，抽出来给 cancel_exist 用）。
+local function focus_wx()
+  return focus_con(main_con())
+end
+
+-- 「退出登录」确认框在 sway 里**不是主窗的一部分**：12-11 14:35 实测树里是
+--   con '微信'            1280x1440 @0,0      （主窗）
+--   floating_con 'wechat'  330x214  @1115,613 （确认框，按**整屏**居中画的）
+-- 两个后果都踩过：焦点给主窗时 ESC 全打给主窗、框纹丝不动（14:33 返回 absent 前那次）；
+-- OCR 按「窗口中间带」x243..1036 扫，框在 1135..1422 → 一片空白 → 误判 absent。
+-- 所以先认这扇浮窗：只认比窗口窄一半的，别把整屏浮窗当成确认框。
+-- 返回 con_id, 树是否读到。只认 app_id=wechat 的小浮窗：
+-- 不校验 app_id 的话，屏上任何一个别人的小浮窗（播放器、通知）都会被当确认框，
+-- 然后 focus 它 + ESC —— 等于替别的程序按键。
+local function find_dlg_con(r)
+  local sk = sway_sock()
+  if not sk then return nil, false end
+  local p = io.popen(string.format("SWAYSOCK=%s timeout 3 swaymsg -t get_tree 2>/dev/null", sk))
+  local j = p:read("*a") or ""
+  p:close()
+  if j == "" then return nil, false end
+  local lim = math.floor(r.w * 0.5)
+  for id in j:gmatch('"id":%s*(%d+),%s*"type":%s*"floating_con"') do
+    local at = j:find('"id":%s*' .. id, 1)
+    local seg = at and j:sub(at, at + 2000) or ""
+    local w, h = seg:match('"width":%s*(%d+),%s*"height":%s*(%d+)')
+    local is_wx = seg:find('"app_id":%s*"wechat"', 1, true) ~= nil
+    if is_wx and w and tonumber(w) < lim and tonumber(h) < r.h then
+      return tonumber(id), true
+    end
+  end
+  return nil, true   -- 树读到了，就是没有微信浮窗
 end
 
 -- 取消「退出登录」确认框。返回：
@@ -1940,21 +2042,49 @@ function M.cancel_exist()
   local r = win()
   if not r.trusted then
     trace("cancel_exist：窗口矩形不可信，一个键都不发")
+    dbg("cancel_exist：窗口矩形不可信，一个键都不发")
     return nil
   end
   if not main_ok() then
     trace("cancel_exist：微信不在主界面（%dx%d），没有可取消的确认框", r.w, r.h)
+    dbg("cancel_exist：微信不在主界面（%dx%d），没有可取消的确认框", r.w, r.h)
     return nil
   end
-  if not ocr() then
-    trace("cancel_exist：OCR 不可用，认不出框就不按 ESC（盲按会关掉聊天窗/主窗）")
-    return nil
+  -- 路 A：树里有微信小浮窗 = 确认框在。焦点必须给**它**，给主窗等于没给。
+  local dlg, tree_ok = find_dlg_con(r)
+  if dlg then
+    dbg("cancel_exist：sway 浮窗 con_id=%d → 焦点交给它再 ESC", dlg)
+    if not focus_con(dlg) then return nil end
+    for i = 1, 2 do
+      M.key("ESC")
+      ffi.C.usleep(500000)
+      if not find_dlg_con(r) then
+        dbg("cancel_exist：第 %d 发 ESC 后浮窗消失 → 取消成功", i)
+        return "cancelled"
+      end
+      trace("cancel_exist：第 %d 发 ESC 后浮窗还在，再试一次", i)
+    end
+    dbg("cancel_exist：浮窗两发 ESC 都没收掉 → 不点鼠标，交调用方")
+    return "failed"
   end
 
-  local hit = exist_hit(r, false, "exist")
-  if not hit then
-    hit = exist_hit(r, true, "exist2")      -- 有跨行的框，往下多扫一圈再判
+  -- 树读到了、里面就是没有微信浮窗 → 没框，直接返回。
+  -- 别退去 OCR 兜底：带子 OCR 在这盒上一次 ~14s（12-11 14:42 实测两次共 28s 才出
+  -- absent），而框按**整屏**居中画、根本不在窗口中间带里，扫了也白扫。
+  if tree_ok then
+    dbg("cancel_exist：sway 树里没有微信浮窗 → 判定无框，一个键都不发")
+    return "absent"
   end
+
+  -- 路 B：只有拿不到 sway 树时才退回认字（窗口中间带，不扫屏带：那是
+  -- 1587x490 的大图，一次十几秒，12-11 14:40 四个带子跑完直接 90s 超时 rc=124）。
+  if not ocr() then
+    trace("cancel_exist：拿不到 sway 树且 OCR 不可用，认不出框就不按 ESC（盲按会关掉聊天窗/主窗）")
+    dbg("cancel_exist：拿不到 sway 树（sock=%s）且 OCR 不可用，不按键", tostring(sway_sock()))
+    return nil
+  end
+  local hit = exist_hit(r, false, "exist")
+  if not hit then hit = exist_hit(r, true, "exist2") end        -- 跨行框，多扫一圈
   if not hit then
     dbg("cancel_exist：没认出「退出登录」问句 → 一个键都不发")
     return "absent"

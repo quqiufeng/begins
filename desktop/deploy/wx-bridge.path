@@ -1,0 +1,17 @@
+[Unit]
+Description=Watch WeChat new-message events file -> run wx-bridge once [inotify]
+# 全链只有 wx-detect 常驻轮询（它盯屏幕第一行的红色未读角标）。角标上升沿时它往
+# WX_EVENTS append 一行 JSON，本单元就是那一行的 inotify：文件一被写就拉起
+# wx-bridge.service 跑一遍（oneshot，取最新一条正文 → 投给 lite → 退出）。
+#
+# 为什么不用 wx-bridge 自己 while true：那样是两个常驻进程互相等，且每次空轮都会
+# 往 lite 视角里掺一行「启动/init」，分不清是新一轮还是服务重启。
+
+[Path]
+# detect 以 box 用户写（/home/box/.cache），本单元由 systemd 监视，路径必须与
+# wx-bridge.service 的 WX_EVENTS 逐字节一致，否则永远不触发、也永远不报错。
+PathModified=/home/box/.cache/wx-newmsg.jsonl
+Unit=wx-bridge.service
+
+[Install]
+WantedBy=multi-user.target

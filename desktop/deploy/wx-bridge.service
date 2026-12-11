@@ -1,11 +1,13 @@
 [Unit]
-Description=WeChat new message -> desktop lite TUI (pty inject) [luajit]
+Description=WeChat new message -> desktop lite TUI (pty inject, single run) [luajit]
 After=multi-user.target wx-detect.service
-# 不 ConditionPathExists：wx-detect 还没写出事件文件时也要能起，脚本自己轮询
-Wants=wx-detect.service
 
 [Service]
-Type=simple
+# oneshot：跑一遍就退出。常驻轮询的是 wx-detect（它在角标上升沿 append 一行到
+# WX_EVENTS），拉起本单元的是 wx-bridge.path（inotify 那个文件）。
+# 以前这里是 Type=simple + Restart=always，bridge 自己 while true 轮询 —— 等于两个
+# 常驻进程互相等，且 lite 每轮都看到一次「启动/init」日志，分不清是新一轮还是重启。
+Type=oneshot
 # root 跑：写 /proc/<fbterm>/fd/<ptmx> 要权限（桌面 lite 由 desktop.service 以 root 起）。
 # wx.lua 内部自己切到 /run/user/1000 的 wayland socket，root 进得去。
 Environment="WX_CHAT=文件传输助手"
@@ -13,8 +15,8 @@ Environment=WX_EVENTS=/home/box/.cache/wx-newmsg.jsonl
 Environment=HOME=/root
 # luajit 在 /usr/local/bin，systemd 默认 PATH 不含它 -> 必须绝对路径
 ExecStart=/usr/local/bin/luajit /opt/desktop/bin/wx-bridge.lua
-Restart=always
-RestartSec=5
+# 失败不自动重跑：游标没推进，detect 下次角标上升沿会再拉起一次。
+Restart=no
 StandardOutput=journal
 StandardError=journal
 
