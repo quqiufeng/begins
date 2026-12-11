@@ -77,8 +77,23 @@ local function pick_wayland()
 end
 -- WX_TRACE=1 时把每步实际耗时打到 stderr（找「卡在哪一步」用）
 local TRACE = os.getenv("WX_TRACE") == "1"
+-- dbg 的**前向声明**：trace 要顺带记进同一本账本（见下），而 dbg 的实体在下面
+-- 才定义（它要用 DBG_PATH/DBG_ON 那两个 local）。Lua 的 local 必须先声明后使用，
+-- 所以这里先占个名字，定义处改成 `dbg = function`（不能写 `local function dbg`，
+-- 那会另起一个新 local，把这里这个前向声明的槽位晾着）。
+local dbg
 local function trace(fmt, ...)
   if TRACE then io.stderr:write(string.format("wx[trace]: " .. fmt, ...)) end
+  -- 2026-12-11 15:4x：trace 只走 stderr，而三条真实通路里**两条拿不到** ——
+  -- bridge 由 systemd 拉起、service 没设 WX_TRACE（=0），所以 copy_last 放弃、
+  -- open 没进去、气泡没找到这些外层判据在账本里**一个字都没有**，事后只能靠数
+  -- ENTER 猜。现在 trace 一律顺带写进 dbg 账本，前缀 [t] 区分；账本里每行都带
+  -- 时间+pid，和 vmoused journal 交叉比对时照样能钉到人。
+  if dbg then
+    local ok, s = pcall(string.format, fmt, ...)
+    if not ok then s = tostring(fmt) end
+    dbg("[t] %s", (s:gsub("\n+$", "")))
+  end
 end
 
 -- 常驻调试账本（2026-12-10 22:2x）。trace 走 stderr，可在两条真实通路上都拿不到：
@@ -95,7 +110,7 @@ end
 local DBG_PATH = os.getenv("WX_DBG") or string.format("/tmp/wx-debug-%d.log", ffi.C.getuid())
 local DBG_ON   = DBG_PATH ~= "0"
 local DBG_PID  = ffi.C.getpid()
-local function dbg(fmt, ...)
+dbg = function(fmt, ...)
   if not DBG_ON then return end
   local ok, s = pcall(string.format, fmt, ...)
   if not ok then s = tostring(fmt) end
@@ -1694,7 +1709,12 @@ local function copy_once()
     dbg("copy 收：剪贴板还是哨兵（等 1.5s、读 5 次）")
     return nil
   end
-  return (t:gsub("\n$", ""))
+  t = t:gsub("\n$", "")
+  -- 「到底复制到什么」必须落盘（2026-12-11 15:4x 用户点名要）：这条成功路径以前
+  -- 一行日志都不打，只能靠 dbg 里数了几次 ENTER 猜，n=187/n=2 那几条到底取到没取到
+  -- 全靠推理，还推错过一次。这里记字节数 + 前 60 字（换行压成空格，防日志炸行）。
+  dbg("copy 收：成功 %dB %q", #t, t:gsub("[\r\n]", " "):sub(1, 60))
+  return t
 end
 
 -- 取正文：单次失败就整条丢消息（bridge 只会记「copy 未命中」），而失败多半是
