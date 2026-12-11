@@ -100,19 +100,20 @@ local function json_escape(s)
 end
 
 -- ---- 事件：只认 n 变大 ----------------------------------------------------
+-- 返回 n, src, seq —— n 是 detect 本次运行的计数（会从 0 重来），seq 才是消息身份。
 local function last_n()
 	local s = readfile(EVENTS)
-	if not s then return 0, "" end
-	local n, src = 0, ""
-	for nn, ss in s:gmatch('"n":(%d+),[^\n]-"src":"([^"]*)"') do
-		n = tonumber(nn) or 0
-		src = ss
+	if not s then return 0, "", 0 end
+	local n, src, seq = 0, "", 0
+	for line in s:gmatch("[^\n]+") do
+		local nn = line:match('"n":(%d+)')
+		if nn then
+			n = tonumber(nn) or n
+			seq = tonumber(line:match('"seq":(%d+)') or "0") or 0
+			src = line:match('"src":"([^"]*)"') or src
+		end
 	end
-	-- 事件行里 files 在 src 前面，兜底再抓一次最后一个 n
-	if n == 0 then
-		for nn in s:gmatch('"n":(%d+)') do n = tonumber(nn) or 0 end
-	end
-	return n, src
+	return n, src, seq
 end
 
 -- state 里两个数：n（已成功投出的游标）+ stall_n/stall（哪条失败过几次调起）。
@@ -121,13 +122,15 @@ local function load_state()
 	local s = readfile(STATE) or ""
 	return tonumber(s:match("n=(%d+)") or "0") or 0,
 	       tonumber(s:match("stall=(%d+)") or "0") or 0,
-	       tonumber(s:match("stall_n=(%d+)") or "0") or 0
+	       tonumber(s:match("stall_n=(%d+)") or "0") or 0,
+	       tonumber(s:match("seq=(%d+)") or "0") or 0
 end
 
-local function save_state(n, stall, stall_n)
+local function save_state(n, stall, stall_n, seq)
 	local f = io.open(STATE, "w")
 	if not f then return end
-	f:write(string.format("n=%d\nstall=%d\nstall_n=%d\n", n, stall or 0, stall_n or 0))
+	f:write(string.format("n=%d\nstall=%d\nstall_n=%d\nseq=%d\n",
+		n, stall or 0, stall_n or 0, seq or 0))
 	f:close()
 end
 
@@ -738,7 +741,7 @@ do
 	logf("代码指纹：%s", table.concat(fp, " "))
 end
 logf("启动：events=%s chat=%q serve=%s", EVENTS, CHAT, SERVE)
-local seen_n, stall, stall_n = load_state()
+local seen_n, stall, stall_n, seen_seq = load_state()
 -- stall/stall_n 直接从盘上接着数：成功那一轮会把它清成 0，所以「stall>0」必然
 -- 指的是还没投出去的那条；失败分支里 stall_n ~= n 也会自动从 1 重新数。
 -- 第一条取不到的 n 记在这儿。下次被调起时若直接读到更新的 n 并投成功，说明它被跳过了
@@ -753,20 +756,35 @@ save_claim(seen_n, "init", "")
 -- 运行期间的触发会被 systemd 并掉），不追就会把中间那条永远留在 n>seen_n 里。
 -- 条件是「这轮让游标前进了」，不前进（取不到正文 / 投不出去）就立刻收工。
 for pass = 1, 5 do
-	local n = last_n()
+	local n, _, seq = last_n()
 	-- detect 每随微信会话重启一次，jsonl 的 n 就从 1 重新数（它的基线是本次启动）。
 	-- 而 bridge 是常驻的、state 里存着上一轮的 n（比如 56），于是新消息 n=1、2 永远
 	-- 不大于 56 → 一条日志都不打、消息静默丢失（2026-12-10 00:37 实测：
 	-- detect 记了 new message #1/#2，bridge 全吞，用户发消息没人回）。
 	-- n 回退只可能是「detect 重启了」，把基准归零重新对齐，而不是当成旧消息跳过。
-	if n < seen_n then
-		logf("detect 重启过（n=%d < 上一轮 %d），重置基准", n, seen_n)
-		seen_n = 0
+	-- 判新旧只认 seq（消息身份，epoch 秒，只增不复用）。
+	-- 千万别用 n：n 是「本次运行数到第几条」，detect 重启就从 0 重来，
+	-- 20:08 处理过 n=1、20:19 又数到 n=1，seen_n==1 一比就当旧消息吞掉
+	-- （2026-12-11 20:19 实测：detect 报 new message #1，bridge 一句不打就退出）。
+	local is_new
+	if seq > 0 then
+		is_new = seq > seen_seq
+		if is_new and n <= seen_n then
+			logf("n=%d 与游标 %d 撞车，但 seq=%d>%d 认作新消息（detect 重启后重数）",
+				n, seen_n, seq, seen_seq)
+		end
+	else
+		-- 旧事件行没有 seq：退回 n 比较，保留 detect 重启归零的老保护
+		if n < seen_n then
+			logf("detect 重启过（n=%d < 上一轮 %d），重置基准", n, seen_n)
+			seen_n = 0
+		end
+		is_new = n > seen_n
 	end
 	-- n 变大 = 有新消息。判据只有一条：detect 数的是**未读红点**（src=unread-dot），
 	-- 自己发的消息不产生未读点，所以 n 递增必然对应一条没处理过的对方消息，
 	-- 拿到就 open→copy→投，不需要拿正文去猜「这是不是我自己刚回的那句」。
-	if n > seen_n then
+	if is_new then
 		sleep(0.6) -- 让微信把 WAL 落完、画面稳定
 		if n - seen_n > 1 then
 			logf("注意：n 从 %d 跳到 %d（差 %d 条），copy 只能取最下面一条，中间那几条取不到", seen_n, n, n - seen_n)
@@ -823,8 +841,9 @@ for pass = 1, 5 do
 			end
 			lost_from = nil
 			seen_n = n           -- 只有投递成功才推进游标
+			if seq > 0 then seen_seq = seq end
 			stall, stall_n = 0, 0
-			save_state(seen_n, 0, 0)
+			save_state(seen_n, 0, 0, seen_seq)
 		else
 			-- 失败：游标不动，但把「这条已是第几次失败」落盘，够 STALL_MAX 才放弃，
 			-- 以免一条取不到的正文把后面所有消息永久堵住。
@@ -836,9 +855,10 @@ for pass = 1, 5 do
 				stall, stall_n = 0, 0
 				lost_from = nil
 				seen_n = n
-				save_state(seen_n, 0, 0)
+				if seq > 0 then seen_seq = seq end
+				save_state(seen_n, 0, 0, seen_seq)
 			else
-				save_state(seen_n, stall, stall_n)
+				save_state(seen_n, stall, stall_n, seen_seq)
 			end
 		end
 		-- 失败就到此为止：游标不动，下次调起自然重取（本脚本不再自己等时间重试）

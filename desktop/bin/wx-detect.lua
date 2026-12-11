@@ -257,25 +257,30 @@ local last_notify = 0
 -- bridge 侧本来就有对齐：n < seen_n 就判「detect 重启过」把基准归零，
 -- 所以这里从 0 起不会让新消息被当成旧的跳过。
 -- STATE 仍然写盘，只为人工 `cat` 看「这次运行数到几」和当前红点状态。
+-- seq：这条消息的**唯一身份**，不是计数。取第一次发现它的 epoch 秒，
+-- 重试沿用同一个；bridge 用 seq > seen_seq 判断「这条没处理过」。
+-- n 从 0 数会撞车：20:08 处理过 n=1、重启后 20:19 又数到 n=1，bridge 看
+-- seen_n==1 就当旧消息吞掉（2026-12-11 20:19 实测）。seq 只增不复用，撞不上。
 local function load_state()
-  return { n = 0, unread = false }
+  return { n = 0, unread = false, seq = 0 }
 end
 
 -- 往 EVENTS append 一行：wx-bridge.path 用 inotify 盯着这个文件，一写就拉起
 -- wx-bridge.service 跑一遍（oneshot）。所以「有新消息」这件事只由 detect 说，
 -- bridge 自己不等时间、不轮询，避免两个常驻进程互相空等。
-local function notify(n, why)
+local function notify(n, why, seq)
   last_notify = os.time()
   local line = string.format(
-    '{"t":"%s","n":%d,"files":[],"src":"unread-dot"}\n',
-    os.date("%Y-%m-%d %H:%M:%S"), n)
+    '{"t":"%s","n":%d,"seq":%d,"files":[],"src":"unread-dot"}\n',
+    os.date("%Y-%m-%d %H:%M:%S"), n, seq or 0)
   local f = io.open(EVENTS, "a")
   if f then f:write(line) f:close() end
   log("new message #%d（%s）", n, why)
 end
 
 local function save_state(st)
-  write_file(STATE .. ".tmp", string.format("n=%d\nunread=%d\n", st.n, st.unread and 1 or 0))
+  write_file(STATE .. ".tmp", string.format("n=%d\nunread=%d\nseq=%d\n",
+      st.n, st.unread and 1 or 0, st.seq or 0))
   os.rename(STATE .. ".tmp", STATE)
 end
 
@@ -486,11 +491,16 @@ local function main()
               if gate == nil then gate = row_is_wanted(way) end
               if gate ~= false then
                 -- 上升沿：这是「有新消息」唯一的出处
+                -- seq 用 epoch 秒：单调、重启不复用，bridge 靠它判新旧。
+                -- 同一秒内两条会撞同一个 os.time()，强制 +1 保证严格递增。
                 st.n = st.n + 1
+                local sq = os.time()
+                if sq <= (st.seq or 0) then sq = (st.seq or 0) + 1 end
+                st.seq = sq
                 st.unread = true
                 save_state(st)
                 notify(st.n, gate == true and "第一行红色未读角标+名字是文件传输助手"
-                                            or "第一行红色未读角标（名字门判不出，放行）")
+                                            or "第一行红色未读角标（名字门判不出，放行）", st.seq)
                 panel(st.n)
               end
               -- gate == false：明确是别的会话的未读，不报；红点消失才重新判
@@ -498,7 +508,7 @@ local function main()
               -- 角标还亮着 = 那条还没被 bridge 成功处理（成功的话 lite 那边回话
               -- 会把未读消掉）。同一个 n 再叫一次 bridge；它游标没推进就会重取，
               -- 推进过就只是空转一次，无害。
-              notify(st.n, string.format("未读仍亮，重叫 bridge（%ds）", RETRY_SEC))
+              notify(st.n, string.format("未读仍亮，重叫 bridge（%ds）", RETRY_SEC), st.seq)
             end
           end
         else
