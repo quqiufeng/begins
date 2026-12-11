@@ -104,6 +104,9 @@ desktop/deploy/desktop.service                  /etc/systemd/system/desktop.serv
 desktop/deploy/vmoused.service                  /etc/systemd/system/vmoused.service                644
 desktop/deploy/wx-detect.service                /etc/systemd/system/wx-detect.service              644
 desktop/deploy/wx-bridge.service                /etc/systemd/system/wx-bridge.service              644
+# 拉起 wx-bridge 的是这个 path 单元（inotify 那个事件文件），不是自己轮询。
+# 少装它 = bridge 永远不跑，且**没有任何单元报错**（oneshot 不跑就没有 failed）。
+desktop/deploy/wx-bridge.path                   /etc/systemd/system/wx-bridge.path                 644
 desktop/deploy/display-adapt.service            /etc/systemd/system/display-adapt.service          644
 # 单元 + 它真正的可执行文件要一起推，否则 ExecStart 找不到 → 203/EXEC → failed。
 # （display-adapt 还依赖 /usr/local/bin/drm-setmode，那个仓库里没有，见 ensure_units 的跳过逻辑）
@@ -165,10 +168,12 @@ desktop/bin/vmouse.lua                          /opt/desktop/bin/vmouse.lua     
 desktop/bin/wx-calib.lua                        /opt/desktop/bin/wx-calib.lua                     644
 desktop/bin/wx-login.lua                        /opt/desktop/bin/wx-login.lua                     755
 desktop/bin/wx.lua                              /opt/desktop/bin/wx.lua                           755
-# 新消息检测器（inotify + WAL body 哈希，不 OCR）：125 由 box 用户跑，装到 /opt/wechat/bin
-desktop/bin/wx-detect.lua                       /opt/wechat/bin/wx-detect.lua                     755
+# 新消息检测器（LuaJIT + grim 扫第一行红色未读角标，不 OCR）：125 由 box 用户跑。
+# 一份代码只放 /opt/desktop/bin，别再分裂成 /opt/wechat/bin（两份 unit 的 ExecStart
+# 已统一指到这里；盒上 /opt/wechat/bin 早清空了）。
+desktop/bin/wx-detect.lua                       /opt/desktop/bin/wx-detect.lua                    755
 # 微信新消息 -> 桌面 lite TUI（pty 注入，TUI 未开时退回 serve /prompt）
-desktop/bin/wx-bridge.lua                       /opt/wechat/bin/wx-bridge.lua                     755
+desktop/bin/wx-bridge.lua                       /opt/desktop/bin/wx-bridge.lua                    755
 # 微信侧栏：sway 里跟微信并排跑 lite TUI（root 身份，box 读不到 /root 下的 lite）
 desktop/deploy/lite-pane.sh                     /opt/desktop/bin/lite-pane.sh                     755
 desktop/deploy/lite-pane.service                /etc/systemd/system/lite-pane.service             644
@@ -777,8 +782,10 @@ ensure_vim() {
 # 用户桌面掀掉；其余三个守护进程（鼠标/微信检测/分辨率适配）没跑就直接拉起来。
 ensure_units() {
 	units=""
-	for u in desktop vmoused keybd wx-detect wx-bridge display-adapt usb-audio-reset lite-serve; do
-		ssh -n "$HOST" "[ -e /etc/systemd/system/$u.service ]" && units="$units $u"
+	for u in desktop vmoused keybd wx-detect wx-bridge wx-bridge.path display-adapt usb-audio-reset lite-serve; do
+		f=/etc/systemd/system/$u
+		[ "${u%.path}" != "$u" ] || f="$f.service"
+		ssh -n "$HOST" "[ -e $f ]" && units="$units $u"
 	done
 	[ -n "$units" ] || return 0
 	# keybd 的 ExecStart 是 /usr/local/bin/luajit /opt/keybord/keybd.lua 两个绝对路径：

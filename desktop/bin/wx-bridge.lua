@@ -27,7 +27,6 @@ local WX     = os.getenv("WX_LUA") or "luajit /opt/desktop/bin/wx.lua"
 local DYN    = os.getenv("WX_DYN") or "luajit /opt/desktop/bin/dynamic.lua"
 local CHAT   = os.getenv("WX_CHAT") or "文件传输助手"   -- 盒子上是中文界面，别再写英文
 local SERVE  = os.getenv("LITE_SERVE_URL") or "http://127.0.0.1:8765"
-local TICK   = tonumber(os.getenv("WX_BRIDGE_TICK") or "1")
 -- 不做任何内容比对（用户口径 2026-12-10）：有新消息就 open 文件传输助手 →
 -- copy 最新一条 → 投给 lite。检测机制数的是**未读红点**（wx-detect 的
 -- src=unread-dot），自己发的消息不产生未读点，所以 n 递增必然是一条没处理过的
@@ -107,15 +106,19 @@ local function last_n()
 	return n, src
 end
 
+-- state 里两个数：n（已成功投出的游标）+ stall_n/stall（哪条失败过几次调起）。
+-- stall 必须落盘：单次执行退出后，下一次调起要接着数，否则永远数不到 STALL_MAX。
 local function load_state()
 	local s = readfile(STATE) or ""
-	return tonumber(s:match("n=(%d+)") or "0") or 0
+	return tonumber(s:match("n=(%d+)") or "0") or 0,
+	       tonumber(s:match("stall=(%d+)") or "0") or 0,
+	       tonumber(s:match("stall_n=(%d+)") or "0") or 0
 end
 
-local function save_state(n)
+local function save_state(n, stall, stall_n)
 	local f = io.open(STATE, "w")
 	if not f then return end
-	f:write(string.format("n=%d\n", n))
+	f:write(string.format("n=%d\nstall=%d\nstall_n=%d\n", n, stall or 0, stall_n or 0))
 	f:close()
 end
 
@@ -199,11 +202,12 @@ local COPY_TIMEOUT = tonumber(os.getenv("WX_COPY_TIMEOUT") or "75")
 -- copy 偶发空剪贴板：右键菜单弹了、高亮也认到 152px 的「复制」条、ENTER 也发了，
 -- 剪贴板照样是空的（2026-12-11 11:46:33 n=187 用户那条「写 recover.md」就这么丢的，
 -- 一分钟后的 n=188 走完全相同的路径拿到 18B）。取一次就放弃太脆，所以这里先在同
--- 一轮内快试 COPY_TRY 次；真砸了也不丢——游标不推进，下一轮 TICK 自动重发。
+-- 一轮内快试 COPY_TRY 次；真砸了也不丢——游标不推进，下次被调起时重取。
 local COPY_TRY       = tonumber(os.getenv("WX_COPY_TRY") or "3")
 local COPY_RETRY_GAP = tonumber(os.getenv("WX_COPY_RETRY_GAP") or "1.5")
--- 游标不推进最多熬多少轮。无限重发会卡住后面所有消息（一条取不到的正文把队列堵死），
--- 所以给上限；到顶才推进游标并**大声**记一行「这条丢了，需要你重发」。
+-- 同一条 n 最多被「调起」多少次。以前脚本常驻、这个数是**轮**数（每 TICK 加一）；
+-- 现在脚本是 oneshot、失败就退出，计数必须落盘，否则无限重试会把后面所有消息堵死
+-- （一条永远取不到的正文 = 队列永久卡住）。到顶才推进游标，并**大声**记一行。
 local STALL_MAX = tonumber(os.getenv("WX_STALL_MAX") or "20")
 local function copy_last()
 	local out = sh(string.format("timeout %d %s", COPY_TIMEOUT, DYN), false)
@@ -668,7 +672,7 @@ if arg and arg[1] == "selftest" then
 	os.exit(0)
 end
 
--- 代码指纹：bridge 是常驻进程，自身不含任何坐标，所有落点都在 wx.lua 里，
+-- 代码指纹：bridge 每次都是新进程，自身不含任何坐标，所有落点都在 wx.lua 里，
 -- 而 wx.lua 是每次 popen 子进程重新 loadfile 的。所以「bridge 进程老」不等于
 -- 「点的坐标老」——但「磁盘上的 wx.lua 老」就是真老。这两件事历史上混在一起，
 -- 结果是对不准时无从判断该重启 bridge 还是该 scp。启动时把三份文件的 md5 打
@@ -684,16 +688,21 @@ do
 	logf("代码指纹：%s", table.concat(fp, " "))
 end
 logf("启动：events=%s chat=%q serve=%s", EVENTS, CHAT, SERVE)
-local seen_n = load_state()
--- 连续「游标没推进」的轮数；见 STALL_MAX。每轮 TICK 加一，成功清零。
-local stall = 0
--- 第一条取不到的 n 记在这儿。下一轮若直接读到更新的 n 并投成功，说明它被跳过了
+local seen_n, stall, stall_n = load_state()
+-- stall/stall_n 直接从盘上接着数：成功那一轮会把它清成 0，所以「stall>0」必然
+-- 指的是还没投出去的那条；失败分支里 stall_n ~= n 也会自动从 1 重新数。
+-- 第一条取不到的 n 记在这儿。下次被调起时若直接读到更新的 n 并投成功，说明它被跳过了
 -- （copy 只能拿最下面一条，跳过的正文不可能再取回）——不记就是静默丢消息。
 local lost_from = nil
 -- 起手先落一行 init：lite 想核对去重时 `cat` 永远有内容可读（文件不存在会让它
 -- 以为写坏了去排错）。init 的 epoch 顺便告诉人「bridge 是哪一刻起来的」。
 save_claim(seen_n, "init", "")
-while true do
+-- 单次执行，不再轮询（2026-12-11 14:5x 用户口径）：跑一遍、该投的投掉、立刻退出。
+-- 反复调起靠外部（wx-bridge.path 的 inotify / 人工），脚本自己不等时间。
+-- 但保留一个**有界追赶循环**：跑到一半又有新消息落进 jsonl（path 单元在 oneshot
+-- 运行期间的触发会被 systemd 并掉），不追就会把中间那条永远留在 n>seen_n 里。
+-- 条件是「这轮让游标前进了」，不前进（取不到正文 / 投不出去）就立刻收工。
+for pass = 1, 5 do
 	local n = last_n()
 	-- detect 每随微信会话重启一次，jsonl 的 n 就从 1 重新数（它的基线是本次启动）。
 	-- 而 bridge 是常驻的、state 里存着上一轮的 n（比如 56），于是新消息 n=1、2 永远
@@ -717,7 +726,7 @@ while true do
 		-- 它永远没有第二次机会（2026-12-11 11:46:33 n=187 用户那条「写 recover.md」
 		-- 就这么丢的，而 detect 明明已经数到了）。现在失败原地不动，下一轮自然再试
 		-- ——重发不需要额外队列文件，游标本身就是队列。
-		-- 同一轮内先快试 COPY_TRY 次，省得白等一整个 TICK。
+		-- 同一次执行内先快试 COPY_TRY 次，别取一次就放弃。
 		local body, tries = nil, 0
 		repeat
 			tries = tries + 1
@@ -749,13 +758,13 @@ while true do
 			else
 				save_task(id, n, "failed", body)
 				save_claim(n, "failed", body)
-				logf("投递失败：任务 %s 不算数（n=%d 游标不推进，下一轮重投）", id, n)
+				logf("投递失败：任务 %s 不算数（n=%d 游标不推进，下次调起重投）", id, n)
 			end
 		else
 			save_claim(n, "nobody", "")
 			lost_from = lost_from or n
-			logf("新消息 n=%d 取不到正文（本轮 %d 次全败，连续第 %d 轮），游标停在 %d，%.1fs 后自动重发",
-				n, tries, stall + 1, seen_n, TICK)
+			logf("新消息 n=%d 取不到正文（%d 次全败），游标停在 %d，下次调起重投",
+				n, tries, seen_n)
 		end
 
 		if ok then
@@ -763,19 +772,28 @@ while true do
 				logf("⚠ n=%d..%d 被跳过（正文没取到，微信里还留着原文，需要你重发）", lost_from, n - 1)
 			end
 			lost_from = nil
-			stall = 0
 			seen_n = n           -- 只有投递成功才推进游标
-			save_state(seen_n)
+			stall, stall_n = 0, 0
+			save_state(seen_n, 0, 0)
 		else
-			stall = stall + 1
+			-- 失败：游标不动，但把「这条已是第几次失败」落盘，够 STALL_MAX 才放弃，
+			-- 以免一条取不到的正文把后面所有消息永久堵住。
+			stall = (stall_n == n) and (stall + 1) or 1
+			stall_n = n
 			if stall >= STALL_MAX then
-				logf("n=%d 连续 %d 轮取不到/投不出，放弃并推进游标（这条内容已丢，需要你重发）", n, stall)
-				stall = 0
+				logf("n=%d 连续 %d 次调起都取不到/投不出，放弃并推进游标（这条内容已丢，需要你重发）",
+					n, stall)
+				stall, stall_n = 0, 0
 				lost_from = nil
 				seen_n = n
-				save_state(seen_n)
+				save_state(seen_n, 0, 0)
+			else
+				save_state(seen_n, stall, stall_n)
 			end
 		end
+		-- 失败就到此为止：游标不动，下次调起自然重取（本脚本不再自己等时间重试）
+		break
 	end
-	sleep(TICK)
+	-- 走到这儿说明这一轮游标前进了；再读一次，万一 jsonl 又长了就接着投
 end
+logf("本轮结束（单次执行，退出）")
