@@ -70,7 +70,16 @@ end
 -- 会往 stderr 打 `[ocr] dict 6623 chars, ...`，混进 stdout 就被当成消息正文了
 -- —— 2026-12-09 实测：投给 lite 的「新消息」内容是那行日志，回了一句莫名其妙的脏话。
 local function sh(cmd, keep_err)
-	local p = io.popen(cmd .. (keep_err == false and " 2>/dev/null" or " 2>&1"))
+	-- keep_err: nil/true = 2>&1 混进 stdout（老行为）；false = 丢 stderr；
+	-- 字符串 = stderr 重定向进该文件。第三种是 2026-12-11 15:4x 新加的：
+	-- dynamic.lua 唯一说清失败原因的那句 `!! 没取到正文（open 没进去/没气泡/菜单没弹）`
+	-- 一直走 stderr，而 copy_last 传的是 false → 直接丢进 /dev/null，账本里
+	-- 永远只有一句「3 次全败」，病因一个字都没留下。
+	local redir
+	if keep_err == false then redir = " 2>/dev/null"
+	elseif type(keep_err) == "string" then redir = " 2>" .. keep_err
+	else redir = " 2>&1" end
+	local p = io.popen(cmd .. redir)
 	if not p then return nil, false end
 	local out = p:read("*a")
 	local ok = p:close()
@@ -209,20 +218,48 @@ local COPY_RETRY_GAP = tonumber(os.getenv("WX_COPY_RETRY_GAP") or "1.5")
 -- 现在脚本是 oneshot、失败就退出，计数必须落盘，否则无限重试会把后面所有消息堵死
 -- （一条永远取不到的正文 = 队列永久卡住）。到顶才推进游标，并**大声**记一行。
 local STALL_MAX = tonumber(os.getenv("WX_STALL_MAX") or "20")
+-- dynamic.lua 的 stderr 落这里（每轮先删，别把上一轮的原因当成这一轮的）。
+-- 和 wx.lua 的账本同一个思路：/tmp 按 uid 分开，root 跑就是 -0。
+local DYN_ERR = os.getenv("WX_DYN_ERR") or string.format("/tmp/wx-dyn-err-%d.log", 0)
+local function tail_of(path, n)
+	local f = io.open(path, "r")
+	if not f then return "" end
+	local lines = {}
+	for line in f:lines() do lines[#lines + 1] = line end
+	f:close()
+	local from = math.max(1, #lines - (n or 6) + 1)
+	local t = {}
+	for i = from, #lines do t[#t + 1] = lines[i] end
+	return table.concat(t, " ⏎ ")
+end
 local function copy_last()
-	local out = sh(string.format("timeout %d %s", COPY_TIMEOUT, DYN), false)
-	if not out then return nil end
-	out = out:gsub("\n$", "")
-	if out == "" then return nil end
-	-- 兜底：任何 [xxx] 开头的调试行都不算正文
-	if out:match("^%[") then return nil end
-	-- 明确说出取不到的原因（窗口尺寸不对 / 停在登录窗），别再静默当「没新消息」
-	if out:find("不在主界面", 1, true) then logf("%s", out) end
-	-- copy 失败时脚本打的是提示句，不是正文
-	if out:find("没找到", 1, true) or out:find("失败", 1, true)
-		or out:find("没生效", 1, true) then
+	pcall(os.remove, DYN_ERR)
+	local out = sh(string.format("timeout %d %s", COPY_TIMEOUT, DYN), DYN_ERR)
+	if not out then
+		-- io.popen 本身都失败（fork 不到），罕见但要说出来
+		logf("copy_last：popen 起不来（%s）", DYN)
 		return nil
 	end
+	out = out:gsub("\n$", "")
+	if out == "" then
+		-- 三种病因以前在这里全变成同一句「3 次全败」，现在把 dynamic 的死因带上
+		logf("copy_last：stdout 空（dynamic 没吐正文），stderr 尾：%s", tail_of(DYN_ERR, 6))
+		return nil
+	end
+	-- 兜底：任何 [xxx] 开头的调试行都不算正文
+	if out:match("^%[") then
+		logf("copy_last：stdout 以 [ 开头当调试行丢掉：%q", out:sub(1, 80))
+		return nil
+	end
+	-- 明确说出取不到的原因（窗口尺寸不对 / 停在登录窗），别再静默当「没新消息」
+	if out:find("不在主界面", 1, true) then logf("%s", out) end
+	-- 这里**绝不能**再按关键词（失败 / 没找到 / 没生效）剔正文。
+	-- 2026-12-11 15:3x 血案：用户那条消息原文就带「发送文件失败（文件路径不存在）」，
+	-- 三次 copy 全部真成功（剪贴板里就是原文，用户也在屏幕上看见复制了三次），
+	-- 全被这里的 `out:find("失败")` 当错误提示吞掉 → bridge 记「取正文失败 3 次全败」
+	-- → 游标不推进 → 同一条消息永远进不来。
+	-- 失败判定本来就归 dynamic.lua：它成功才往 stdout 写正文，失败一律走 stderr 且
+	-- exit 1（stdout 为空，上面 `out == ""` 已返回 nil）。stdout 非空 = 正文，原样交出去。
 	return out
 end
 
@@ -336,9 +373,16 @@ end
 -- 返回 { pts = "/dev/pts/N", pid = <tui pid> } 或 nil
 local function tui_writer()
 	local tui = find_tui(scan_procs())
-	if not tui then return nil end
+	if not tui then
+		-- 「投不出去」最常见的两个原因，以前都是静默 nil，账本上只看到后面一句空话
+		logf("tui_writer：找不到 lite TUI 进程（lua/main.lua 且非 serve）")
+		return nil
+	end
 	local pts = readlink(string.format("/proc/%d/fd/0", tui.pid))
-	if not pts or not pts:find("/dev/pts/", 1, true) then return nil end
+	if not pts or not pts:find("/dev/pts/", 1, true) then
+		logf("tui_writer：pid=%d 的 fd/0 不是 pts（读到 %q）", tui.pid, tostring(pts))
+		return nil
+	end
 	return { pts = pts, pid = tui.pid }
 end
 
