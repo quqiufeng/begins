@@ -133,6 +133,45 @@ local function save_claim(n, verdict, txt)
 	f:close()
 end
 
+-- ---- 任务队列：今日第 N 个任务 -------------------------------------------
+-- 为什么要有号（2026-12-11）：lite 是串行跑 prompt 的，serve 队列里一旦积压了
+-- 老指令（bridge 曾经超时重试、或一轮跑几十分钟），它醒来会连着把几条旧指令
+-- 都做完 —— 用户看到的就是「老任务被重复处理」。
+-- 只在 prompt 里写「别做旧的」是软约束：lite 可能已经把旧的跑了一半才发现。
+-- 所以每条投递的指令带一个**当天递增**的号，并在 prompt 里点名作废比它小的号；
+-- 事后对着 taskq.jsonl 也能一眼看出「第 3 个任务发的是哪句话、投出去没有」。
+--
+-- 号只在**真投出去**时才算数（task_seq 只认 verdict=delivered 的行）：
+-- 投递失败/重试不占号，否则今天的号会跳、用户对不上「今天第几个」。
+-- 一行一笔：{"date":"2026-12-11","seq":3,"n":173,"epoch":…,"verdict":"delivered","body":"…"}
+local TASKQ = os.getenv("WX_TASKQ") or "/home/box/.cache/wx-taskq.jsonl"
+
+local function task_seq()
+	-- 回「今天下一笔该用几号」。读全文件：一天才几条到几十条，不必 seek。
+	local today, last = os.date("%Y-%m-%d"), 0
+	local f = io.open(TASKQ, "r")
+	if f then
+		for line in f:lines() do
+			local d = line:match('"date"%s*:%s*"([^"]*)"')
+			local v = line:match('"verdict"%s*:%s*"([^"]*)"')
+			local s = tonumber(line:match('"seq"%s*:%s*(%d+)') or "")
+			if d == today and v == "delivered" and s and s > last then last = s end
+		end
+		f:close()
+	end
+	return last + 1
+end
+
+local function save_task(seq, n, verdict, body)
+	local f = io.open(TASKQ, "a")
+	if not f then return end
+	f:write(string.format(
+		'{"date":"%s","seq":%d,"n":%d,"epoch":%d,"verdict":"%s","body":"%s"}\n',
+		os.date("%Y-%m-%d"), seq or 0, n or 0, os.time(), verdict,
+		json_escape((body or ""):gsub("[\r\n]+", " "):sub(1, 200))))
+	f:close()
+end
+
 -- ---- 取正文：先 open 进会话再 copy ---------------------------------------
 -- copy 必须带超时：wx.lua 里每次 grim 都套了 2s，但整串流程（open→等重绘→
 -- OCR→像素双路）在微信大重绘时会超过一分钟，bridge 是同步 popen，一旦不返回
@@ -319,14 +358,51 @@ end
 -- 只塞原文的后果（2026-12-09 实测）：lite 把它当成用户口述，答案打在终端里
 -- 就完了 —— 微信那头永远收不到回音。所以要三件齐：出处（这是微信来的指令）、
 -- 原文、回发方式（kernel 里封装的微信库 wx.lua send，唯一发消息入口）。
-local function wrap_prompt(body)
+local function wrap_prompt(body, seq)
 	body = body:gsub("[\r\n]+", " "):gsub("^%s+", ""):gsub("%s+$", "")
-	-- 命令按 lite 自己实际用的形式给：cd 到脚本目录 + 短路径 wx.lua，
-	-- 并且把「在哪台机器上」说清楚。
-	-- 只写「kernel 封装的 wx.lua」的后果：lite 在盒子上，没有 kernel 仓库，
-	-- 找不到那个文件，于是调自己自带的 wechat 工具（或干脆不调），微信那头没回音。
-	-- WX 是回发入口（wx.lua send），取正文走 dynamic.lua，两者都指向同一个 wx.lua。
-	return string.format(
+	-- 任务号头（2026-12-11）：只在 bridge 自动投递时给（seq>=1）。--deliver 手工
+	-- 投递/自检传 nil，不加头，免得那种一次性调用也占掉「今日第几个」的语义。
+	--
+	-- 两段话，软硬各一：
+	--   软 —— 点名作废更早的号。lite 是串行跑 prompt 的，队列里积压的老指令
+	--         它醒来会连着做完，用户看到的就是「老任务被重复处理」。
+	--   硬 —— 教它自己做一次过期自检：taskq.jsonl 里已经有更大的号 = 它这条
+	--         是旧的，直接退出。软约束挡不住「已经在队列里排着」的那条，硬判据能。
+	local head = ""
+	if seq and seq >= 1 then
+		local older = (seq > 2)
+			and string.format("今日第 1~%d 个里的任何一条", seq - 1)
+			or (seq == 2 and "今日第 1 个" or "任何更早的微信指令")
+		head = string.format(
+			"【今日第 %d 个微信任务 · 只做这一条】\n"
+			-- 这一句要放在最前、说得最直白：lite 串行跑 prompt，队列里积压的
+			-- 老指令它醒来会连着做完，用户看到的就是「老任务被重复处理」。
+			-- 只写「作废」不够——它会理解成「别补做，但已经在跑的那条跑完吧」。
+			.. "**只处理本任务。本任务之前的指令一律不用理会**：不补做、不重放、"
+			.. "不顺带完成、不回信，也不要因为「反正攒着还没做」去补做。\n"
+			.. "作废声明：%s，一律不算要做的事。你只需要处理下面这一条。\n"
+			.. "过期自检（动手前看一眼，一秒钟）：\n"
+			.. "    tail -1 %s\n"
+			.. "若这行存在、且它的 seq **大于 %d**，说明后面已有更新的任务交付过，"
+			.. "你这条已经过期 —— 直接结束：不要干活，也不要回微信（免得把过期的答案"
+			.. "发给对方）。没有这个文件、或最后一行 seq ≤ %d，就照下面这条执行。\n\n",
+			seq, older, TASKQ, seq, seq)
+	end
+	-- 模板不是凭空写的：/opt/lite/brief_card.lua 实测 2.7s 出 820×@2x 卡片，
+	-- 微信侧 `image ok` 走通过（/tmp/brief-card.png）。盒子上 lite 没有 md2png 工具，
+	-- 所以这里只能指名这个模板；写个不存在的工具名，lite 会自己瞎试十几轮。
+	local card_hint = string.format(
+		"\n  【回复别刷屏 · 长内容先出图】一条消息估计超过 200 字，或者带表格/清单/"
+		.. "多级要点 → **不要拆成好几条 send 逐条刷**，先生成一张卡片图发过去，"
+		.. "图后最多再跟一句结论：\n"
+		.. "    BRIEF_OUT=/tmp/wx-reply.png luajit /opt/lite/brief_card.lua\n"
+		.. "    cd /opt/desktop/bin && luajit wx.lua image \"%s\" /tmp/wx-reply.png\n"
+		.. "模板就是 /opt/lite/brief_card.lua，抄它里面的 spec 表改内容"
+		.. "（kicker/title/lede/metrics/table/sections/watch/punch/source），纯长文把段落"
+		.. "塞进 sections 的 items；`BRIEF_THEME=lotus|moon|china|...` 换配色，别重写版式。"
+		.. "一两句话、单个数、是/否 → 直接 send 一行，别为了发图而发图。", CHAT)
+
+	return head .. string.format(
 		"【微信来消息】不是用户打字，是微信会话「%s」收到的新消息，请当指令执行：%s"
 		.. " —— 做完后必须把结果发回微信。唯一发消息入口就是盒子上这个脚本："
 		.. "先 cd 到它的目录再用短路径（别用别的 wechat 工具）："
@@ -338,7 +414,7 @@ local function wrap_prompt(body)
 		.. "    cd /opt/desktop/bin && luajit wx.lua image \"%s\" \"/tmp/xxx.png\"\n"
 		.. "    cd /opt/desktop/bin && luajit wx.lua file  \"%s\" \"/tmp/xxx.pdf\"\n"
 		.. "（路径必须 / 开头且在盒子上真实存在，否则库直接报错。"
-		.. "**绝不要把路径当文字 send 出去** —— 对方只会收到一行路径。）"
+		.. "**绝不要把路径当文字 send 出去** —— 对方只会收到一行路径。）%s"
 		.. "（等价写法：%s send \"%s\" \"正文\"，在盒子 192.168.1.125 本机跑；"
 		.. "只把答案打在终端里对方收不到。）"
 		-- 下面这段是拿误判换来的（2026-12-10）：lite 回完信习惯 `sleep 20; tail
@@ -353,7 +429,7 @@ local function wrap_prompt(body)
 		.. "\n    cat %s    # 一行：<epoch> <n> <claimed|delivered|nobody> <正文80字>\n"
 		.. "（第一列 epoch >= 你的 ts 且第三列 claimed = 已认领掉、没回环；"
 		.. "不必轮询，也不必看 wx-bridge.log。）",
-		CHAT, body, CHAT, CHAT, CHAT, WX, CHAT, CLAIM)
+		CHAT, body, CHAT, CHAT, CHAT, card_hint, WX, CHAT, CLAIM)
 end
 
 -- serve 的 /health 不鉴权、不排队，只报 busy/queued：拿它当「能不能投」的闸门。
@@ -448,9 +524,10 @@ local function pane_tui()
 	end
 end
 
-local function deliver(text)
+local function deliver(text, seq)
 	-- 一律包成「微信来的指令 + 回发方式」再投，绝不裸塞原文。
-	text = wrap_prompt(text)
+	-- seq = 今日第几个任务（bridge 自动投递时给；手工 --deliver 为 nil）。
+	text = wrap_prompt(text, seq)
 	-- 零、sway 会话在跑（微信开着）：只走 HTTP，不动屏幕、不碰 pty。
 	-- 这里原先用 TIOCSTI 往侧栏 pty 灌字，2026-12-10 踩到：tick() 只判
 	-- ioctl 返回值，内核在这条 pty 上返回 0 但字节并没进输入队列
@@ -544,6 +621,19 @@ if arg and arg[1] == "selftest" then
 	print("pane_tui   = " .. (t and (t.pid .. " " .. t.pts) or "nil"))
 	local w = tui_writer()
 	print("tui_writer = " .. (w and (w.pid .. " " .. w.pts) or "nil"))
+	-- 队列自检：只看号与台账，不投递（零副作用，随时可跑）。
+	if arg[2] == "seq" then
+		print("taskq      = " .. TASKQ)
+		print("今日下一号 = " .. task_seq())
+		local s = readfile(TASKQ) or "（还没有文件）"
+		for line in (s .. "\n"):gmatch("[^\n]+") do print("  " .. line:sub(1, 130)) end
+		os.exit(0)
+	end
+	-- 预览投递出去的那段提示词长什么样：selftest wrap [N]
+	if arg[2] == "wrap" then
+		io.write(wrap_prompt("测试正文：今天几号", tonumber(arg[3])))
+		os.exit(0)
+	end
 	if arg[2] == "deliver" then
 		print("deliver    = " .. tostring(deliver("投递链路自检")))
 	end
@@ -589,8 +679,19 @@ while true do
 		local body = grab_body()
 		if body and body ~= "" then
 			logf("新消息 n=%d %dB", n, #body)
-			save_claim(n, "delivered", body)
-			deliver(body)
+			-- 号先算、不落盘：投递失败不占号（task_seq 只认 delivered）。
+			local seq = task_seq()
+			-- 台账必须等投递有结果再写：以前这里在 deliver 之前就写
+			-- "delivered"，投递失败也记成功，谁拿它核对都会被骗。
+			if deliver(body, seq) then
+				save_task(seq, n, "delivered", body)
+				save_claim(n, "delivered", body)
+				logf("今日第 %d 个任务已投出（n=%d）", seq, n)
+			else
+				save_task(seq, n, "failed", body)
+				save_claim(n, "failed", body)
+				logf("投递失败：今日第 %d 号不占，下一条仍用它", seq)
+			end
 		else
 			logf("新消息 n=%d，但取不到正文（copy 未命中）", n)
 			save_claim(n, "nobody", "")

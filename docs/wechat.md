@@ -996,3 +996,127 @@ OUTER
 **想选复制就是 10 下 UP，不是 9 下**——从「无选中」跳第一下就已经停在最末项了。
 
 **要选前几项（复制/放大阅读/翻译）走 `DOWN` 更稳**：`DOWN` 是从「复制」往下数，1 下就够。
+
+## 11. 任务队列：投递带上「今日第 N 个任务」，作废更早的指令
+
+### 11.1 要解决什么
+
+lite 是**串行**跑 prompt 的（`lite-serve` 一个队列）。bridge 曾经在投递超时后
+重试过（§ 见 `post_prompt`：`rc=28` 那条已经不重试了，但更早的版本重试过），
+队列里就会积压几条老指令。lite 醒来后**连着把几条都做完**，用户看到的是
+「一个早就处理过的老任务又被跑了一遍」。
+
+只在提示词里写「别做旧的」是软约束——lite 可能已经把旧的跑了一半才读到这句。
+所以每条投递的指令带一个**当天递增的号**，并给出**一条它自己能查的硬判据**。
+
+### 11.2 队列文件
+
+`/home/box/.cache/wx-taskq.jsonl`，append，一行一笔：
+
+```json
+{"date":"2026-12-11","seq":3,"n":173,"epoch":1796955473,"verdict":"delivered","body":"今天几号"}
+```
+
+| 字段 | 意思 |
+|---|---|
+| `date` | `YYYY-MM-DD`，号只在这个日期内递增，跨日从 1 重新开始 |
+| `seq` | **今日第 N 个任务**。只认 `verdict=delivered` 的行，`failed` 不占号 |
+| `n` | `wx-detect` 的未读计数（对日志用，不是任务号） |
+| `epoch` | 投递时刻，跟 `wx-bridge.claim` 第一列对得上 |
+| `verdict` | `delivered` / `failed` |
+| `body` | 正文前 200 字（折行已压平），人看的 |
+
+**号什么时候落盘**：`deliver()` 返回 true 之后。投递失败写一行 `failed`，
+但 `task_seq()` 不认它，下一条消息仍然用同一个号——否则今天的号会跳，
+用户对不上「我发的第 3 条到底是哪条」。
+
+### 11.3 提示词头部长什么样
+
+`selftest wrap N` 直接看，不用发消息试：
+
+```bash
+cd /opt/desktop/bin && luajit wx-bridge.lua selftest wrap 3
+```
+
+```
+【今日第 3 个微信任务 · 只做这一条】
+**只处理本任务。本任务之前的指令一律不用理会**：不补做、不重放、不顺带完成、
+不回信，也不要因为「反正攒着还没做」去补做。
+作废声明：今日第 1~2 个里的任何一条，一律不算要做的事。你只需要处理下面这一条。
+过期自检（动手前看一眼，一秒钟）：
+    tail -1 /home/box/.cache/wx-taskq.jsonl
+若这行存在、且它的 seq **大于 3**，说明后面已有更新的任务交付过，你这条已经过期
+—— 直接结束：不要干活，也不要回微信（免得把过期的答案发给对方）。
+没有这个文件、或最后一行 seq ≤ 3，就照下面这条执行。
+```
+
+- 作废声明按号收窄：`seq=1` → 「任何更早的微信指令」；`seq=2` → 「今日第 1 个」；
+  `seq>=3` → 「今日第 1~N-1 个里的任何一条」。别让它印出「第 1~0 个」「第 1~1 个」这种鬼话。
+- **手工投递不加头**：`wx-bridge.lua --deliver "文本"` 和 `selftest deliver` 传
+  `seq=nil`，不占号、不带号——一次性排错不该污染「今天第几个」的语义。
+
+### 11.4 为什么这条硬判据是安全的
+
+投递顺序是「先算号 → 投 → 成功才落盘」，所以 lite 干活时读到的
+`tail -1` 最多是**它自己这一条之前**的号（≤ 自己），不会把自己误判成过期。
+只有一种情况会判它过期：**后面确实又交付了一条更新的任务**——那正是要它停手。
+
+### 11.5 常用命令
+
+```bash
+# 今天已经投了几个、分别是什么
+cat /home/box/.cache/wx-taskq.jsonl | tail -5
+# 下一条会用几号（只读，不投递）
+cd /opt/desktop/bin && luajit wx-bridge.lua selftest seq
+# 最近一笔判决（谁发完回信想核对去重有没有生效，读这一个文件就够）
+cat /home/box/.cache/wx-bridge.claim
+```
+
+`wx-bridge.claim` 是**覆盖写**的一行台账（只留最近一笔），
+`wx-taskq.jsonl` 是**追加**的队列——前者查「刚才那笔投没投」，后者查「今天第几个」。
+
+## 12. 回复形式：长内容先出图，不要拆成多条刷屏
+
+用户口径（2026-12-11）：**「内容长就先发图片，后发大段文字，不要分这么多条发我」**。
+lite 原先一次长答案会拆成 3~8 条 `send` 逐条刷进会话，微信那头一串气泡全是碎片。
+
+### 12.1 出图这条路是现成的（实测）
+
+盒子上真正能出图的不是 `md2png`（lite 工具目录 `/root/.local/share/lite/tools/`
+里没有它），是**模板脚本**：
+
+```bash
+BRIEF_OUT=/tmp/wx-reply.png luajit /opt/lite/brief_card.lua      # 2.7s，820 宽 @2x
+ls -l /tmp/wx-reply.png                                          # 737 KB
+cd /opt/desktop/bin && luajit wx.lua image "文件传输助手" /tmp/wx-reply.png
+```
+
+- 模板 `/opt/lite/brief_card.lua`：改顶部 `spec` 表换内容，`BRIEF_THEME` 换配色，
+  `BRIEF_OUT` 换输出路径。**别重写版式**。
+- spec 字段：`kicker` / `title` / `lede` / `metrics`（四格指标）/
+  `table{head,rows}`（明细表）/ `sections{{label,items}}`（正文分节）/
+  `watch{{k,v}}`（观察点）/ `punch`（一句话结论）/ `source`（来源行）。
+- 纯长文没有指标表：`metrics`、`table` 给空表或去掉渲染段，
+  段落全塞 `sections` 的 `items`。
+- 旁证：`/tmp/brief-card.png`（1640×3072，737 KB）是这套模板出的，
+  会话里回的是 `image ok` —— 图能发、不被压缩到看不清。
+
+### 12.2 提示词里怎么写的
+
+`wrap_prompt` 在 image/file 说明之后插了一段（`card_hint`，会话名已填好）：
+
+```
+【回复别刷屏 · 长内容先出图】一条消息估计超过 200 字，或者带表格/清单/多级要点
+→ 不要拆成好几条 send 逐条刷，先生成一张卡片图发过去，图后最多再跟一句结论：
+    BRIEF_OUT=/tmp/wx-reply.png luajit /opt/lite/brief_card.lua
+    cd /opt/desktop/bin && luajit wx.lua image "<会话>" /tmp/wx-reply.png
+```
+
+反向也钉死：**一两句话、单个数、是/否 → 直接 `send` 一行，别为了发图而发图**。
+不写这条，lite 会把「今天几号」也排成一张卡。
+
+### 12.3 验收
+
+```bash
+cd /opt/desktop/bin && luajit wx-bridge.lua selftest wrap 3 | grep -c "回复别刷屏"   # 1
+```
