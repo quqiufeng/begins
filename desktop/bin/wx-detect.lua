@@ -153,8 +153,25 @@ end
 --   红点贴在**头像右上角**，不是行的右端：屏幕 x101..115 y87..101（15x15 实心圆，
 --   (250,82,82)，白数字挖掉后实心像素 146）。相对抓图区只有 x39..53 ——
 --   所以判据必须扫整行；只扫右端 25% 会永远「红像素=0」（第一版就栽在这儿）。
-local DOT_MIN_W, DOT_MAX_W = 9, 28   -- 角标 bbox 宽高范围（px）
-local DOT_MIN_N = 60                 -- 角标实心像素下限（15x15 圆实测 146）
+-- ── 判据改成「红像素 / 行区面积」的比例制（2026-12-11 19:31，用户口径）──────
+-- 原先是尺寸窗口（DOT_MIN_W=9 / DOT_MAX_W=28 / DOT_MIN_N=60），实测三个硬伤：
+--   · DOT_MAX_W=28 把三位数角标砍死：「99+」「100+」是圆角长条，宽 30+，
+--     红像素 376 个照样判 no，而且一行日志都不写；
+--   · DOT_MIN_N=60 的余量是照一次渲染标定的（146/60≈2.4x），数字笔画一粗
+--     掉到 50 就翻脸；
+--   · 忘了角标根本不存在时它是**绝对 0**。
+-- 全屏实测（125 / 2560x1440，行区 62,81 354x65 = 23010px）：
+--   无角标              红=0        0.000%
+--   单数字（真渲染 15x15）红=142     0.617%  ← 侧栏那个「3」同款
+--   两位数（23x15）      红=185~215  0.80~0.93%
+--   99+（30x15）         红=245~376  1.06~1.63%
+-- 取 0.4%：单数字有 1.5x 余量，且不再给宽度设上限，三位数角标不会被砍。
+-- 分母只用行区总面积，不能用绿像素：绿占比随「行是否选中」在 4.4%~95.6%
+-- 之间跳（选中行绿底 95.6%、未选中行只有头像 4.4%），同一个角标按红/绿算
+-- 会差 20 倍 —— 用户提的「红噪声对绿噪声」实测不可用，记在这儿防再试。
+local RED_RATIO_MIN = 0.004          -- 红像素/行区面积 下限（单数字 0.617% 的 0.65 倍）
+local RED_ABS_MIN = 60               -- 绝对数兜底：防小图/裁边时比例被放大
+local RED_MIN_BLOB = 40              -- 单个连通块下限：滤掉照片、图标里的零散红
 local DOT_GAP = 2                    -- 连通容差：抗锯齿会把圆边断成几段
 
 -- 返回 { red=红像素数, dots={ {x0,y0,x1,y1,n}, ... } }
@@ -209,16 +226,17 @@ local function scan_red(d)
   return { red = #pts, dots = dots }
 end
 
+-- 单个红块是否够「实」。不再查宽高上限：99+/100+ 是圆角长条，宽可到 30+，
+-- 原先的 DOT_MAX_W=28 就是在这儿把真角标砍掉的。
 local function is_dot(d)
-  local dw, dh = d.x1 - d.x0 + 1, d.y1 - d.y0 + 1
-  return d.n >= DOT_MIN_N
-     and dw >= DOT_MIN_W and dh >= DOT_MIN_W
-     and dw <= DOT_MAX_W and dh <= DOT_MAX_W
+  return d.n >= RED_MIN_BLOB
 end
 
--- 有一个「够方、够实、够小」的红块 = 有未读角标
+-- 有红块 **且** 红像素占比达线 = 有未读角标。
+-- 比例制顺带解决了「角标不见了却判成有」：无角标时 st.red 精确等于 0。
 local function has_badge(st)
-  if not st then return false end
+  if not st or st.red < RED_ABS_MIN then return false end
+  if st.red / (ROW_W * ROW_H) < RED_RATIO_MIN then return false end
   for _, d in ipairs(st.dots) do
     if is_dot(d) then return true end
   end
