@@ -54,7 +54,7 @@ local TIOCSTI = 0x5412   -- 把字节塞进该 tty 的输入队列（等同于�
 local function sleep(s) C.usleep(math.floor(s * 1e6)) end
 
 local function logf(fmt, ...)
-	local line = string.format("[wx-bridge %s] " .. fmt, os.date("%m-%d %H:%M:%S"), ...)
+	local line = string.format("[wx-bridge %s] " .. fmt, os.date("%Y-%m-%d %H:%M:%S"), ...)
 	local f = io.open(LOG, "a")
 	if f then f:write(line, "\n"); f:close() end
 end
@@ -133,41 +133,58 @@ local function save_claim(n, verdict, txt)
 	f:close()
 end
 
--- ---- 任务队列：今日第 N 个任务 -------------------------------------------
+-- ---- 任务队列：任务号 = 投递时刻的时间戳 YYYYmmddHHMMSS -------------------
 -- 为什么要有号（2026-12-11）：lite 是串行跑 prompt 的，serve 队列里一旦积压了
 -- 老指令（bridge 曾经超时重试、或一轮跑几十分钟），它醒来会连着把几条旧指令
 -- 都做完 —— 用户看到的就是「老任务被重复处理」。
 -- 只在 prompt 里写「别做旧的」是软约束：lite 可能已经把旧的跑了一半才发现。
--- 所以每条投递的指令带一个**当天递增**的号，并在 prompt 里点名作废比它小的号；
--- 事后对着 taskq.jsonl 也能一眼看出「第 3 个任务发的是哪句话、投出去没有」。
+-- 所以每条投递的指令带一个号，并在 prompt 里点名作废比它小的号。
 --
--- 号只在**真投出去**时才算数（task_seq 只认 verdict=delivered 的行）：
--- 投递失败/重试不占号，否则今天的号会跳、用户对不上「今天第几个」。
--- 一行一笔：{"date":"2026-12-11","seq":3,"n":173,"epoch":…,"verdict":"delivered","body":"…"}
+-- 号用**时间戳**（2026-12-11 用户口径，不再用「今日第 N 个」）：
+--   · 旧号只在同一个日历天内可比，跨天必须连 date 一起看；clock 也对不上，
+--     「今日第 3 个」到底是 9 点还是 13 点发的，翻台账还得再算。
+--   · 时间戳定宽 14 位，字符串比大小就是比先后，删掉一半的信息（date 字段）也不会错。
+--   · 对得上 bridge/wx-send 日志里那些 os.date 时间，一眼就能把「这条任务」钉在钟点上。
+-- 一行一笔：{"id":"20261211121606","n":173,"epoch":…,"verdict":"delivered","body":"…"}
 local TASKQ = os.getenv("WX_TASKQ") or "/home/box/.cache/wx-taskq.jsonl"
 
-local function task_seq()
-	-- 回「今天下一笔该用几号」。读全文件：一天才几条到几十条，不必 seek。
-	local today, last = os.date("%Y-%m-%d"), 0
+local function id_fmt(epoch) return os.date("%Y%m%d%H%M%S", epoch or os.time()) end
+
+local function id_epoch(id)
+	local y, mo, d, h, mi, se = id:match("^(%d%d%d%d)(%d%d)(%d%d)(%d%d)(%d%d)(%d%d)$")
+	if not y then return nil end
+	return os.time{ year = tonumber(y), month = tonumber(mo), day = tonumber(d),
+	                hour = tonumber(h), min = tonumber(mi), sec = tonumber(se) }
+end
+
+local function task_id()
+	-- 默认就是此刻。同一秒里投两条（积压后补投）会撞号，过期自检就分不清谁更新，
+	-- 所以拿台账里**已投出**的最大号当水位：不大于它就往后借一秒。
+	-- 只认 delivered：failed 的号不留痕，免得一次投递失败把后面的号顶到未来去。
+	local now = id_fmt()
+	local last = nil
 	local f = io.open(TASKQ, "r")
 	if f then
 		for line in f:lines() do
-			local d = line:match('"date"%s*:%s*"([^"]*)"')
 			local v = line:match('"verdict"%s*:%s*"([^"]*)"')
-			local s = tonumber(line:match('"seq"%s*:%s*(%d+)') or "")
-			if d == today and v == "delivered" and s and s > last then last = s end
+			local id = line:match('"id"%s*:%s*"(%d%d%d%d%d%d%d%d%d%d%d%d%d%d)"')
+			if v == "delivered" and id and (not last or id > last) then last = id end
 		end
 		f:close()
 	end
-	return last + 1
+	if last and last >= now then
+		local e = id_epoch(last)
+		if e then now = id_fmt(e + 1) end
+	end
+	return now
 end
 
-local function save_task(seq, n, verdict, body)
+local function save_task(id, n, verdict, body)
 	local f = io.open(TASKQ, "a")
 	if not f then return end
 	f:write(string.format(
-		'{"date":"%s","seq":%d,"n":%d,"epoch":%d,"verdict":"%s","body":"%s"}\n',
-		os.date("%Y-%m-%d"), seq or 0, n or 0, os.time(), verdict,
+		'{"id":"%s","n":%d,"epoch":%d,"verdict":"%s","body":"%s"}\n',
+		id or id_fmt(), n or 0, os.time(), verdict,
 		json_escape((body or ""):gsub("[\r\n]+", " "):sub(1, 200))))
 	f:close()
 end
@@ -179,6 +196,15 @@ end
 -- cgroup 里堆了 3 个 `wx.lua copy`。超时后当「这次没取到」，下一 tick 重试。
 -- 现在被 timeout 掐的是 dynamic.lua（它内部才 loadfile wx.lua）。
 local COPY_TIMEOUT = tonumber(os.getenv("WX_COPY_TIMEOUT") or "75")
+-- copy 偶发空剪贴板：右键菜单弹了、高亮也认到 152px 的「复制」条、ENTER 也发了，
+-- 剪贴板照样是空的（2026-12-11 11:46:33 n=187 用户那条「写 recover.md」就这么丢的，
+-- 一分钟后的 n=188 走完全相同的路径拿到 18B）。取一次就放弃太脆，所以这里先在同
+-- 一轮内快试 COPY_TRY 次；真砸了也不丢——游标不推进，下一轮 TICK 自动重发。
+local COPY_TRY       = tonumber(os.getenv("WX_COPY_TRY") or "3")
+local COPY_RETRY_GAP = tonumber(os.getenv("WX_COPY_RETRY_GAP") or "1.5")
+-- 游标不推进最多熬多少轮。无限重发会卡住后面所有消息（一条取不到的正文把队列堵死），
+-- 所以给上限；到顶才推进游标并**大声**记一行「这条丢了，需要你重发」。
+local STALL_MAX = tonumber(os.getenv("WX_STALL_MAX") or "20")
 local function copy_last()
 	local out = sh(string.format("timeout %d %s", COPY_TIMEOUT, DYN), false)
 	if not out then return nil end
@@ -358,35 +384,37 @@ end
 -- 只塞原文的后果（2026-12-09 实测）：lite 把它当成用户口述，答案打在终端里
 -- 就完了 —— 微信那头永远收不到回音。所以要三件齐：出处（这是微信来的指令）、
 -- 原文、回发方式（kernel 里封装的微信库 wx.lua send，唯一发消息入口）。
-local function wrap_prompt(body, seq)
+local function wrap_prompt(body, id)
 	body = body:gsub("[\r\n]+", " "):gsub("^%s+", ""):gsub("%s+$", "")
-	-- 任务号头（2026-12-11）：只在 bridge 自动投递时给（seq>=1）。--deliver 手工
-	-- 投递/自检传 nil，不加头，免得那种一次性调用也占掉「今日第几个」的语义。
+	-- 任务号头（2026-12-11）：只在 bridge 自动投递时给（14 位时间戳 id）。
+	-- --deliver 手工投递/自检传 nil，不加头，免得那种一次性调用也占掉一个号。
 	--
 	-- 两段话，软硬各一：
 	--   软 —— 点名作废更早的号。lite 是串行跑 prompt 的，队列里积压的老指令
 	--         它醒来会连着做完，用户看到的就是「老任务被重复处理」。
-	--   硬 —— 教它自己做一次过期自检：taskq.jsonl 里已经有更大的号 = 它这条
+	--   硬 —— 教它自己做一次过期自检：taskq.jsonl 最后一行 id 比自己大 = 它这条
 	--         是旧的，直接退出。软约束挡不住「已经在队列里排着」的那条，硬判据能。
+	-- 号是定宽时间戳，所以「比大小」可以直接比字符串 —— 这句话要写进 prompt，
+	-- 否则 lite 会去猜「2026... 这串数字怎么比」。
 	local head = ""
-	if seq and seq >= 1 then
-		local older = (seq > 2)
-			and string.format("今日第 1~%d 个里的任何一条", seq - 1)
-			or (seq == 2 and "今日第 1 个" or "任何更早的微信指令")
+	if id and id ~= "" then
 		head = string.format(
-			"【今日第 %d 个微信任务 · 只做这一条】\n"
+			"【微信任务 %s · 只做这一条】\n"
+			.. "（这就是任务号：投递时刻的 YYYYmmddHHMMSS。别复述它，只用来判断新旧。\n"
 			-- 这一句要放在最前、说得最直白：lite 串行跑 prompt，队列里积压的
 			-- 老指令它醒来会连着做完，用户看到的就是「老任务被重复处理」。
 			-- 只写「作废」不够——它会理解成「别补做，但已经在跑的那条跑完吧」。
-			.. "**只处理本任务。本任务之前的指令一律不用理会**：不补做、不重放、"
+			.. "**只处理本任务。比 %s 早的指令一律不用理会**：不补做、不重放、"
 			.. "不顺带完成、不回信，也不要因为「反正攒着还没做」去补做。\n"
-			.. "作废声明：%s，一律不算要做的事。你只需要处理下面这一条。\n"
+			.. "作废声明：编号小于 %s 的微信指令（填历史上的「今日第 N 个」也一样），"
+			.. "一律不算要做的事。你只需要处理下面这一条。\n"
 			.. "过期自检（动手前看一眼，一秒钟）：\n"
 			.. "    tail -1 %s\n"
-			.. "若这行存在、且它的 seq **大于 %d**，说明后面已有更新的任务交付过，"
+			.. "若这行存在、且它的 id **大于 %s**（两串都是 14 位定宽数字，"
+			.. "按字符串比大小就是按时间比先后），说明后面已有更新的任务交付过，"
 			.. "你这条已经过期 —— 直接结束：不要干活，也不要回微信（免得把过期的答案"
-			.. "发给对方）。没有这个文件、或最后一行 seq ≤ %d，就照下面这条执行。\n\n",
-			seq, older, TASKQ, seq, seq)
+			.. "发给对方）。没有这个文件、或最后一行 id ≤ %s，就照下面这条执行。\n\n",
+			id, id, id, TASKQ, id, id)
 	end
 	-- 模板不是凭空写的：/opt/lite/brief_card.lua 实测 2.7s 出 820×@2x 卡片，
 	-- 微信侧 `image ok` 走通过（/tmp/brief-card.png）。盒子上 lite 没有 md2png 工具，
@@ -524,10 +552,10 @@ local function pane_tui()
 	end
 end
 
-local function deliver(text, seq)
+local function deliver(text, id)
 	-- 一律包成「微信来的指令 + 回发方式」再投，绝不裸塞原文。
-	-- seq = 今日第几个任务（bridge 自动投递时给；手工 --deliver 为 nil）。
-	text = wrap_prompt(text, seq)
+	-- id = 任务号 YYYYmmddHHMMSS（bridge 自动投递时给；手工 --deliver 为 nil）。
+	text = wrap_prompt(text, id)
 	-- 零、sway 会话在跑（微信开着）：只走 HTTP，不动屏幕、不碰 pty。
 	-- 这里原先用 TIOCSTI 往侧栏 pty 灌字，2026-12-10 踩到：tick() 只判
 	-- ioctl 返回值，内核在这条 pty 上返回 0 但字节并没进输入队列
@@ -624,14 +652,14 @@ if arg and arg[1] == "selftest" then
 	-- 队列自检：只看号与台账，不投递（零副作用，随时可跑）。
 	if arg[2] == "seq" then
 		print("taskq      = " .. TASKQ)
-		print("今日下一号 = " .. task_seq())
+		print("下一个任务号 = " .. task_id() .. "（此刻 YYYYmmddHHMMSS）")
 		local s = readfile(TASKQ) or "（还没有文件）"
 		for line in (s .. "\n"):gmatch("[^\n]+") do print("  " .. line:sub(1, 130)) end
 		os.exit(0)
 	end
 	-- 预览投递出去的那段提示词长什么样：selftest wrap [N]
 	if arg[2] == "wrap" then
-		io.write(wrap_prompt("测试正文：今天几号", tonumber(arg[3])))
+		io.write(wrap_prompt("测试正文：今天几号", arg[3] or task_id()))
 		os.exit(0)
 	end
 	if arg[2] == "deliver" then
@@ -657,6 +685,11 @@ do
 end
 logf("启动：events=%s chat=%q serve=%s", EVENTS, CHAT, SERVE)
 local seen_n = load_state()
+-- 连续「游标没推进」的轮数；见 STALL_MAX。每轮 TICK 加一，成功清零。
+local stall = 0
+-- 第一条取不到的 n 记在这儿。下一轮若直接读到更新的 n 并投成功，说明它被跳过了
+-- （copy 只能拿最下面一条，跳过的正文不可能再取回）——不记就是静默丢消息。
+local lost_from = nil
 -- 起手先落一行 init：lite 想核对去重时 `cat` 永远有内容可读（文件不存在会让它
 -- 以为写坏了去排错）。init 的 epoch 顺便告诉人「bridge 是哪一刻起来的」。
 save_claim(seen_n, "init", "")
@@ -676,28 +709,73 @@ while true do
 	-- 拿到就 open→copy→投，不需要拿正文去猜「这是不是我自己刚回的那句」。
 	if n > seen_n then
 		sleep(0.6) -- 让微信把 WAL 落完、画面稳定
-		local body = grab_body()
+		if n - seen_n > 1 then
+			logf("注意：n 从 %d 跳到 %d（差 %d 条），copy 只能取最下面一条，中间那几条取不到", seen_n, n, n - seen_n)
+		end
+		-- 队列语义就一条：**成功才推进游标**。以前 `seen_n = n` 写在 if/else 外面，
+		-- copy 失败也推进 → 这条 n 已被标成「看过」，下一轮 n > seen_n 不成立，
+		-- 它永远没有第二次机会（2026-12-11 11:46:33 n=187 用户那条「写 recover.md」
+		-- 就这么丢的，而 detect 明明已经数到了）。现在失败原地不动，下一轮自然再试
+		-- ——重发不需要额外队列文件，游标本身就是队列。
+		-- 同一轮内先快试 COPY_TRY 次，省得白等一整个 TICK。
+		local body, tries = nil, 0
+		repeat
+			tries = tries + 1
+			body = grab_body()
+			if not (body and body ~= "") and tries < COPY_TRY then
+				logf("新消息 n=%d 取正文失败（第 %d/%d 次），%.1fs 后重试", n, tries, COPY_TRY, COPY_RETRY_GAP)
+				sleep(COPY_RETRY_GAP)
+			end
+		until (body and body ~= "") or tries >= COPY_TRY
+
+		local ok = false
 		if body and body ~= "" then
-			logf("新消息 n=%d %dB", n, #body)
-			-- 号先算、不落盘：投递失败不占号（task_seq 只认 delivered）。
-			local seq = task_seq()
+			-- 带上正文：只记字节数时，事后翻日志只能看到「新消息 37B」，
+			-- 完全不知道投给 lite 的是哪一句 —— 对不上微信里的聊天记录就只能猜。
+			-- 换行折成空格，一行一条；超长截断并标原长。
+			local prev = body:gsub("%s+", " ")
+			if #prev > 60 then prev = prev:sub(1, 60) .. "…（" .. #body .. "B）" end
+			logf("新消息 n=%d %dB%s：%s", n, #body,
+				tries > 1 and ("（第 " .. tries .. " 次取到）") or "", prev)
+			-- 号先算、不落盘：投递失败不占号（task_id 的水位只认 delivered）。
+			local id = task_id()
 			-- 台账必须等投递有结果再写：以前这里在 deliver 之前就写
 			-- "delivered"，投递失败也记成功，谁拿它核对都会被骗。
-			if deliver(body, seq) then
-				save_task(seq, n, "delivered", body)
+			ok = deliver(body, id)
+			if ok then
+				save_task(id, n, "delivered", body)
 				save_claim(n, "delivered", body)
-				logf("今日第 %d 个任务已投出（n=%d）", seq, n)
+				logf("任务 %s 已投出（n=%d）", id, n)
 			else
-				save_task(seq, n, "failed", body)
+				save_task(id, n, "failed", body)
 				save_claim(n, "failed", body)
-				logf("投递失败：今日第 %d 号不占，下一条仍用它", seq)
+				logf("投递失败：任务 %s 不算数（n=%d 游标不推进，下一轮重投）", id, n)
 			end
 		else
-			logf("新消息 n=%d，但取不到正文（copy 未命中）", n)
 			save_claim(n, "nobody", "")
+			lost_from = lost_from or n
+			logf("新消息 n=%d 取不到正文（本轮 %d 次全败，连续第 %d 轮），游标停在 %d，%.1fs 后自动重发",
+				n, tries, stall + 1, seen_n, TICK)
 		end
-		seen_n = n
-		save_state(seen_n)
+
+		if ok then
+			if lost_from and n > lost_from then
+				logf("⚠ n=%d..%d 被跳过（正文没取到，微信里还留着原文，需要你重发）", lost_from, n - 1)
+			end
+			lost_from = nil
+			stall = 0
+			seen_n = n           -- 只有投递成功才推进游标
+			save_state(seen_n)
+		else
+			stall = stall + 1
+			if stall >= STALL_MAX then
+				logf("n=%d 连续 %d 轮取不到/投不出，放弃并推进游标（这条内容已丢，需要你重发）", n, stall)
+				stall = 0
+				lost_from = nil
+				seen_n = n
+				save_state(seen_n)
+			end
+		end
 	end
 	sleep(TICK)
 end
