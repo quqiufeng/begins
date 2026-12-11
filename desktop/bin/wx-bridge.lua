@@ -212,8 +212,8 @@ end
 -- 现在被 timeout 掐的是 dynamic.lua（它内部才 loadfile wx.lua）。
 local COPY_TIMEOUT = tonumber(os.getenv("WX_COPY_TIMEOUT") or "75")
 -- copy 偶发空剪贴板：右键菜单弹了、高亮也认到 152px 的「复制」条、ENTER 也发了，
--- 剪贴板照样是空的（2026-12-11 11:46:33 n=187 用户那条「写 recover.md」就这么丢的，
--- 一分钟后的 n=188 走完全相同的路径拿到 18B）。取一次就放弃太脆，所以这里先在同
+-- 剪贴板照样是空的（2026-12-11 11:46:33 n=187 这条就这么丢的，一分钟后的 n=188
+-- 走完全相同的路径拿到 18B）。取一次就放弃太脆，所以这里先在同
 -- 一轮内快试 COPY_TRY 次；真砸了也不丢——游标不推进，下次被调起时重取。
 local COPY_TRY       = tonumber(os.getenv("WX_COPY_TRY") or "3")
 local COPY_RETRY_GAP = tonumber(os.getenv("WX_COPY_RETRY_GAP") or "1.5")
@@ -791,8 +791,8 @@ for pass = 1, 5 do
 		end
 		-- 队列语义就一条：**成功才推进游标**。以前 `seen_n = n` 写在 if/else 外面，
 		-- copy 失败也推进 → 这条 n 已被标成「看过」，下一轮 n > seen_n 不成立，
-		-- 它永远没有第二次机会（2026-12-11 11:46:33 n=187 用户那条「写 recover.md」
-		-- 就这么丢的，而 detect 明明已经数到了）。现在失败原地不动，下一轮自然再试
+		-- 它永远没有第二次机会（2026-12-11 11:46:33 n=187 这条就这么丢的，而
+		-- detect 明明已经数到了）。现在失败原地不动，下一轮自然再试
 		-- ——重发不需要额外队列文件，游标本身就是队列。
 		-- 同一次执行内先快试 COPY_TRY 次，别取一次就放弃。
 		local body, tries = nil, 0
