@@ -1083,9 +1083,22 @@ function geo()
    -- 不往 WIN 里写：WIN 只由 win() 填（它每次都重新问 sway）。这里用量到的这扇
    -- cd 直接去抓图，免得「候选窗」和「win() 认为的主窗」互相顶。
    if ci > 1 then trace("几何：第 1 扇量不出底栏，换第 %d 扇 @%d,%d", ci, cd.x, cd.y) end
+   -- 上一帧的原始数据，用来判「面板到底有没有在重绘」。
+   local prev_d
    for attempt = 1, 10 do
     local img = win_ppm(cd)
     if img then
+     -- 两帧**逐字节相同** = 屏幕根本没在变，后面几次重拍只会拿到同一张图。
+     -- 2026-12-11 20:11 实测：grim 一张整窗 1.2~2.0s，10 次白等 12~20s；
+     -- 20:06 那次首次 copy 就栽在「聊天区没开会话」上 —— geo() 被调了 4 次，
+     -- 每次 10 张全空图 ≈ 13s，合计 56s（那次 copy 总耗时 69s）。
+     -- 不丢成功路径：真在重绘时（动画/贴图）每帧都不同，照样试到第 10 次；
+     -- 账本里「第 3 次量才成功」那种情况，前 3 帧互不相同，不受影响。
+     if img.d == prev_d then
+       trace("几何：第 %d 帧和第 %d 帧完全相同（屏幕没在重绘）-> 不再重拍", attempt, attempt - 1)
+       break
+     end
+     prev_d = img.d
       w, h = img.w, img.h
       sb = sb or sidebar_x(img)
       if sb then

@@ -438,6 +438,19 @@ local function main()
   log("start: row=%d,%d %dx%d poll=%dms confirm=%d n=%d unread=%d",
       ROW_X, ROW_Y, ROW_W, ROW_H, POLL_MS, CONFIRM, st.n, st.unread and 1 or 0)
 
+  -- 启动就把 OCR 模型读进来，而不是等第一条消息的上升沿才 dofile。
+  -- 2026-12-11 20:11 实测（盒上 drop_caches 后）：dofile 加载 1.08s，**首次
+  -- boxes() 4.5s**；这两笔原来全压在「红点亮起 -> 过名字门」那一下，用户看到
+  -- 的就是「发了两条消息没反应」。detect 是常驻的，在这里付一次，之后每轮只花
+  -- 一次推理钱；顺带把 .so/词表/模型的页缓存焐热，wx-bridge 那个短命进程
+  -- dofile 同一份文件时也快（两进程共享只读页）。
+  -- 名字门不是必需的（判不出就放行），所以这里加载失败也不退出，只记一行。
+  do
+    local t0 = os.clock()
+    local m = ocr()
+    log("OCR 预热：%s（%.2fs）", m and "就绪" or "不可用，名字门跳过", os.clock() - t0)
+  end
+
   -- gate：这一轮红点的名字门结论（nil=还没判/判不出，true=认，false=明确是别的会话）。
   -- 红点一直亮时不能每 2s 都 OCR 一遍，所以判一次就缓存，红点消失才清零。
   local way, red_run, said_noway, gate = nil, 0, false, nil
