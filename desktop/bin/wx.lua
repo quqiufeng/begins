@@ -102,7 +102,9 @@ local function dbg(fmt, ...)
   -- 只留最近 2000 行：出问题翻最近的，别让日志长到 fs 满。
   local f = io.open(DBG_PATH, "a")
   if not f then return end
-  f:write(string.format("%s p%d %s\n", os.date("%H:%M:%S"), DBG_PID, s))
+  -- 带日期：只有 HH:MM:SS 时，跨天翻账本分不清「11 号 12:03」还是「昨天 12:03」，
+  -- 而 bridge 的 journal 是带日期的，两边对不上就没法交叉比对。
+  f:write(string.format("%s p%d %s\n", os.date("%Y-%m-%d %H:%M:%S"), DBG_PID, s))
   f:close()
 end
 local function dbg_rotate(max_lines)
@@ -494,12 +496,39 @@ local TMP     = os.getenv("WX_TMP") or ("/tmp/wx-lua" .. UID_SUF .. ".ppm")
 -- 发送方记账、接收方认领：只有「我方刚发出去的那一句」才丢，别的照收。
 local SENT = os.getenv("WX_SENT") or "/home/box/.cache/wx-sent.jsonl"
 
-local function record_out(text)
+-- 出向日志：detect 只认第一行红点，而红点是**别人**发来的才有的 —— lite 自己回的
+-- 那句永远不产生红点，于是整条出向链路（wx.lua 发送成功没成功）在任何一本日志里
+-- 都是空白：翻 wx-bridge.log 只看到入向一句、没有反面的回答，事后核对根本不知道
+-- 「这句到底回没回、回的是什么、几点回的」。所以发送方自己往同一本日志补一行，
+-- 只换 tag（wx-send），tail 一次就能按时间把一问一答对齐。
+local BLOG = os.getenv("WX_BRIDGE_LOG") or "/home/box/.cache/wx-bridge.log"
+
+local function slog(fmt, ...)
+  local ok, s = pcall(string.format, fmt, ...)
+  if not ok then s = tostring(fmt) end
+  local f = io.open(BLOG, "a")
+  if not f then return end
+  f:write(string.format("[wx-send %s] %s\n", os.date("%Y-%m-%d %H:%M:%S"), s))
+  f:close()
+end
+
+local function record_out(text, label)
+  -- label 给了就用它当正文：图片记 [图片]、文件记 [文件] 名字。
+  -- 以前附件压根不记账（send_file 从来没调过 record_out），账本里只有文字，
+  -- 事后翻不出「那一刻发的是图还是一句话」。
+  local body = label or tostring(text)
   local f = io.open(SENT, "a")
   if not f then return end
-  -- 一行一笔：<epoch>\t<正文>；正文里的换行/回车折成字面 \n，读回时还原。
-  f:write(string.format("%d\t%s\n", os.time(), (text:gsub("[\r\n]", "\n"):gsub("\n", "\\n"))))
+  -- 一行一笔：<epoch>\t<YYYY-mm-dd HH:MM:SS>\t<正文>
+  -- 正文里的换行/回车折成字面 \n，读回时还原。第二列是给人看的：
+  -- 只有 epoch 时每次查账都得自己换算，还容易和别的机器的时区混。
+  f:write(string.format("%d\t%s\t%s\n", os.time(),
+    os.date("%Y-%m-%d %H:%M:%S"), (body:gsub("[\r\n]", "\n"):gsub("\n", "\\n"))))
   f:close()
+  -- 同一笔也进调试账本：那里有 pid/几何，能把「这是我的发送」和别人的点击分开。
+  local one = body:gsub("%s+", " ")
+  if #one > 120 then one = one:sub(1, 120) .. "…（" .. #body .. "B）" end
+  dbg("发送 → %s", one)
   -- 只留最近 40 笔，文件不会长到要排序才认得出来。
   local g = io.open(SENT, "r")
   if not g then return end
@@ -1314,54 +1343,6 @@ local function last_msg_px()
     return true
   end
 
-  -- 路一：头像列。返回 落点x, 落点y, 段下沿
-  local function avatar_pt()
-    local cnt = {}
-    for yy = 0, H - 1 do
-      local n = 0
-      for xx = AVL, W - 1 do if head(xx, yy) then n = n + 1 end end
-      cnt[yy] = n
-    end
-    -- 从下往上收段。实测连续两条消息的头像之间空 20 行（1231..1252），
-    -- 所以 AV_GAP 只用来接圆角断行，不会把两条消息并成一条。
-    local segs, cur = {}, nil
-    for yy = H - 1, 0, -1 do
-      if cnt[yy] >= AV_MINROW then
-        if not cur then cur = { top = yy, bot = yy, gap = 0 } end
-        cur.top, cur.gap = yy, 0       -- 从下往上扫，bot 停在建段那一行 = 段下沿
-      elseif cur then
-        cur.gap = cur.gap + 1
-        if cur.gap > AV_GAP then segs[#segs + 1] = cur; cur = nil end
-      end
-    end
-    if cur then segs[#segs + 1] = cur end
-
-    for _, s in ipairs(segs) do
-      local h = s.bot - s.top + 1
-      if h >= AV_HMIN and h <= AV_HMAX then
-        -- 头像左沿：段内至少 60% 的行有东西的最左一列（圆角会啃掉角上几行）
-        local need, left = math.max(3, math.floor(h * 0.6)), nil
-        for xx = AVL, W - 1 do
-          local n = 0
-          for yy = s.top, s.bot do if head(xx, yy) then n = n + 1 end end
-          if n >= need then left = xx; break end
-        end
-        if left then
-          local cx = X + left - AV_DX
-          local cy = Y + math.floor((s.top + s.bot) / 2)
-          -- 落点必须还在聊天区里，偏出去宁可让气泡路接手
-          if cx > r.x + G.SB + 8 and cx < X + left then
-            trace("头像段 %d..%d 高 %d 左沿 %d → 内容落点 %d,%d（下沿 %d）",
-              Y + s.top, Y + s.bot, h, X + left, cx, cy, Y + s.bot)
-            return cx, cy, Y + s.bot
-          end
-          trace("头像段 %d..%d 左沿 %d 换算出的落点 %d 越界，跳过", Y + s.top, Y + s.bot, X + left, cx)
-        end
-      else
-        trace("跳过非头像段 %d..%d 高 %d", Y + s.top, Y + s.bot, h)
-      end
-    end
-  end
 
   -- 路二：气泡色（绿=我方，纯白=对方）。只在头像列左边扫，免得把头像里的
   -- 白块算成气泡、把落点 x 平均到头像上。
@@ -1378,7 +1359,9 @@ local function last_msg_px()
       local n, sx = 0, 0
       for xx = 0, AVL - 1 do
         local rr, g, b = at(xx, yy)
-        if is_green(rr, g, b) or (rr > 251 and g > 251 and b > 251) then
+        -- 只认对方气泡（纯白 >251）。我方是绿气泡（is_green），必须排除：
+        -- 最后一条常常是 lite 自己的回复，认绿就等于把回声复制回来当用户新消息。
+        if rr > 251 and g > 251 and b > 251 then
           n = n + 1; sx = sx + xx
         end
       end
@@ -1396,17 +1379,11 @@ local function last_msg_px()
     return X + math.floor(midx / nrow), Y + math.floor((top + bottom) / 2), Y + bottom
   end
 
-  local ax, ay, ab = avatar_pt()
+  -- 只要对方最新一条（白气泡）。右侧头像列是我方头像，头像路扫到的
+  -- 第一条往往就是 lite 自己的回复，所以这条路直接不用，免得把回声当新消息。
   local bx, by, bb = bubble_pt()
-  -- 取更靠下的那条；下沿相同时用头像路（我方消息两路本来就对齐，
-  -- 头像路给的落点落在气泡内部，不依赖平均色）。
-  if ax and (not bx or ab >= bb) then
-    trace("最新消息=头像路 下沿 %d（气泡路下沿 %s）", ab, bb or "-")
-    return ax, ay
-  end
   if bx then
-    trace("最新消息=气泡路 下沿 %d（头像路下沿 %s）→ 最后一条是对方发的",
-      bb, ab or "-")
+    trace("最新消息=对方白气泡 下沿 %d → %d,%d", bb, bx, by)
     return bx, by
   end
   return nil
@@ -1454,7 +1431,10 @@ local function last_bubble_ocr(band)
   for _, b in ipairs(bs) do
     local t = b.text:gsub("%s+", "")
     -- 居中时间戳 HH:MM 是分隔符不是消息，认它就会点到两条消息中间
-    if t ~= "" and not t:match(TIME_ONLY) then
+    -- 另：只要对方气泡。我方绿气泡在聊天区右半边，落点 x 超过 70% 一律跳过，
+    -- 不然兜底这一路又会把 lite 自己的回复当成新消息。
+    if t ~= "" and not t:match(TIME_ONLY)
+       and (b.sx + math.floor(b.w / 2)) < c[1] + c[3] * 0.7 then
       if not best or (b.sy + b.h) > (best.sy + best.h) then best = b end
     end
   end
@@ -1968,8 +1948,12 @@ end
 
 -- 内部：把字打进「当前」会话并点 Send。不搜索，不对外。
 -- 判据：点完 Send 后库被写 = 消息真的落到会话里了（不是「输入框看起来空了」）
-local function send_here(text)
+local function send_here(text, name)
   if not text or text == "" then die("发消息需要文字") end
+  -- 谁、发了什么：正文进账本要等 ENTER 之后（成败都记），这里先记一行意图，
+  -- 免得「打进去了但回车没发」这种事在日志里完全看不见。
+  dbg("发文字 → %s：%s", name or "(当前会话)",
+    #text > 120 and (text:sub(1, 120) .. "…（" .. #text .. "B）") or (text:gsub("%s+", " ")))
 
   local ix, iy = input_pt()
   M.click(ix, iy, "input")                          -- 聊天输入框（实测，不是比例算的）
@@ -1983,6 +1967,9 @@ local function send_here(text)
   -- 侧栏上，WAL 不动，于是恒报「send 未确认」，而屏幕上看不出任何异常。
   -- 回车没有坐标，窗口多大都对：输入框有焦点时 Enter 就是发送。
   local ok = act_and_wal(function() M.key("ENTER") end, 4000, "发消息")
+  slog("发出 文字 → %s：%s%s", name or "(当前会话)",
+    #text > 120 and (text:sub(1, 120) .. "…（" .. #text .. "B）") or (text:gsub("%s+", " ")),
+    ok and "" or "（WAL 未确认）")
   -- 成功与否都要记账：WAL 没确认不等于没发出去（历史上真发生过「报未确认但
   -- 消息已落地」），漏记一笔就会让 bridge 把自己的回信当指令，套娃从这里开始。
   record_out(text)
@@ -1995,7 +1982,7 @@ function M.send(name, text)
   if not (name and name ~= "") then die("send 需要会话名") end
   if not main_ok() then die(not_main()) end
   M.open(name)
-  return send_here(text)
+  return send_here(text, name)
 end
 
 M.say = M.send   -- say 是 send 的旧名字，保留兼容
@@ -2089,18 +2076,33 @@ function M.send_file(name, path)
   -- 判据：message 库或 session 库任一被写。附件历史上只动 session 库，
   -- 文字消息动 message 库，所以两个一起盯。
   local base = (M.wal_state() or "") .. "##" .. (M.session_wal_state() or "")
+  -- 账本正文：图片就写 [图片]，别的附件写 [文件] 名字。
+  -- 附件以前一笔都不记（record_out 只在文字通路里调过），所以事后看账本
+  -- 完全不知道「那一刻发给文件传输助手的是一张图」，只能去翻微信窗口。
+  local ext = (path:match("%.([%w]+)$") or ""):lower()
+  local label
+  if ext == "png" or ext == "jpg" or ext == "jpeg" or ext == "gif"
+     or ext == "webp" or ext == "bmp" or ext == "heic" then
+    label = "[图片]"
+  else
+    label = "[文件] " .. (path:match("([^/]+)$") or path)
+  end
+  dbg("发附件 → %s：%s（%s）", name, label, path)
   M.key("ENTER")
+  record_out(path, label)
   local spent = 0
   while spent < 15000 do
     local cur = (M.wal_state() or "") .. "##" .. (M.session_wal_state() or "")
     if cur ~= base then
       trace("发文件确认 %s", "写库")
+      slog("发出 附件 → %s：%s（%s）", name, label, path)
       return true
     end
     ffi.C.usleep(150000)
     spent = spent + 150
   end
   io.stderr:write("wx: 等 发文件 超时（15000ms，库没动）\n")
+  slog("发出 附件 → %s：%s（%s）失败：15s 库没动", name, label, path)
   return false
 end
 
