@@ -34,8 +34,22 @@ local SERVE  = os.getenv("LITE_SERVE_URL") or "http://127.0.0.1:8765"
 -- 吞掉（连发两句一样的，第二句被当重复跳过，用户以为 bridge 死了）。
 
 local ffi = require("ffi")
+local bit = require("bit")
 ffi.cdef [[
 int usleep(unsigned int usec);
+struct sockaddr { unsigned short sa_family; char sa_data[14]; };
+struct sockaddr_in { unsigned short sin_family; unsigned short sin_port; unsigned int sin_addr; char pad[8]; };
+struct ifaddrs {
+	struct ifaddrs *ifa_next;
+	char *ifa_name;
+	unsigned int ifa_flags;
+	struct sockaddr *ifa_addr;
+	struct sockaddr *ifa_netmask;
+	struct sockaddr *ifa_dstaddr;
+	void *ifa_data;
+};
+int getifaddrs(struct ifaddrs **ifap);
+void freeifaddrs(struct ifaddrs *ifa);
 long readlink(const char *path, char *buf, unsigned long bufsiz);
 int open(const char *path, int flags, ...);
 int close(int fd);
@@ -64,6 +78,39 @@ local function readfile(p)
 	local s = f:read("*a")
 	f:close()
 	return s
+end
+
+-- ---- 本机 IP（别写死）-----------------------------------------------------
+-- 提示词里有一句「同一条命令在盒子 <IP> 本机跑」。以前那个 IP 是手抄的
+-- 192.168.1.125：盒子走 DHCP，换个网段、换台机器、或者从 123 复制到 121，
+-- 这句话就变成一句错坐标，lite 照着执行会怀疑自己不在盒子上。
+-- 所以改成运行时 getifaddrs：取第一个 AF_INET、UP、非 loopback 的地址。
+-- 只查一次（进程活一整天，DHCP 换租约后重启 bridge 即可）。
+local _ip
+local function local_ip()
+	if _ip ~= nil then return _ip ~= false and _ip or nil end
+	_ip = false
+	local head = ffi.new("struct ifaddrs *[1]")
+	if C.getifaddrs(head) == 0 then
+		local p = head[0]
+		while p ~= nil do
+			local a = p.ifa_addr
+			-- AF_INET=2, IFF_UP=0x1, IFF_LOOPBACK=0x8
+			if a ~= nil and a.sa_family == 2
+				and bit.band(p.ifa_flags, 0x1) ~= 0
+				and bit.band(p.ifa_flags, 0x8) == 0 then
+				local v = ffi.cast("struct sockaddr_in *", a).sin_addr
+				_ip = ("%d.%d.%d.%d"):format(bit.band(v, 255),
+					bit.band(bit.rshift(v, 8), 255),
+					bit.band(bit.rshift(v, 16), 255),
+					bit.rshift(v, 24))
+				break
+			end
+			p = p.ifa_next
+		end
+		C.freeifaddrs(head[0])
+	end
+	return _ip ~= false and _ip or nil
 end
 
 -- keep_err=false 时把 stderr 丢掉。取正文必须走这条：wx.lua 载 OCR 词表时
@@ -430,6 +477,43 @@ local function spawn_tui()
 	logf("拉起桌面 lite（%s）", TUI_SH)
 end
 
+-- ---- 卡片模板：目录 + 现成清单（不写死某一份）------------------------------
+-- 2026-12-12 用户口径：提示词里别再钉死「模板就是 /opt/lite/brief_card.lua」。
+-- 那边其实已经有好几份不同版式（简报 / 系统画像 / 天气 / 能力清单），钉死一份
+-- 等于让 lite 拿简报卡去装天气，而且模板一改名提示词就成了死路径。
+-- 所以运行时扫一遍目录：文件名 + 各自动输出变量 + 首行注释里的用途。
+-- 新模板也放这里（同目录，命名 <用途>_card.lua），lite 加一份 = 提示词自动多一行。
+local CARD_DIR = os.getenv("LITE_CARD_DIR") or "/opt/lite"
+-- lite 那棵树（gui.theme / helper/assets/kami.css / build/liblite_html.so 都在这儿）。
+-- 盒子上 unit 写的是 LITE_BIN=/root/.local/share/lite/tools/lite，从它反推根目录。
+local LITE_ROOT = os.getenv("LITE_ROOT")
+	or (os.getenv("LITE_BIN") or ""):gsub("/tools/lite$", "")
+if LITE_ROOT == "" then LITE_ROOT = "/root/.local/share/lite" end
+
+local function card_templates()
+	local list = {}
+	local h = io.popen("ls -1 '" .. CARD_DIR .. "'/*_card.lua 2>/dev/null")
+	if not h then return list end
+	for path in h:lines() do
+		local src = readfile(path) or ""
+		-- 输出变量：模板自己用 os.getenv("<X>_OUT") 定落点，别在提示词里猜。
+		local outvar = src:match('os%.getenv%("(%u[%w]*_OUT)"%)')
+		-- 首行注释当用途：`-- 简报卡 BRIEF v2 —— 版式骨架…` → `简报卡 BRIEF v2`
+		local what = (src:match("^%-%-%s*([^\n]+)") or ""):gsub("%s*——.*$", "")
+		what = what:gsub("^%s+", ""):gsub("%s+$", "")
+		-- 只留一小截：整行塞进提示词会把投递正文撑得过长。
+		if #what > 28 then what = what:sub(1, 28) .. "…" end
+		table.insert(list, {
+			name = path:match("([^/]+)$"),
+			what = what,
+			out = outvar,
+		})
+	end
+	h:close()
+	table.sort(list, function(a, b) return a.name < b.name end)
+	return list
+end
+
 -- ---- 投递三：lite-serve --------------------------------------------------
 -- ---- 投递给 lite 的必须是指令，不是一张抄件 ------------------------------
 -- 只塞原文的后果（2026-12-09 实测）：lite 把它当成用户口述，答案打在终端里
@@ -469,17 +553,45 @@ local function wrap_prompt(body, id)
 	end
 	-- 模板不是凭空写的：/opt/lite/brief_card.lua 实测 2.7s 出 820×@2x 卡片，
 	-- 微信侧 `image ok` 走通过（/tmp/brief-card.png）。盒子上 lite 没有 md2png 工具，
-	-- 所以这里只能指名这个模板；写个不存在的工具名，lite 会自己瞎试十几轮。
+	-- 所以只能指名目录里真实存在的那几份；写个不存在的工具名，lite 会自己瞎试十几轮。
+	local clines = {}
+	for i, c in ipairs(card_templates()) do
+		if i > 6 then break end
+		table.insert(clines, string.format("%s%s · %s%s",
+			i == 1 and "" or "      ",
+			c.name, c.what ~= "" and (c.what .. " · ") or "",
+			c.out and (c.out .. "=/tmp/wx-reply.png") or "落点写死在文件里"))
+		if i == 1 then clines[#clines] = "      " .. clines[#clines] end
+	end
+	if #clines == 0 then
+		-- 目录可能是空的（新盒子 / 谁也没建过模板）：模板是各人按用途自己写的，
+		-- 不进仓库、不由部署带下来，所以空目录就照下面那段现建一份。
+		clines[1] = "      （" .. CARD_DIR .. " 下还没有 *_card.lua —— 需要出图就照下一段"
+			.. "新建一份放进来，这份清单下次自动更新）"
+	end
 	local card_hint = string.format(
 		"\n  【回复别刷屏 · 长内容先出图】一条消息估计超过 200 字，或者带表格/清单/"
 		.. "多级要点 → **不要拆成好几条 send 逐条刷**，先生成一张卡片图发过去，"
-		.. "图后最多再跟一句结论：\n"
-		.. "    BRIEF_OUT=/tmp/wx-reply.png luajit /opt/lite/brief_card.lua\n"
-		.. "    cd /opt/desktop/bin && luajit wx.lua image \"%s\" /tmp/wx-reply.png\n"
-		.. "模板就是 /opt/lite/brief_card.lua，抄它里面的 spec 表改内容"
-		.. "（kicker/title/lede/metrics/table/sections/watch/punch/source），纯长文把段落"
-		.. "塞进 sections 的 items；`BRIEF_THEME=lotus|moon|china|...` 换配色，别重写版式。"
-		.. "一两句话、单个数、是/否 → 直接 send 一行，别为了发图而发图。", CHAT)
+		.. "图后最多再跟一句结论。\n"
+		.. "  盒上现成的卡片模板（都在 %s，820 宽 @2x，吃 spec 表，2~3 秒出图）：\n%s\n"
+		.. "  用法：`<上表那个 _OUT 变量>=/tmp/wx-reply.png luajit %s/<模板名>`（落点"
+		.. "写死的那种就改文件里 OUT 那一行），出图后照 image 那条命令发过去。\n"
+		.. "     %s\n"
+		.. "  改内容只动文件里的 spec 表（kicker/title/lede/metrics/table/sections/"
+		.. "watch/punch/source 之类），纯长文把段落塞进 sections 的 items；配色用"
+		.. " `<前缀>_THEME=lotus|moon|china|mist|...`，**别重写版式**。\n"
+		.. "  **现成的都不合，就照 lite 自带那份新建一个，新模板同样放 %s**"
+		.. "（命名 <用途>_card.lua，提示词是扫目录的，放进去下次自动出现）："
+		.. "照 %s/helper/trending.lua 那份来"
+		.. "——HTML 一次成型、色值只换 :root 一块（排版规则不动），出图走 "
+		.. "ffi.cdef lite_html_render(html, out, 820, 0, 2)，别在旧模板上追加 <style> 硬塞内容。\n"
+		.. "  一两句话、单个数、是/否 → 直接 send 一行，别为了发图而发图。",
+		CARD_DIR, table.concat(clines, "\n"), CARD_DIR, CHAT, CARD_DIR, LITE_ROOT)
+
+	-- 「在盒子 <IP> 本机跑」那串坐标：运行时 getifaddrs 取，取不到就只说「盒子」，
+	-- 绝不回退到手抄的数字（错地址比没地址更坏：lite 会照着去 ssh 或去报错）。
+	local ip = local_ip()
+	local where = ip and ("盒子 " .. ip .. " ") or "盒子"
 
 	return head .. string.format(
 		"【微信来消息】不是用户打字，是微信会话「%s」收到的新消息，请当指令执行：%s"
@@ -510,7 +622,7 @@ local function wrap_prompt(body, id)
 		.. "路径怎么进对话框不用你操心：wx.lua 是把整条路径 wl-copy 后 Ctrl+V **粘贴**"
 		.. "进去的（不是逐字符打，打会被自动补全吞掉后半截）。所以带空格、中文、括号"
 		.. "的路径都原样传给它，只要照示例套双引号即可，不要自己加反斜杠转义。%s"
-		.. "（等价写法：%s send \"%s\" \"正文\"，在盒子 192.168.1.125 本机跑；"
+		.. "（等价写法：%s send \"%s\" \"正文\"，在%s本机跑；"
 		.. "只把答案打在终端里对方收不到。）"
 		-- 下面这段是拿误判换来的（2026-12-10）：lite 回完信习惯 `sleep 20; tail
 		-- wx-bridge.log` 想确认「自己这条回信被认领掉了」，可 bridge 虽 1s tick，
@@ -524,7 +636,7 @@ local function wrap_prompt(body, id)
 		.. "\n    cat %s    # 一行：<epoch> <n> <claimed|delivered|nobody> <正文80字>\n"
 		.. "（第一列 epoch >= 你的 ts 且第三列 claimed = 已认领掉、没回环；"
 		.. "不必轮询，也不必看 wx-bridge.log。）",
-		CHAT, body, CHAT, CHAT, CHAT, card_hint, WX, CHAT, CLAIM)
+		CHAT, body, CHAT, CHAT, CHAT, card_hint, WX, CHAT, where, CLAIM)
 end
 
 -- serve 的 /health 不鉴权、不排队，只报 busy/queued：拿它当「能不能投」的闸门。
