@@ -89,14 +89,19 @@ function M.detect(env)
 	return true, det
 end
 
-local function call(env, id)
+local function call(env, id, ms)
+	-- wx.hide/wx.show 在 sway 客户端那条路上要 swaymsg（runuser 起 pam 会话）
+	-- + SDL_VideoInit("wayland") + 建窗首帧，实测 12–16s。原来一律 3000ms →
+	-- 桌面正在正常干活也被判失败，keybd 退到 wx-back.sh 里 chvt，
+	-- 结果是「桌面已经在 desk workspace 上屏、屏却是一片白」（VT 被切走）。
+	-- 所以这两个动作单独给长超时，别的动作仍然 3s（桌面的导航应答 ~400ms）。
 	local body = ('{"cmd":"click","id":"%s"}'):format(id)
-	local r, err = env.sock.json_req(M.socket, body, 3000)
+	local r, err = env.sock.json_req(M.socket, body, ms or 3000)
 
 	-- 桌面重绘/开目录时可能接了连接晚回包；连不上才算真失败（会重试一次）。
 	if not r then
 		if tostring(err):find("connect failed", 1, true) then
-			r, err = env.sock.json_req(M.socket, body, 3000)
+			r, err = env.sock.json_req(M.socket, body, ms or 3000)
 		end
 		if not r then return false, "sent (no reply: " .. tostring(err) .. ")" end
 	end
@@ -105,6 +110,9 @@ local function call(env, id)
 end
 
 function M.run(action, key, env)
+	-- wx.hide：微信会话里按「返回」不直通 sway（那会把微信退掉），改成让桌面
+	-- 把屏幕要回来（切 VT，sway/微信原地保留，见 desktop/main.lua 的 wx_hide）。
+	if action == "wx.hide" or action == "wx.show" then return call(env, action, 20000) end
 	if action:find("^nav%.") or action:find("^view%.") then
 		return call(env, action)
 	end

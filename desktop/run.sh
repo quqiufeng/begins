@@ -6,6 +6,35 @@ export DESKTOP_FONT_DIR=/opt/reader/assets/fonts
 # 直投统一由 /opt/drm/direct-env.sh 决定（驱动 + LD_PRELOAD 补丁 + seat/runtime 目录）
 . /opt/drm/direct-env.sh
 
+# ── 会话态：桌面当 sway 的 wayland 客户端，不碰 card0 ────────────────
+# 微信会话活着时 sway 握着 DRM master。这时桌面走 kmsdrm 有两条坏路：抢不到
+# 就 "kmsdrm not available" 退出（Restart=always 每 5s 撞一次），或者卡在
+# DRM_IOCTL 里不回来（automation socket 都没建）。两条都表现为「桌面不可用」。
+# 判据用进程而不是 card0 持有者：seatd 常年挂着 card0，按持有者判必然误判。
+# wayland 窗的 socket 序号每次现找（wayland-1 → wayland-0 之类会变）。
+DESKTOP_WAYLAND=0
+if pgrep -cf 'sway -c /opt/desktop/[w]echat.conf' >/dev/null 2>&1; then
+	_wl=$(ls -t /run/user/1000/wayland-[0-9] 2>/dev/null | head -n 1)
+	if [ -n "$_wl" ]; then
+		DESKTOP_WAYLAND=1
+		export DESKTOP_WAYLAND
+		export XDG_RUNTIME_DIR=/run/user/1000
+		export WAYLAND_DISPLAY=${_wl##*/}
+		export SDL_VIDEODRIVER=wayland
+		export SDL_VIDEO_KMSDRM_REQUIRE_DRM_MASTER=0
+		# kmsflip.so 是 KMS 直投的翻页补丁，对 wayland 客户端没有意义且会干扰
+		# SDL 的 wayland 后端（LD_PRELOAD 里的 ioctl 拦截照样生效）。
+		case ":${LD_PRELOAD:-}:" in
+		*":/opt/drm/kmsflip.so:"*)
+			LD_PRELOAD=$(printf '%s' "$LD_PRELOAD" | sed 's#/opt/drm/kmsflip\.so:\?##g')
+			export LD_PRELOAD ;;
+		esac
+		echo "[run.sh] 微信会话在跑 → 桌面以 sway 客户端待命（$WAYLAND_DISPLAY，不碰 KMS）" >&2
+	else
+		echo "[run.sh] 微信会话在跑但没找到 /run/user/1000/wayland-*，回退 kmsdrm" >&2
+	fi
+fi
+
 # 清掉占着 DRM master 的音乐进程（mpv）。
 # desktop.service 是 KillMode=process：systemd 停 unit 只杀 run.sh 这个主进程，
 # 子进程（music.sh + mpv）原地留在 cgroup 里不管 —— 这是故意的，否则
@@ -74,11 +103,17 @@ drm_evict_music() {
 	done
 	return 0
 }
+# wayland 客户端不碰 card0：残留 mpv 的 master 清理和 CMA 碎片整理都是
+# KMS 直投的前置，会话态下跳过（这时根本没打算做 modeset）。
+if [ "$DESKTOP_WAYLAND" = 1 ]; then
+	echo "[run.sh] 会话态：跳过 drm_evict_music / cma-guard" >&2
+else
 drm_evict_music
 # 起桌面之前先排 reserved CMA 的碎片：播放器退出后 CMA 常被切成 order<=4 的
 # 小洞，2560x1440 scanout 要 order 11 的连续块，拿不到就 SEGV + systemd 重启
 # 死循环（"播放结束回桌面卡住/黑屏"）。guard 只做 compact_memory/drop_caches。
 [ -x /opt/desktop/cma-guard.sh ] && /opt/desktop/cma-guard.sh
+fi
 # 缩略图纹理上限（张）。256x256 RGBA ≈ 256KB/张，48 张 ≈ 12MB 硬上界
 export DESKTOP_THUMB_CACHE=${DESKTOP_THUMB_CACHE:-48}
 # glibc 默认每线程一个 arena，线程多就多几份 malloc 堆；小机器收到 2 能压掉

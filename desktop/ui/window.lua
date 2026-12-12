@@ -13,10 +13,21 @@ function M.new(cfg, sdl, ttf)
 	return self
 end
 
-function M:open()
+-- open(driver)：driver 给了就按驱动名起视频子系统，nil = 老路（SDL_Init 自动挑，
+-- desktop.service 里 SDL_VIDEODRIVER=kmsdrm 时就是 KMSDRM）。
+-- 为什么要能指定：微信会话期间 sway 持着 DRM master，桌面抢不到也不该抢 ——
+-- 改成当 sway 的 wayland 客户端（「返回」= 切 workspace，不再 chvt 偷 master）。
+function M:open(driver)
 	local cfg, sdl = self.cfg, self.sdl
+	local d = driver or self.force_driver
 
-	if not sdl.init() then return nil, "SDL_Init: " .. sdl.err() end
+	if d then
+		if not sdl.init_driver(d) then
+			return nil, ("SDL_VideoInit(%s): %s"):format(d, sdl.err())
+		end
+	else
+		if not sdl.init() then return nil, "SDL_Init: " .. sdl.err() end
+	end
 	-- TTF 也要 init：不然 TTF_OpenFont 全返回 nil，文字静默不画
 	if self.ttf then
 		local ok, e = self.ttf.init()
@@ -24,12 +35,18 @@ function M:open()
 	end
 	-- kmsdrm 上不要独占键盘（keybd 才是遥控的主人），只当普通输入源
 	if sdl.video_driver() == "KMSDRM" then sdl.set_hint("SDL_HINT_KMSDRM_REQUIRE_DRM_MASTER", "1") end
-	-- 先要真全屏（SDL 会自己 modeset 到 cfg.width×cfg.height）。
-	-- 模式表里没有这个尺寸（EDID 没读到 / 屏不支持）时 SDL 会静默留在当前模式，
-	-- 所以下面回读输出尺寸，不对就退一档用 FULLSCREEN_DESKTOP 重开，
-	-- 保证「至少按当前模式铺满」而不是黑屏。
+	-- wayland 下把自己钉成 app_id=desktop：sway 的 assign 靠它把这个窗口放进
+	-- 自己的 workspace（wechat.conf 里 `assign [app_id="desktop"] desk`）。
+	-- 不钉的话 app_id 是 SDL 的默认值，criteria 就匹配不上。
+	local on_wayland = d and d:lower():find("wayland", 1, true) ~= nil
+
+	if on_wayland then sdl.set_hint("SDL_APP_ID", "desktop") end
+	-- wayland 下 true 全屏 = xdg_toplevel 的 fullscreen 状态，由合成器给尺寸；
+	-- real_mode（按 w×h 去 DRM 模式表里找同名模式做 modeset）是 KMSDRM 专属语义，
+	-- 传给 wayland 驱动只会让 SDL 去改不存在的模式表 —— 一律关掉。
 	local win, real = sdl.create_window(cfg.title, cfg.width, cfg.height, {
-		fullscreen = cfg.fullscreen, resizable = not cfg.fullscreen, real_mode = cfg.fullscreen,
+		fullscreen = cfg.fullscreen, resizable = not cfg.fullscreen,
+		real_mode = cfg.fullscreen and not on_wayland,
 	})
 
 	if not win then sdl.quit(); return nil, "SDL_CreateWindow: " .. sdl.err() end
@@ -41,7 +58,7 @@ function M:open()
 	end
 	local w, h = sdl.output_size(ren)
 
-	if cfg.fullscreen and (w ~= cfg.width or h ~= cfg.height) then
+	if cfg.fullscreen and not on_wayland and (w ~= cfg.width or h ~= cfg.height) then
 		self.me_fallback = true
 		sdl.destroy(ren, win)
 		win = sdl.create_window(cfg.title, cfg.width, cfg.height, {
@@ -71,6 +88,9 @@ function M:suspend()
 end
 
 function M:resume()
+	-- 幂等：窗口还在就是"已经收回了"，不能再 open 一次（那会再建一扇窗、
+	-- 多一个 master，launcher 的 detach 收尾和 wx.hide 会各收一次）。
+	if self.ren then return true end
 	local ok, err = self:open()
 
 	if not ok then return false, err end
