@@ -444,6 +444,80 @@ local function handle_nas()
     return handle_nas_save()
 end
 
+-- ---------------------------------------------------------------- 音乐目录
+
+-- 音乐（桌面「音乐」格 → /opt/player/music.sh）扫的就是这一个目录。
+-- 从前它硬编码在 music.sh 里，改曲库得 ssh 进去改脚本；现在落 .env 的
+-- WEBDAV_MUSIC，这一页能改。MUSIC_DEFAULT 必须和 music.sh 的兜底一致。
+local MUSIC_DEFAULT = "dav://192.168.1.53:5005/sata11-18072858035/mp3/无损"
+
+-- 三种写法都认：
+--   dav://192.168.1.53:5005/sata11-.../mp3/无损   （远程直连，盒子最常用）
+--   http://192.168.1.53:5005/sata11-.../mp3/无损  （等价，浏览器里拷出来的）
+--   /sata11-18072858035/mp3/无损                  （相对 NAS 主机根，跟着上面「WebDAV 地址」走）
+-- 返回 origin, path（相对路径形式 origin 为空，用 .env 里的 WEBDAV_URL 补）
+local function split_music_url(dir)
+    local origin, path = dir:match("^(%a[%w+.-]*://[^/]+)(/.*)$")
+    if origin then return origin, path end
+    if dir:sub(1, 1) == "/" then return nil, dir end
+    return nil, nil
+end
+
+local function handle_music()
+    local method = ngx.req.get_method()
+    if method == "GET" then
+        return json(200, {
+            ok = true,
+            dir = read_env_value("WEBDAV_MUSIC") or "",
+            default = MUSIC_DEFAULT,
+        })
+    end
+    if method ~= "POST" then return fail(405, "use GET or POST", "method_not_allowed") end
+
+    local f, size = body_fields()
+    if not f then return fail(413, "body too large (" .. size .. ")", "too_large") end
+    local dir = tostring(f.dir or ""):gsub("^%s+", ""):gsub("%s+$", ""):gsub("/+$", "")
+
+    -- 留空 = 恢复内置默认（不是「禁止播放」）：把键写成默认值，比写空串好懂，
+    -- 用户下次打开这页看到的就是真正生效的那个目录。
+    if dir == "" then dir = MUSIC_DEFAULT end
+
+    -- 校验 + 探活。探活是刚需：目录写错时音乐格的表现是「进去就退」，
+    -- 屏幕上只闪一下，根本看不出是路径错了还是 NAS 挂了，得回这一页才发现。
+    local origin, path = split_music_url(dir)
+    if not path then
+        return fail(400, "目录要写成 dav://主机:端口/路径、http://… 或 /顶层目录/…", "bad_dir")
+    end
+    origin = origin or (read_env_value("WEBDAV_URL") or ""):gsub("/+$", "")
+    -- dav:// 只是桌面/播放器侧的写法，真去探活要换成 http:// —— 这一步必须在
+    -- 校验之前，否则用户填的正是默认那个 dav://… 目录时会被判成「没填地址」
+    -- （2026-12-12 实测：dav:// 形式报 no_nas，相对路径形式反而能过）。
+    origin = origin:gsub("^dav://", "http://")
+    if not origin:match("^https?://") then
+        return fail(400, "先在「NAS 配置」里填 WebDAV 地址", "no_nas")
+    end
+
+    local user = read_env_value("WEBDAV_USER") or ""
+    local pass = read_env_value("WEBDAV_PASS") or ""
+    if user == "" or pass == "" then
+        return fail(400, "先在「NAS 配置」里保存账号密码", "no_nas")
+    end
+    local code, detail = nas_probe(origin, user, pass, path)
+    if not code then
+        return fail(400, "连不上 NAS：" .. tostring(detail or "超时"), "unreachable")
+    end
+    if code == 401 or code == 403 then
+        return fail(400, "帐号密码错误，请在「NAS 配置」里修改", "bad_auth")
+    end
+    if code ~= 207 and code ~= 200 and code ~= 301 and code ~= 302 then
+        return fail(400, ("这个目录 NAS 上打不开（HTTP %d），检查路径是否写错"):format(code), "bad_status")
+    end
+
+    local ok, err = write_kv({ WEBDAV_MUSIC = dir }, { "WEBDAV_MUSIC" })
+    if not ok then return fail(500, "写配置失败：" .. tostring(err), "write_failed") end
+    return json(200, { ok = true, dir = dir, code = code })
+end
+
 local function handle_atlas()
     local method = ngx.req.get_method()
     if method == "GET" then
@@ -497,6 +571,8 @@ elseif uri == "/api/key" then
     return handle_key()
 elseif uri == "/api/nas" then
     return handle_nas()
+elseif uri == "/api/music" then
+    return handle_music()
 elseif uri == "/api/atlas" then
     return handle_atlas()
 elseif uri == "/api/models" then

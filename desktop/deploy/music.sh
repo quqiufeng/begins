@@ -9,7 +9,9 @@
 #   OK=播放/暂停  左右=上一首/下一首  音量±  静音  返回=退出（桌面自动回来）
 #
 # 环境变量（都可覆盖，调试用）：
-#   MUSIC_DIR      曲库目录，默认 dav://192.168.1.53:5005/sata11-18072858035/mp3/无损
+#   MUSIC_DIR      曲库目录，优先级最高（临时换目录/调试用）
+#   否则读 ~/.env 的 WEBDAV_MUSIC（设置页「NAS → 音乐目录」改的就是它）
+#   再否则用内置默认 dav://192.168.1.53:5005/sata11-18072858035/mp3/无损
 #                  （也认 /sata11-... 纯路径和 http://host:port/path）
 #   MUSIC_PLAYLIST 歌单落点，默认 /opt/player/music.m3u
 #   MUSIC_REGEN    0=直接用现成歌单，不重扫（默认 1=每次都重扫）
@@ -18,7 +20,19 @@
 #   MUSIC_VOL      初始音量，默认 50
 set -u
 
-DIR=${MUSIC_DIR:-dav://192.168.1.53:5005/sata11-18072858035/mp3/无损}
+# 配置单一真相是 ~/.env（盒子上的 /root/.env；/opt/desktop/.env 是它的软链）。
+# 必须先 source 再取 DIR/WEBDAV_MUSIC —— 老版本把 source 放在后面，于是曲库目录
+# 永远拿不到 .env 里的值，设置页改了也不生效。兼容三种身份：
+#   root（desktop 常驻）→ $HOME/.env = /root/.env；box 用户读不到 /root 时退回软链。
+for _e in "${DESKTOP_ENV_FILE:-}" "$HOME/.env" /root/.env /opt/desktop/.env; do
+	[ -n "$_e" ] && [ -f "$_e" ] && . "$_e" 2>/dev/null && break
+done
+
+DIR=${MUSIC_DIR:-}
+# 设置页存 WEBDAV_MUSIC 时可能带引号（env_render 会加），source 过就没了；
+# 万一没 source 成功（权限/换盒子）再手动剥一层，免得路径里混进引号扫不到文件。
+[ -n "$DIR" ] || DIR=$(printf '%s' "${WEBDAV_MUSIC:-}" | sed -e "s/^'//" -e "s/'$//" -e 's/^"//' -e 's/"$//')
+[ -n "$DIR" ] || DIR=dav://192.168.1.53:5005/sata11-18072858035/mp3/无损
 # 歌单生成器是 LuaJIT + libcurl FFI（复用桌面 core/dav.lua），不需要 python3
 LUAJIT=${MUSIC_LUA:-${LUAJIT:-}}
 if [ -z "$LUAJIT" ]; then
@@ -57,8 +71,7 @@ AO_ARGS="--ao=alsa"
 printf 'music.sh: 音频输出: %s\n' "${DEV:-ALSA 默认}" >&2
 VOL=${MUSIC_VOL:-50}
 
-# 凭据：mpv 自己不读 .env，这里补给它（歌单里不留密码）
-[ -f /opt/desktop/.env ] && . /opt/desktop/.env 2>/dev/null || true
+# 凭据：mpv 自己不读 .env，这里补给它（歌单里不留密码）—— .env 已在上面 source。
 
 say() { echo "music.sh: $*" >&2; }
 

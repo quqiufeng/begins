@@ -62,6 +62,9 @@
   label{display:block; font-size:13px; color:var(--dim); margin:18px 0 8px}
   label .hint{float:right; color:#6f7c90; font-size:12px}
   .tip{margin-top:8px; font-size:12px; line-height:1.5; color:#6f7c90}
+  /* NAS 页里「音乐目录」那块的隔断标题 */
+  h3.sec{margin:26px 0 0; padding-top:18px; font-size:14px; font-weight:600;
+         color:var(--txt); border-top:1px solid rgba(140,160,190,.18)}
   /* 不用 flex：手机窄屏下 flex 项会按内容塌成一小截，宽度交给块级 + width:100% 最稳 */
   .field{position:relative; width:100%}
   input[type=password],input[type=text],select{
@@ -207,6 +210,21 @@
     </form>
 
     <div class="msg" id="nas-msg"></div>
+
+    <h3 class="sec">音乐目录</h3>
+    <form id="music-form" autocomplete="off">
+      <label for="music-dir">曲库目录
+        <span class="hint">桌面上「音乐」格扫的就是这里</span>
+      </label>
+      <input id="music-dir" name="dir" type="text" spellcheck="false" class="plain"
+             autocomplete="off" placeholder="dav://192.168.1.53:5005/sata11-18072858035/mp3/无损">
+      <div class="tip">留空 = 用默认目录。三种写法都认：<code>dav://主机:端口/路径</code>、
+        <code>http://主机:端口/路径</code>、<code>/顶层目录/路径</code>（跟着上面的 WebDAV 地址走）。</div>
+      <div class="row">
+        <button class="primary" type="submit" id="music-save">验证并保存</button>
+      </div>
+    </form>
+    <div class="msg" id="music-msg"></div>
 
     <ol class="steps">
       <li>保存前会先按你填的账号密码连一次 NAS；对不上就直接告诉你「帐号密码错误」。</li>
@@ -471,6 +489,52 @@
       });
   });
   /* ---------------- 小白云（邮箱 + 密码） ---------------- */
+  /* ---------------- 音乐目录（NAS 页内的第二块） ---------------- */
+  var muForm = document.getElementById('music-form');
+  var muDir = document.getElementById('music-dir');
+  var muSave = document.getElementById('music-save');
+  var muShow = mkShow(document.getElementById('music-msg'));
+
+  function loadMusic(){
+    fetch('/api/music').then(function(r){ return r.json(); }).then(function(s){
+      if (!s || !s.ok) return;
+      muDir.value = s.dir || '';
+      muDir.placeholder = s.default || muDir.placeholder;
+    }).catch(function(){});
+  }
+  loadMusic();
+
+  muForm.addEventListener('submit', function(ev){
+    ev.preventDefault();
+    var dir = (muDir.value || '').trim();
+    muSave.disabled = true;
+    muSave.textContent = '连接中…';
+    muShow('busy', dir ? ('正在去 NAS 上找这个目录：' + dir) : '恢复默认目录…');
+    fetch('/api/music', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ dir: dir })
+    }).then(function(r){ return r.text().then(function(t){
+        try { return {status: r.status, body: JSON.parse(t)}; }
+        catch(e){ return {status: r.status, body: {ok:false, error:{message: t.slice(0,200)}}}; }
+      }); })
+      .then(function(res){
+        var b = res.body || {};
+        if (res.status === 200 && b.ok) {
+          muDir.value = b.dir || '';
+          muShow('ok', '✅ 已保存：' + (b.dir || '') + '\n回桌面打开「音乐」即可。');
+        } else {
+          var m = (b.error && b.error.message) || ('保存失败（HTTP ' + res.status + '）');
+          muShow('err', '❌ ' + m);
+        }
+      })
+      .catch(function(e){ muShow('err', '❌ 请求失败：' + e); })
+      .then(function(){
+        muSave.disabled = false;
+        muSave.textContent = '验证并保存';
+      });
+  });
+
   var atForm = document.getElementById('atlas-form');
   var atMsg = document.getElementById('atlas-msg');
   var atSave = document.getElementById('atlas-save');
