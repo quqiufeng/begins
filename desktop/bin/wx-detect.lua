@@ -125,6 +125,13 @@ end
 -- 没有超时它会一直等帧回调 -> 必须套 timeout。
 local TMP = env("WX_TMP") or ("/tmp/wx-detect-" .. tostring(C.getpid()) .. ".ppm")
 
+-- 启动对账要读的两个台账，都是 wx-bridge 写的，detect 只读不写：
+--   BSTATE：n（已成功投出的游标）/ seq（那条消息的身份）
+--   BCLAIM：<epoch>\t<n>\t<claimed|delivered|nobody>\t<正文80字>，只留最近一笔
+-- 路径与 wx-bridge.lua 的默认值一致（box 用户可读，644）。
+local BSTATE = env("WX_BRIDGE_STATE") or "/home/box/.cache/wx-bridge.state"
+local BCLAIM = env("WX_BRIDGE_CLAIM") or "/home/box/.cache/wx-bridge.claim"
+
 local function grab(way, x, y, w, h, out)
   return popen_ok(string.format("%s timeout %d grim -g '%d,%d %dx%d' -t ppm %s",
     way, GRAB_TIMEOUT, x, y, w, h, shq(out)))
@@ -437,6 +444,58 @@ local function probe(path)
   return 0
 end
 
+-- ── 启动对账 ──────────────────────────────────────────────────────────────
+-- 为什么要有（2026-12-12 用户要求）：detect 每次起来 n 都从 0 数，「我这儿没有
+-- 待办」**不等于**「lite 已经处理过屏幕上这条」。今天就是这么丢的：detect 因为
+-- systemd 依赖环整天没起，消息一条没报，屏幕上的红点一直挂着，谁也没管。
+-- 所以起来先问一句「lite 最后处理的是哪条」，再和屏幕对一下：
+--   · 屏幕没有未读红点        -> 对得上，什么都不做
+--   · 红点还在、第一行不是文件传输助手 -> 那是别人的未读，不报（和主循环同口径）
+--   · 红点还在、是本会话      -> 这条没被处理过，用**新 seq** 重新转发最新一条
+-- 新 seq 是关键：bridge 用 seq > seen_seq 判新旧，复用旧 seq 会被直接吞掉
+-- （重试路径的 seq 是沿用的，所以这里必须强制拨到 bridge 游标之后）。
+local function bridge_last_processed()
+  local s = read_file(BSTATE) or ""
+  local bn = tonumber(s:match("n=(%d+)") or "0") or 0
+  local bs = tonumber(s:match("seq=(%d+)") or "0") or 0
+  local epoch, cn, verdict = (read_file(BCLAIM) or ""):match("^(%d+)\t(%d+)\t([^\t\n]+)")
+  return bn, bs, tonumber(epoch or "0") or 0, tonumber(cn or "0") or 0,
+         verdict or "（无台账）"
+end
+
+local function startup_reconcile(way, st)
+  local bn, bs, cepoch, cn, verdict = bridge_last_processed()
+  local when = (cepoch > 0) and os.date("%Y-%m-%d %H:%M:%S", cepoch) or "从未"
+  if not grab(way, ROW_X, ROW_Y, ROW_W, ROW_H, TMP) then
+    log("对账: grim 失败，跳过（不影响正常轮询；lite 最后处理 n=%d %s @%s）",
+        cn, verdict, when)
+    return
+  end
+  local red = has_badge(scan_red(read_file(TMP) or ""))
+  os.remove(TMP)
+  if not red then
+    log("对账: lite 最后处理 n=%d（%s @%s），bridge 游标 n=%d seq=%d；"
+        .. "屏幕无未读红点 -> 对得上，不动", cn, verdict, when, bn, bs)
+    return
+  end
+  local gate = row_is_wanted(way)
+  if gate == false then
+    log("对账: 屏幕有未读，但第一行不是%s -> 不报（lite 最后处理 n=%d %s @%s）",
+        WANT_NAME, cn, verdict, when)
+    return
+  end
+  st.n = st.n + 1
+  local sq = os.time()
+  if sq <= (st.seq or 0) then sq = (st.seq or 0) + 1 end
+  if sq <= bs then sq = bs + 1 end   -- 必须晚于 bridge 游标，否则被当旧消息吞掉
+  st.seq, st.unread = sq, true
+  save_state(st)
+  log("对账: lite 最后处理 n=%d（%s @%s），屏幕还有未读 -> 重新转发最新一条"
+      .. "（n=%d 新 seq=%d，bridge 游标 seq=%d）", cn, verdict, when, st.n, sq, bs)
+  notify(st.n, "启动对账：未读还挂着，重新转发最新一条", st.seq)
+  panel(st.n)
+end
+
 -- ── 主循环 ────────────────────────────────────────────────────────────────
 local function main()
   local st = load_state()
@@ -453,6 +512,9 @@ local function main()
   -- 文件时也快（两进程共享只读页）。
   -- 名字门不是必需的（判不出就放行），所以预热失败也不退出，只记一行。
   local way, red_run, said_noway, gate, warmed = nil, 0, false, nil, false
+  -- 启动对账只做一次（wayland 出现 + OCR 预热之后）。做完置 true，
+  -- 之后完全交给红点上升沿，不重复打扰 bridge。
+  local reconciled = false
   while true do
     -- 没人接 wayland（微信/会话没起）就只等，不猜、不报
     if not way then
@@ -474,6 +536,12 @@ local function main()
           log("OCR 预热：%s（%.2fs）", m and "就绪" or "不可用，名字门跳过", os.clock() - t0)
         end
       end
+    end
+
+    -- 起来第一件事：和 lite 那边对一次账（只做一次，wayland 有了才能抓图）
+    if way and not reconciled then
+      reconciled = true
+      startup_reconcile(way, st)
     end
 
     if way then

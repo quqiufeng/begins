@@ -1,6 +1,9 @@
 [Unit]
 Description=WeChat new-message detect (db page-body diff, no OCR) [luajit ffi]
-After=multi-user.target
+# 不能写 After=multi-user.target：本单元是它的成员（WantedBy=multi-user.target），
+# 成员再等 target 起完就成环 -> 开机时 systemd 删掉本单元 start job（绕环），
+# 结果 detect 整天没起、红点挂着没人管（2026-12-12 11:xx 就是这么丢消息的）。
+# 展开后的环：multi-user.target -(Wants)-> lite-pane -(After)-> wx-detect -(After)-> multi-user.target
 # 不再 ConditionPathExists 卡死库路径：脚本自己每 30s 扫 $WX_ROOT，库里没登录也能起
 # （老版写死 /root/xwechat_files/<wxid>/… 且没有库时 exit 1 + Restart=always 空转）
 
