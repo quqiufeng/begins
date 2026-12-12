@@ -325,16 +325,16 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 	if M.nas.start then
 		add_app({
 			name = M.nas.label or "NAS", kind = "nas", meta = "网络存储",
-			goto = M.nas.start,
+			goto = M.nas.start, order = 70,
 		})
 	end
-	add_app({ name = "本机", kind = "host", meta = "本机文件", goto = M.home })
+	add_app({ name = "本机", kind = "host", meta = "本机文件", goto = M.home, order = 60 })
 	-- 小游戏：SDL 直出（/opt/game/game.lua，源码 desktop/sample/game.lua）。
 	-- 和 lite 一样是"空转启动"的外部程序，不在这里判活；启动后自己抢 DRM
 	-- master，返回键由 keybd 的 apps/game.lua 转发（见 /root/AGENTS-newapp.md）。
 	if exists(env("DESKTOP_GAME_APP_CMD", "/opt/game/game.sh")) then
 		add_app({
-			name = "游戏", kind = "game", meta = "落块", app = true,
+			name = "游戏", kind = "game", meta = "落块", app = true, order = 80,
 			cmd = env("DESKTOP_GAME_APP_CMD", "/opt/game/game.sh"),
 		})
 	end
@@ -343,7 +343,7 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 	-- 两个格子同时在架上，谁起来谁抢 DRM master，另一个起不来（单实例）。
 	if exists(env("DESKTOP_TETRIS_APP_CMD", "/opt/tetris/tetris.sh")) then
 		add_app({
-			name = "俄罗斯方块", kind = "tetris", meta = "方块", app = true,
+			name = "俄罗斯方块", kind = "tetris", meta = "方块", app = true, order = 90,
 			cmd = env("DESKTOP_TETRIS_APP_CMD", "/opt/tetris/tetris.sh"),
 		})
 	end
@@ -351,7 +351,7 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 	-- 源码在仓库 desktop/sample/hello.lua、盒子落 /opt/hello。脚本不在就不出现。
 	if exists(env("DESKTOP_HELLO_APP_CMD", "/opt/hello/hello.sh")) then
 		add_app({
-			name = "hello", kind = "hello", meta = "样板", app = true,
+			name = "hello", kind = "hello", meta = "样板", app = true, order = 100,
 			cmd = env("DESKTOP_HELLO_APP_CMD", "/opt/hello/hello.sh"),
 		})
 	end
@@ -360,7 +360,7 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 	-- desktop/sample/atlas.lua、盒子落 /opt/atlas。脚本不在就不出现。
 	if exists(env("DESKTOP_ATLAS_APP_CMD", "/opt/atlas/atlas.sh")) then
 		add_app({
-			name = "小白云", kind = "atlas", meta = "代理", app = true,
+			name = "小白云", kind = "atlas", meta = "代理", app = true, order = 110,
 			cmd = env("DESKTOP_ATLAS_APP_CMD", "/opt/atlas/atlas.sh"),
 		})
 	end
@@ -370,7 +370,7 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 	if exists(env("DESKTOP_TERM_APP_CMD", "/opt/desktop/deploy/lite.sh")) then
 		add_app({
 			name = "lite", kind = "term", meta = "终端",
-			app = true,
+			app = true, order = 10,
 			-- 常驻三件套之一（桌面 / 微信 / lite）：返回 = 隐藏，不退出。
 			-- 用户在 2026-12-12 定的统一口径：「大家地位一样，轮到谁谁独占显示器，
 			-- 只要有非桌面 app 返回，桌面就接管」。lite 和微信一样挂后台：
@@ -390,7 +390,7 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 	-- 脚本在 /opt/player/music.sh（deploy/music.sh），歌单默认 /opt/player/music.m3u。
 	add_app({
 		name = "音乐", kind = "music", meta = "音乐",
-		app = true,
+		app = true, order = 20,
 		cmd = env("DESKTOP_MUSIC_APP_CMD", "/opt/player/music.sh"),
 	})
 	-- ---------- 合成器一律 runuser 到 box ----------
@@ -408,7 +408,7 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 	-- （dpkg 无 cog、全盘无 cog 二进制），cage+chromium 是还能跑通的直出路线。
 	if exists("/usr/bin/cage") and exists("/usr/bin/chromium") then
 		add_app({
-			name = "浏览器", kind = "browser", meta = "网页",
+			name = "浏览器", kind = "browser", meta = "网页", order = 50,
 			-- 首页：本地 /opt/desktop/deploy/browser-home.html，没有这个文件就退回白页
 			cmd = env("DESKTOP_BROWSER_CMD",
 				-- 方向键选 URL / OK 进入：先把 navinject 拉起来（常驻，每 2s 把
@@ -444,7 +444,7 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 	-- 窗口由 bin/wx-layout.lua 摆位：登录页（小窗）保持自己尺寸居中，主界面全屏。
 	if exists("/opt/wechat/wechat") and exists("/usr/bin/sway") then
 		add_app({
-			name = "微信", kind = "wechat", meta = "聊天",
+			name = "微信", kind = "wechat", meta = "聊天", order = 30,
 			cmd = env("DESKTOP_WECHAT_CMD",
 				-- lite 侧栏必须先起：微信开屏时桌面被挂起、VT1 又被 sway 盖住，
 				-- 收到消息时唯一能被看见的 lite 就是 sway 里这个 foot 窗口。
@@ -476,7 +476,7 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 		})
 	elseif exists("/opt/wechat/wechat") then
 		add_app({
-			name = "微信", kind = "wechat", meta = "聊天",
+			name = "微信", kind = "wechat", meta = "聊天", order = 30,
 			cmd = env("DESKTOP_WECHAT_CMD",
 				AS_BOX .. "dbus-run-session -- cage -- /opt/wechat/wechat --no-sandbox "
 				.. "--ozone-platform=wayland --disable-dev-shm-usage "
@@ -490,7 +490,7 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 		add_app({
 			-- 图标用阅读器自己的（assets/icons/reader.png，取自
 			-- /opt/reader/assets/icons/native-reader.bmp），不用类别 ebook.png
-			name = "阅读器", kind = "ebook", meta = "看书", app = true, icon = "reader",
+			name = "阅读器", kind = "ebook", meta = "看书", app = true, icon = "reader", order = 120,
 			cmd = ("cd '%s' && READER_ROOT='%s' %s exec '%s'"):format(
 				M.reader_root, M.reader_root, M.reader_env, M.reader_cmd),
 		})
@@ -500,13 +500,17 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 	-- http://127.0.0.1:8081/qr.png（见 core/httpget.lua），nginx 那边的 qr.lua
 	-- 按本机 IP + 当前端口出图，DHCP 换 IP / 改端口都不用重新生成文件。
 	-- 图标借「Deepseek」那张 qr.png：两个格子都是扫码，靠下面的名字区分。
-	add_app({ name = "遥控", kind = "qr_remote", icon = "qr", last = true })
-	-- 设置（书架最后一格）：扫一下就是 8080 那把「设置」页
+	add_app({ name = "遥控", kind = "qr_remote", icon = "qr", last = true, order = 130 })
+	-- 设置（第 4 格）：扫一下就是 8080 那把「设置」页
 	-- （openresty site-setup.conf，页面 remote/www/setup.html：模型 / NAS 两个 tab）。
 	-- 图标是 assets/icons/qr.png，由 tools/gen-qr.sh 按本机 IP 生成：
 	-- 换 IP/端口就重跑那个脚本，桌面重开即生效（这里不写死 URL，免得两份真相）。
-	-- last = true：core/fs.lua 把它排到最右边（U 盘图标也插在它前面）。
-	add_app({ name = "设置", kind = "qr", last = true })
+	-- 首页顺序由 order 决定（core/appreg.lua 按 (order, seq) 排），不是注册先后：
+	-- lite 10 / 音乐 20 / 微信 30 / 设置 40 / 浏览器 50 / 本机 60 / NAS 70，
+	-- 其余 app 排在后面（游戏 80、俄罗斯方块 90、hello 100、小白云 110、
+	-- 阅读器 120、遥控 130）。这里**不能**再用 last = true：那是「钉到整行最右、
+	-- 排在 U 盘之后」，设置要排第 4 就必须走 order。
+	add_app({ name = "设置", kind = "qr", order = 40 })
 end
 
 -- 注册表句柄照给一份：别的模块（main / 外部脚本 / agent 写的 app）
