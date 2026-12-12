@@ -683,10 +683,20 @@ local function handle_ev(d, type, code, val, t)
 
 	-- 两个设备可能报同一个键（键盘接口 + Consumer Control）
 	if val == 1 then
-		if last[code] and now - last[code] < CFG.dedup_ms then return end
+		if last[code] and now - last[code] < CFG.dedup_ms then
+			log("dup 挡掉 %s code=%s +%dms dev=%s", name, tostring(code),
+				now - last[code], tostring(d.name))
+			return
+		end
 		last[code], last_rep[code] = now, nil
 	elseif val == 2 then
-		-- 长按连发：设备自己的重复率可能是 33ms，这里按 REPEAT_MS 压一遍
+		-- 长按连发：设备自己的重复率可能是 33ms，这里按 REPEAT_MS 压一遍。
+		-- **头一个连发也要等满 REPEAT_MS**：便宜的 2.4G 遥控一按就紧跟一个
+		-- repeating 帧（几毫秒后到），先前只压「连发→连发」的间隔、没压
+		-- 「按下→头一个连发」，于是同一按派发两次动作 —— 桌面上就是
+		-- 「按一下走两格」（2026-12-12 实测，走两格只发生在真遥控上，
+		-- 控制口 ctl 一次只走一格，因为 ctl 走 press() 不经过这里）。
+		if last[code] and now - last[code] < CFG.repeat_ms then return end
 		if last_rep[code] and now - last_rep[code] < CFG.repeat_ms then return end
 		last_rep[code] = now
 	end
