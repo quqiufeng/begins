@@ -175,6 +175,9 @@ local wx_alive
 -- 前向声明：微信会话的「切 VT 隐藏 / 切回」在下面（要依赖 win 和 yield/restore），
 -- open_current 在它们之前就要能调，所以先占位、定义处用赋值。
 local wx_hide, wx_show, vt_read
+-- 前向声明：swaymsg 定义在 wx_hide 那一段（858 行附近），open_item 在它之前就要用
+-- （lite 会话期改成「切到 sway 里那格」而不是 chvt VT1）。
+local swaymsg, sway_sock
 local dirty = true
 local last_clock = ""
 local need_scan = true
@@ -302,6 +305,41 @@ local function open_current()
 		local v = vt_active()
 
 		if v then vt_write(v) end
+	end
+	-- lite 终端同理（常驻三件套：桌面 / 微信 / lite）：会话活着时 VT1 被 sway 的
+	-- 主 plane 盖着，lite.sh 那套 chvt+fbterm 上去就是**黑屏**（实测点 lite 后整屏
+	-- 空白，只有鼠标）。能看见的 lite 只有 sway 自己那格 foot（lite-pane.service，
+	-- 跟微信并排）。所以会话期点 lite = 确认侧栏在跑 + 切到它那格 workspace，
+	-- 返回照旧走 wx.hide 切回 desk —— 零重启、零 VT 争抢。
+	if item.kind == "term" and wx_alive() then
+		local sock = sway_sock()
+		local pane_ok = false
+
+		if sock then
+			local p = io.popen(("runuser -u box -- env XDG_RUNTIME_DIR=/run/user/1000 SWAYSOCK=%s swaymsg -t get_tree 2>/dev/null"):format(sock))
+			local tree = p and p:read("*a") or ""
+
+			if p then p:close() end
+			pane_ok = tree:find('"app_id": "lite"', 1, true) ~= nil
+		end
+		if not pane_ok then
+			logf("lite 侧栏不在树里，重起 lite-pane.service")
+			os.execute("systemctl restart lite-pane.service >/dev/null 2>&1")
+			ffi.C.usleep(1200000)
+		end
+		local ok, err = swaymsg("workspace 1")
+
+		-- 「轮到谁谁独占」：lite 平时是和微信并排的半屏侧栏（bridge 消息要在微信
+		-- 旁边看得见），点图标进来看就是独占全屏；返回/切回微信时再撤掉。
+		if ok then swaymsg("[app_id=lite] fullscreen enable") end
+		if ok then
+			last_open = { app = "lite", file = item.name, path = item.path, ts = os.time() }
+			sem.last_open = last_open
+			toast("lite 已在前台（返回 = 切回桌面，进程不退）", 3)
+			if auto then auto.busy = false end
+			return
+		end
+		toast("切到 lite 失败：" .. tostring(err), 3, theme.warn)
 	end
 	local res, err = launcher_:open(fs, pv, item)
 	-- 微信会话真的结束了（sway 退了）：把「挂在某条 VT 上」的记录也清掉，
@@ -845,7 +883,7 @@ end
 -- /run/user/1000 且 sway 自己按 uid 校验；root 直接 swaymsg 只会得到
 -- "Unable to retrieve socket path"（socket 名里带 sway 的 pid，摸错就退）。
 -- socket 每次现找不缓存：会话重启就换名。
-local function sway_sock()
+sway_sock = function()
 	local p = io.popen("ls -t /run/user/1000/sway-ipc.*.sock 2>/dev/null | head -n 1")
 
 	if not p then return nil end
@@ -855,7 +893,7 @@ local function sway_sock()
 	return (s ~= "") and s or nil
 end
 
-local function swaymsg(cmd)
+swaymsg = function(cmd)
 	local sock = sway_sock()
 
 	if not sock then return false, "找不到 sway IPC socket（会话没在跑）" end
@@ -958,6 +996,7 @@ wx_hide = function()
 		logf("返回失败：桌面没能作为 sway 客户端上屏：" .. tostring(err))
 		return { ok = false, error = tostring(err) }
 	end
+	swaymsg("[app_id=lite] fullscreen disable")
 	local sok, sout = swaymsg("workspace desk")
 
 	if not sok then
@@ -991,6 +1030,7 @@ wx_show = function()
 		end
 		return { ok = false, error = tostring(e) }
 	end
+	swaymsg("[app_id=lite] fullscreen disable")
 	local sok, sout = swaymsg("workspace 1")
 
 	if not sok then
@@ -1232,8 +1272,19 @@ local function boot()
 	-- 存活 9s、automation socket 压根没建，主循环一行都没跑）。所以判据放在
 	-- 开窗之前：会话在 → 直接待命，一个 ioctl 都不发。
 	if wx_alive() then
+		-- 会话在跑：KMS 一个 ioctl 都别发（见下），但也不能「无窗待命」——
+		-- 那样屏上只剩合成器的空壁纸，用户看到的是「桌面没了」（2026-12-12 实测：
+		-- 重启 desktop 后整屏只剩一张米色壁纸 + 一个小光标，按返回才回得来）。
+		-- 会话活着 = 合成器在 = 桌面就该以 sway 客户端身份上屏，等价于一次「返回」。
 		yielded = true
-		logf("启动：微信会话在跑（sway 持 card0），桌面无窗待命，不碰 KMS")
+		logf("启动：微信会话在跑（sway 持 card0），桌面以 sway 客户端上屏，不碰 KMS")
+		local wok, werr = open_wayland_window()
+
+		if not wok then
+			-- 上不了屏也别退（退了 Restart=always 每 5 秒撞一次，遥控全哑），
+			-- 留进程 + 自动化口，等「返回」或会话结束再来一次。
+			logf("启动：sway 客户端上屏失败，无窗待命：" .. tostring(werr))
+		end
 	else
 	local ok, err = win:open()
 

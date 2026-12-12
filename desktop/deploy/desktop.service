@@ -16,6 +16,10 @@ WorkingDirectory=/opt/desktop
 Environment=DESKTOP_HOME=/root
 Environment=DESKTOP_FONT_DIR=/opt/reader/assets/fonts
 Environment=SDL_VIDEODRIVER=kmsdrm
+# 直投层：kmsflip.so 只在 KMSFLIP 非空时才被 direct-env.sh 挂上（2026-12-12 之前
+# 谁都没 export，等于桌面一直在裸 kmsdrm 上跑）。fix = 同模式请求降级成 PageFlip
+# （不重写 vout 时序，屏不闪）、真还原才吞。桌面「让位后再接管」靠的就是这条路。
+Environment=KMSFLIP=fix
 Environment=HOME=/root
 # 直出 app（cage/Wayland）要的运行时环境。cage 缺 XDG_RUNTIME_DIR 会立刻
 # 以 "XDG_RUNTIME_DIR is not set" 退出（exit 1），seatd 后端才认 libseat。

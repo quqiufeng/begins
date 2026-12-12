@@ -11,8 +11,9 @@
  * 每次都是 HDMI 重锁存 → 电视弹 4 次信号黄条。
  *
  * 两件事分开治，都是「等价替换」，不猜：
- *   A 还原抑制：请求回到「本进程进来时那个 fb + mode」的调用直接吞掉，
- *     CRTC 保持当前模式。下一个 app 上屏时模式没变，自然不需要 modeset。
+ *   A 还原抑制：请求回到「本进程进来时那个 fb + mode」**且屏上此刻正扫着
+ *     那个 fb** 时才吞掉，CRTC 保持当前模式。下一个 app 上屏时模式没变，
+ *     自然不需要 modeset。（少了后半条会吞掉「让位再接管」的真提交。）
  *   B 同模式降级：请求模式与当前完全一致（时钟/时序/刷率都同）时改用
  *     drmModePageFlip 换主 plane —— 不动时钟，不重锁存。
  * 任一前提不成立（模式真变了、fb 尺寸不符、PageFlip 报错）都原样交给真
@@ -349,8 +350,15 @@ int drmModeSetCrtc(int fd, uint32_t crtcId, uint32_t bufferId, uint32_t x, uint3
 		goto realpath;
 	}
 
-	/* A 还原抑制 */
-	if (o && o->armed && bufferId == o->buffer_id && same_mode(mode, &o->mode)) {
+	/* A 还原抑制 —— 前提是**屏上此刻就是那个 fb**。
+	 * 少这一条会吞掉「让位后重新接管」的那一次真提交：进程丢过 master
+	 * （VT 被切走 / seatd pause）再取回来时，SDL 会拿自己进来时的 fb + 模式
+	 * 再发一次 SetCrtc，这不是「还原到原状」，而是「把屏从我手里抢回来」。
+	 * 吞掉的结果就是 2026-12-12 那个现场：调用返回 0、零次 PAGE_FLIP、
+	 * plane 上还挂着上一个进程（sway）的 fb，屏上黑/白。
+	 * 判据落到 CRTC 实际扫描的 buffer_id 上：不一致就往下走 B 路真翻页。 */
+	if (o && o->armed && bufferId == o->buffer_id && same_mode(mode, &o->mode) &&
+	    cur && cur->buffer_id == bufferId) {
 		say("#%d [skip] crtc=%u fb=%u %s ← 本进程原始状态，当前 %s：还原吞掉",
 		    seq, crtcId, bufferId, rm, cm);
 		treat = 2;
