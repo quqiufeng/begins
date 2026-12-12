@@ -460,12 +460,12 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 	-- 按本机 IP + 当前端口出图，DHCP 换 IP / 改端口都不用重新生成文件。
 	-- 图标借「Deepseek」那张 qr.png：两个格子都是扫码，靠下面的名字区分。
 	add_app({ name = "遥控", kind = "qr_remote", icon = "qr", last = true })
-	-- 二维码（书架最后一格）：扫一下就是 8080 那把「更新 API Key」页
-	-- （lite setup --host 0.0.0.0 --port 8080，见 lite-setup.service）。
+	-- 设置（书架最后一格）：扫一下就是 8080 那把「设置」页
+	-- （openresty site-setup.conf，页面 remote/www/setup.html：模型 / NAS 两个 tab）。
 	-- 图标是 assets/icons/qr.png，由 tools/gen-qr.sh 按本机 IP 生成：
 	-- 换 IP/端口就重跑那个脚本，桌面重开即生效（这里不写死 URL，免得两份真相）。
 	-- last = true：core/fs.lua 把它排到最右边（U 盘图标也插在它前面）。
-	add_app({ name = "Deepseek", kind = "qr", last = true })
+	add_app({ name = "设置", kind = "qr", last = true })
 end
 
 -- 注册表句柄照给一份：别的模块（main / 外部脚本 / agent 写的 app）

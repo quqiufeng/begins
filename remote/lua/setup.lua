@@ -4,6 +4,8 @@
 --   GET  /api/state   {ok,configured,masked,model,host,hostname,version}
 --   POST /api/key     {"key":"sk-…","model":"…"} 校验+验活+写盘（.env 0600）
 --   POST /api/models  {"key":"sk-…"} → 现取 DeepSeek /models
+--   GET  /api/nas     {ok,url,user,base,pass_set}   现读 .env（密码不回显）
+--   POST /api/nas     {"url","user","pass","base"}  PROPFIND 探活+写盘（密码留空=不改）
 --   GET  /api/health  {ok,version}
 --
 -- 出站 HTTPS 走 nginx 自己的 location /_ds/（site 里定义），不用 lua-resty-http：
@@ -27,8 +29,11 @@ local TIMEOUT_MS = 15000
 
 -- ---------------------------------------------------------------- .env 读写
 
+-- 单一真相：盒上 /root/.env（= /opt/desktop/.env 软链）。desktop/config.lua、
+-- music/play 的 WEBDAV_*、lite 自己的 ~/.env 都读它；NAS 的账号密码也只有落
+-- 在这一个文件里才同时被这三方看见。LITE_ENV_PATH 只是给测试留的覆盖口。
 local function env_path()
-    return os.getenv("LITE_ENV_PATH") or "/root/.config/lite/.env"
+    return os.getenv("LITE_ENV_PATH") or "/root/.env"
 end
 
 local function parse_dotenv(text)
@@ -68,6 +73,16 @@ local function mask(key)
     return key:sub(1, 6) .. string.rep("•", math.min(#key - 10, 8)) .. key:sub(-4)
 end
 
+-- 写回 .env 时给值加引号：这份文件会被 music.sh 用 `. /opt/desktop/.env` 直接
+-- shell source，裸值里的 $ 会被 shell 展开（WEBDAV_PASS 里的 $$Wuyou… 一 source
+-- 就变成「PID + Wuyou…」，密码当场废掉）。所以只含安全字符才裸写，其余一律单引号。
+local function env_render(v)
+    v = tostring(v)
+    if v == "" then return "" end
+    if v:match("^[%w@%%_%.%+%-:/=,]+$") then return v end
+    return "'" .. v:gsub("'", "'\\''") .. "'"
+end
+
 -- 合并写：保留 .env 里别的行（顺序不动），同名键就地替换，新键追加尾部。
 -- 先写 .tmp 再 rename，0600 —— 中途断电不会留半截 key。
 local function write_kv(kv, order)
@@ -81,7 +96,7 @@ local function write_kv(kv, order)
         for line in (text .. "\n"):gmatch("([^\n]*)\n") do
             local k = line:match("^%s*([%w_]+)%s*=")
             if k and kv[k] ~= nil and not seen[k] then
-                lines[#lines + 1] = k .. "=" .. tostring(kv[k])
+                lines[#lines + 1] = k .. "=" .. env_render(kv[k])
                 seen[k] = true
             elseif k and kv[k] == nil then
                 lines[#lines + 1] = line
@@ -93,12 +108,16 @@ local function write_kv(kv, order)
     end
     for _, k in ipairs(order or {}) do
         if kv[k] ~= nil and not seen[k] then
-            lines[#lines + 1] = k .. "=" .. tostring(kv[k])
+            lines[#lines + 1] = k .. "=" .. env_render(kv[k])
             seen[k] = true
         end
     end
     for k, v in pairs(kv) do
-        if not seen[k] then lines[#lines + 1] = k .. "=" .. tostring(v) end
+        if not seen[k] then lines[#lines + 1] = k .. "=" .. env_render(v) end
+    end
+    -- 原文件末尾那个换行会被 gmatch 拆成一个空元素，留着就每次保存多一行空行。
+    while #lines > 0 and lines[#lines]:match("^%s*$") do
+        lines[#lines] = nil
     end
 
     local tmp = path .. ".tmp"
@@ -319,6 +338,143 @@ local function handle_models()
     return json(200, { ok = true, models = list })
 end
 
+-- ---------------------------------------------------------------- NAS 配置
+
+-- 读回现有的 NAS 四件套（密码只报"有没有"，不回显）
+local function handle_nas_state()
+    return json(200, {
+        ok = true,
+        url = read_env_value("WEBDAV_URL") or "",
+        user = read_env_value("WEBDAV_USER") or "",
+        base = read_env_value("WEBDAV_MOVIES") or "",
+        pass_set = read_env_value("WEBDAV_PASS") ~= nil,
+    })
+end
+
+-- curl 配置文件的引号转义：curl 只认 \\ 和 \" 这两种
+local function cfg_quote(s)
+    return '"' .. tostring(s or ""):gsub("\\", "\\\\"):gsub('"', '\\"') .. '"'
+end
+
+-- 用 io.popen 起一次 curl 做 PROPFIND 探活。凭据不进程命令行（ps 里看不到），
+-- 走 -K 配置文件（0600、用完删）。返回 http_code 或 nil,err。
+--   401/403 → 账号密码错；0/超时/连不上 → 网络问题；207/200 → 通。
+local function nas_probe(url, user, pass, base)
+    local root = tostring(url or ""):gsub("/+$", "")
+    local path = tostring(base or "")
+    if path ~= "" and path:sub(1, 1) ~= "/" then path = "/" .. path end
+    local target = root .. path
+
+    local tmp = os.tmpname()
+    local f = io.open(tmp, "w")
+    if not f then return nil, "无法写临时文件" end
+    f:write(
+        "url = ", cfg_quote(target), "\n",
+        "user = ", cfg_quote(tostring(user or "") .. ":" .. tostring(pass or "")), "\n",
+        'request = "PROPFIND"\n',
+        'header = "Depth: 0"\n',
+        "silent\n", "show-error\n",
+        'output = "/dev/null"\n',
+        'write-out = "%{http_code}"\n',
+        "max-time = 6\n",
+        "connect-timeout = 4\n"
+    )
+    f:close()
+    ffi.C.chmod(tmp, 0x180) -- 0600
+
+    local p = io.popen("curl -K '" .. tmp .. "' 2>&1")
+    local out = p and p:read("*a") or ""
+    if p then p:close() end
+    os.remove(tmp)
+
+    local code = tonumber((out or ""):match("(%d%d%d)%s*$"))
+    if code then return code, out end
+    return nil, (tostring(out or ""):gsub("%s+$", ""):sub(1, 200))
+end
+
+local function handle_nas_save()
+    local f, size = body_fields()
+    if not f then return fail(413, "body too large (" .. size .. ")", "too_large") end
+
+    local url = tostring(f.url or ""):gsub("%s+$", ""):gsub("^%s+", "")
+    if not url:match("^https?://[^/]+") then
+        return fail(400, "WebDAV 地址要形如 http://192.168.1.53:5005", "bad_url")
+    end
+    local user = tostring(f.user or "")
+    local pass = tostring(f.pass or "")
+    local base = tostring(f.base or "")
+
+    -- 密码留空 = 不改，沿用 .env 里已存的
+    local keep_pass = (pass == "")
+    if keep_pass then pass = read_env_value("WEBDAV_PASS") or "" end
+    if user == "" then return fail(400, "请填写手机号", "bad_user") end
+    -- NAS 的账号就是手机号（11 位）；老用户/别的 NAS 可能用邮箱登录，也放过。
+    if not (user:match("^1%d%d%d%d%d%d%d%d%d%d$") or user:find("@", 1, true)) then
+        return fail(400, "手机号要 11 位数字，或填邮箱账号", "bad_user")
+    end
+    if pass == "" then return fail(400, "请填写密码", "bad_pass") end
+
+    local code, detail = nas_probe(url, user, pass, base)
+    if not code then
+        return fail(400, "连不上 NAS：" .. tostring(detail or "超时"), "unreachable")
+    end
+    if code == 401 or code == 403 then
+        return fail(400, "帐号密码错误，请在设置页面修改", "bad_auth")
+    end
+    if code ~= 207 and code ~= 200 and code ~= 301 and code ~= 302 then
+        return fail(400, ("NAS 返回 HTTP %d，检查地址/目录是否正确"):format(code), "bad_status")
+    end
+
+    local kv = {
+        WEBDAV_URL = url,
+        WEBDAV_USER = user,
+        WEBDAV_PASS = pass,
+    }
+    if base ~= "" then kv.WEBDAV_MOVIES = base end
+    local ok, err = write_kv(kv, { "WEBDAV_URL", "WEBDAV_USER", "WEBDAV_PASS", "WEBDAV_MOVIES" })
+    if not ok then return fail(500, "写配置失败：" .. tostring(err), "write_failed") end
+
+    return json(200, { ok = true, path = env_path(), code = code })
+end
+
+local function handle_nas()
+    local method = ngx.req.get_method()
+    if method == "GET" then return handle_nas_state() end
+    if method ~= "POST" then return fail(405, "use GET or POST", "method_not_allowed") end
+    return handle_nas_save()
+end
+
+local function handle_atlas()
+    local method = ngx.req.get_method()
+    if method == "GET" then
+        return json(200, {
+            ok = true,
+            user = read_env_value("ATLAS_USER") or "",
+            pass_set = read_env_value("ATLAS_PASS") ~= nil,
+        })
+    end
+    if method ~= "POST" then return fail(405, "use GET or POST", "method_not_allowed") end
+
+    local f, size = body_fields()
+    if not f then return fail(413, "body too large (" .. size .. ")", "too_large") end
+    local user = tostring(f.user or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    local pass = tostring(f.pass or "")
+    -- 小白云（digilink）的账号是邮箱地址
+    if not user:match("^[%w%._%%%+%-]+@[%w%.%-]+%.%a%a+$") then
+        return fail(400, "邮箱地址格式不对，例如 272097579@qq.com", "bad_user")
+    end
+    if pass == "" then pass = read_env_value("ATLAS_PASS") or "" end
+    if pass == "" then return fail(400, "请填写密码", "bad_pass") end
+
+    local ok, err = write_kv({ ATLAS_USER = user, ATLAS_PASS = pass },
+        { "ATLAS_USER", "ATLAS_PASS" })
+    if not ok then return fail(500, "写配置失败：" .. tostring(err), "write_failed") end
+
+    -- 不做在线验活：atlas 的登录是 pty 里的全屏 TUI（/opt/atlas/login.lua），
+    -- 一次要几十秒、还会真去登录一次，不适合塞进 HTTP 请求里。只落盘。
+    return json(200, { ok = true, path = env_path() })
+end
+
 -- nginx 的 content handler 入口（conf/site-setup.conf 里 content_by_lua_file 指过来）
 local uri = ngx.var.uri
 
@@ -326,6 +482,10 @@ if uri == "/api/state" then
     return handle_state()
 elseif uri == "/api/key" then
     return handle_key()
+elseif uri == "/api/nas" then
+    return handle_nas()
+elseif uri == "/api/atlas" then
+    return handle_atlas()
 elseif uri == "/api/models" then
     return handle_models()
 elseif uri == "/api/health" or uri == "/health" then
