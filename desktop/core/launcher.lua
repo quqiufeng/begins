@@ -9,6 +9,7 @@
 --   DESKTOP_PLAY_CMD=/opt/player/play.sh
 --   DESKTOP_READER_SCRIPT="luajit /opt/reader/main.lua %s"   （%s = 文件路径）
 
+local ffi = require("ffi")
 local dav = require("core.dav")
 local fbcon = require("util.fbcon")
 
@@ -288,19 +289,38 @@ function M:run(label, cmd, opts)
 
 	local detached = self.detached
 
-	if detached then
-		-- 放后台：先解绑 fbcon（否则 master 空档里它把 tty1 推上主 plane），
-		-- resume 拿回显示器后再把 keybd 起回来，遥控器才继续能按键。
-		fbcon.hold()
+	-- 桌面已经是 sway 的 wayland 客户端（微信会话「返回」后的常态）：
+	-- 下面整段收尾都是 KMSDRM 语义 —— screen:resume() 会去 SDL_VideoInit("kmsdrm")，
+	-- 而 card0 还在 sway 手里，据 main.lua boot 的实测那条路会卡在 DRM_IOCTL 里不返回，
+	-- 直接把桌面冻死。窗口是合成器给的，屏也在，什么都不用做。
+	local on_wl = screen.ren ~= nil
+		and tostring(screen.driver or ""):lower():find("wayland", 1, true) ~= nil
+	local ok, rerr
+
+	if on_wl then
+		-- wayland 客户端窗活着 = 屏已经有了，收尾到此为止。
+		ok = true
+	else
+		if detached then
+			-- 放后台：先解绑 fbcon（否则 master 空档里它把 tty1 推上主 plane），
+			-- resume 拿回显示器后再把 keybd 起回来，遥控器才继续能按键。
+			fbcon.hold()
+		end
+		-- 「app 一返回，桌面就必须接管显示器」：进程退出到 DRM fd 全关之间有几百毫秒
+		-- 空档，resume 一次失败不认账 —— 轮询 3s，别让桌面停在没窗口的状态里等人再点。
+		for i = 1, 12 do
+			ok, rerr = screen:resume()
+			if ok then break end
+			if i < 12 then ffi.C.usleep(250000) end
+		end
+		if detached then term_gate(true) end
+		-- 回桌面这条路也要冻住它：back 到桌面后 lite 还在后台跑，不冻它就又会
+		-- 在下一个 master 空档里把整屏刷成 lite。
+		if detached then fbcon.term_pause() end
+		-- resume 成功时桌面已拿回 master，rebind 不会真扫出命令行；
+		-- resume 失败也必须 rebind，否则命令行一直黑着。
+		fbcon.release()
 	end
-	local ok, rerr = screen:resume()
-	if detached then term_gate(true) end
-	-- 回桌面这条路也要冻住它：back 到桌面后 lite 还在后台跑，不冻它就又会
-	-- 在下一个 master 空档里把整屏刷成 lite。
-	if detached then fbcon.term_pause() end
-	-- resume 成功时桌面已拿回 master，rebind 不会真扫出命令行；
-	-- resume 失败也必须 rebind，否则命令行一直黑着。
-	fbcon.release()
 	local stopped = self.stopped
 
 	self.pid, self.stopped, self.detached = nil, nil, nil

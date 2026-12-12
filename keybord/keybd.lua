@@ -441,7 +441,53 @@ local function back_by_app(name)
 	return (a and a.name == "browser") and true or false
 end
 
+-- 微信会话在跑时遥控器上的「返回」**不再直通** sway —— 而是交给桌面走
+-- 「非桌面 app 返回 → 桌面接管显示器」（desktop/main.lua 的 wx_hide：先试切 VT,
+-- 藏不住就结束会话让桌面拿屏）。判据是**会话进程在不在**，不是 /tmp/desktop-wx-vt：
+-- 那个文件只有藏成功才写，冷启动第一次按返回会被误判成「没会话」而直通 ESC。
+local WX_BACK = { BACK = true, ESC = true, BROWSER_BACK = true }
+local WXCHK = { at = 0, live = false }
+local function wx_session_live()
+	local now = evdev.now_ms()
+
+	if now - WXCHK.at < 1000 then return WXCHK.live end
+	WXCHK.at = now
+	-- [w] 防 pgrep 匹配到自己这行命令行
+	local p = io.popen("pgrep -cf 'sway -c /opt/desktop/[w]echat.conf' 2>/dev/null")
+
+	WXCHK.live = false
+	if p then
+		local s = p:read("*a") or ""
+
+		p:close()
+		WXCHK.live = (tonumber(s:match("%d+")) or 0) > 0
+	end
+	return WXCHK.live
+end
+
 local function press(name, code, val, devname, t)
+	-- 微信会话跑着 + 遥控器「返回」：显示器交回桌面，一个事件都不往 sway 直通。
+	-- 桌面活着（有窗口）时走它的 wx.hide；桌面没窗口（sway 持 card0 时它根本
+	-- 起不来，连 socket 都没有）就走 wx-back.sh 自己结账 —— 不能只靠桌面，
+	-- 否则按完返回什么都没发生。
+	if val == 1 and WX_BACK[name] and external_up() and wx_session_live() then
+		local d = app_of(CFG.home_app or "desktop")
+		local ok, det = false, "no desktop app"
+
+		if d then ok, det = run_action(d, "wx.hide", name) end
+		if not ok then
+			det = det or ""
+			local p = io.popen("/opt/desktop/bin/wx-back.sh 2>&1")
+			local out = p and (p:read("*a") or "")
+
+			if p then p:close() end
+			ok, det = true, "wx-back.sh: " .. (out:gsub("%s+$", ""))
+		end
+		log("press %s code=%s -> 交回显示器 %s %s", name, tostring(code),
+			ok and "ok" or "FAILED", tostring(det))
+		ring_add(name)
+		return
+	end
 	if (devname == "ctl" or devname == "cli") and external_up() and not back_by_app(name) then
 		passthru(1, code, val)
 	end

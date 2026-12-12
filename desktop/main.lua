@@ -160,12 +160,21 @@ hp = cfg.usb.enabled and hotplug.new(cfg, {
 
 refresh_roots()
 
+local wl_host_gone = false   -- sway 把我们的客户端窗拆掉了（QUIT），待回收
 local running = true
 -- 让出显示器但不退出进程：外部 app（播放器/阅读器）要独占 KMS 时，
 -- 桌面 win:suspend() 放掉 DRM master，进程和全部状态保留，主循环继续跑
 -- （自动化口照常应答），回来 view.restore 重新开窗。
 -- 这样不必 systemctl stop desktop —— 停服务会把进程连目录/纹理/字号一起丢掉。
 local yielded = false
+-- 前向声明：wx_alive 定义在文件后半（跟着 wx_hide/wx_show 那段），但「点微信
+-- 图标」那条路（open_item）在前半就要用它判「会话还在不在」—— 以前那里写的是
+-- `not win.ren and vt_read()`，改 wayland 之后桌面在会话里也有窗（是 sway 的
+-- 客户端），`win.ren` 不再能代表「微信在不在屏上」，所以判据换成进程。
+local wx_alive
+-- 前向声明：微信会话的「切 VT 隐藏 / 切回」在下面（要依赖 win 和 yield/restore），
+-- open_current 在它们之前就要能调，所以先占位、定义处用赋值。
+local wx_hide, wx_show, vt_read
 local dirty = true
 local last_clock = ""
 local need_scan = true
@@ -176,7 +185,11 @@ toast = function(msg, sec, color) bar:toast(msg, sec, color); dirty = true end
 
 local last_cols
 
-local function layout()
+-- 前向声明：上面 U 盘拔除那段（看正被拔走的盘 → fs:scan + layout()）比这里先写，
+-- 不声明就是读全局 nil，拔盘那一刻会报 attempt to call global 'layout'。
+local layout
+
+layout = function()
 	if not win.ren then return end
 	g:layout(win.W, win.H)
 	sem.info = { theme = theme.name, cols = g.cols, rows = g.rows }
@@ -205,6 +218,60 @@ local function fetch_remote_qr()
 	return cfg.remote_qr_path
 end
 
+-- ---------- 显示器轮转：桌面也是一个 app（2026-12-12 用户口径） ----------
+-- 「大家地位一样，轮到谁谁独占显示器；但只要有非桌面 app 返回，桌面就接管。」
+-- 落到代码就是两条：
+--   1) 谁在跑谁持 DRM master —— 起 app 时桌面 yield（launcher:run 里已经这么做），
+--      app 进程结束，master 必然被内核收回，桌面 resume 就一定能上屏。这条是保证。
+--   2) app「返回」= 交回显示器，**但不拆会话**：切走 sway 的 VT，内核会对这张卡上
+--      所有 client 强制 dropmaster（/sys/kernel/debug/dri/0/clients 的 master 列
+--      从 y 变 n，sway 与替它握卡的 seatd 一起变 n），等那一列真变 n 才建窗口上屏。
+--      再点图标：拆掉桌面窗口 → 切回那条 VT → seatd 收到 VT 事件转给 libseat →
+--      sway 重新 acquire master，微信画面原样回来（进程一直活着，不重启不重登）。
+-- 历史坑：曾按「seatd 替 sway 握 master、VT 切换通知不到它、chvt 之后 master 仍是 y」
+-- 的观测写了"拿不到就 swaymsg exit"，那条观测是错的（12-12 复核 master 确实变 n，
+-- seatd 装了 SIGUSR1/SIGUSR2 handler 负责把 VT 事件转给合成器），别再照着加 killed 分支。
+local VT_FILE = "/tmp/desktop-wx-vt"
+
+-- 当前前台 VT。open_current 起微信用它记下「会话占哪条 tty」，而 open_current
+-- 定义在文件更前面 —— 这一整段（VT_FILE/vt_active/vt_switch/vt_read/vt_write）
+-- 都必须待在 open_current 之前。放到后面会变成读全局 = nil，一点微信就报
+-- 「attempt to call global 'vt_active'（a nil value）」，微信根本起不来。
+local function vt_active()
+	local f = io.open("/sys/class/tty/tty0/active")
+
+	if not f then return nil end
+	local s = f:read("*a") or ""
+
+	f:close()
+	return tonumber(s:match("tty(%d+)"))
+end
+
+
+local function vt_switch(n)
+	local rc = os.execute(("chvt %d"):format(n))
+
+	return rc == 0 or rc == true
+end
+
+vt_read = function()
+	local f = io.open(VT_FILE)
+
+	if not f then return nil end
+	local n = tonumber((f:read("*a") or ""):match("%d+"))
+
+	f:close()
+	return n
+end
+
+local function vt_write(n)
+	local f = io.open(VT_FILE, "w")
+
+	if not f then return end
+	f:write(tostring(n))
+	f:close()
+end
+
 local function open_current()
 	local item = fs:current()
 
@@ -217,7 +284,29 @@ local function open_current()
 		last_open = { app = "player", file = item.name, path = item.path, ts = os.time() }
 		sem.last_open = last_open
 	end
+	-- 微信会话已经起着、只是被「返回」藏到自己的 VT 上了：点一下就把屏幕切回去，
+	-- 不起新进程（wx-session.sh 的单实例锁会直接 exit 0，屏幕上什么都不会发生）。
+	if item.kind == "wechat" and wx_alive() then
+		local r = wx_show()
+
+		if r.ok then
+			last_open = { app = "wechat", file = item.name, path = item.path, ts = os.time() }
+			sem.last_open = last_open
+			return
+		end
+		toast(tostring(r.error or "切回微信失败"), 3, theme.warn)
+	end
+	-- 起微信之前把「会话将要占的那条 VT」写下来：wx-session 抢的就是当前前台。
+	-- 不写这个，wx_show 只能靠猜哪条 tty 是 sway 的（sway 走 seatd，进程没 tty）。
+	if item.kind == "wechat" then
+		local v = vt_active()
+
+		if v then vt_write(v) end
+	end
 	local res, err = launcher_:open(fs, pv, item)
+	-- 微信会话真的结束了（sway 退了）：把「挂在某条 VT 上」的记录也清掉，
+	-- 否则下次点微信会去切一条已经没有会话的 VT。
+	if item.kind == "wechat" then os.remove(VT_FILE) end
 
 	-- 外部 app 回来了：解除自动化口的 busy（pump 期间只答只读查询）
 	if auto then auto.busy = false end
@@ -525,6 +614,8 @@ local CAPS = {
 		"^nav%.[a-z]+$", "^select%.", "^open%.", "^view%.yield$", "^view%.restore$",
 		-- 一句话收起/放出某格：click "app.hide.音乐"
 		"^app%.hide%.", "^app%.show%.", "^app%.toggle%.",
+		-- 微信会话隐藏/切回（keybd 的「返回」派 wx.hide；桌面自己点「微信」走 wx.show）
+		"^wx%.hide$", "^wx%.show$",
 	},
 	keys = {
 		LEFT = true, RIGHT = true, UP = true, DOWN = true,
@@ -671,8 +762,13 @@ local ACTIONS = {
 -- 之前 suspend/restore 的调用方是 launcher:open（阻塞等外部 app 退出），
 -- 这里给外部一条异步通路：谁要独占屏幕谁来要，桌面自己让，不关进程。
 local function yield_display()
-	if yielded then return { ok = true, yielded = true, already = true } end
-	if not win.ren then return { ok = false, error = "renderer 已交出（外部 app 正在跑）" } end
+	-- 判据只有一条：窗口在不在。以前另记一个 yielded 布尔，两条状态能各说各话
+	-- （launcher 用 screen:suspend() 拆窗口、yielded 却还是 false），
+	-- 结果 restore 回一句「already」什么都不干，桌面永久没窗口。
+	if not win.ren then
+		yielded = true
+		return { ok = true, yielded = true, already = true }
+	end
 	win:suspend()
 	yielded = true
 	logf("让出显示器（进程保留，后台继续跑）")
@@ -680,14 +776,20 @@ local function yield_display()
 end
 
 local function restore_display()
-	if not yielded then return { ok = true, yielded = false, already = true } end
+	if win.ren then
+		yielded = false
+		return { ok = true, yielded = false, already = true }
+	end
 	local ok, err = win:resume()
 
 	if not ok then
-		-- 拿不回来就别装死：状态回成"没让出"，外部按 next 逻辑重试
-		yielded = false
+		-- 窗口其实**没**回来，yielded 必须保持 true。
+		-- 老代码这里写 yielded=false（注释是"别装死"），可窗口是空的：
+		-- 下一次 restore 直接命中 `if not yielded` 分支回 already，
+		-- 于是桌面再也拿不回显示器，只能重启服务（用户报的"必须重起"）。
+		yielded = true
 		logf("收回显示器失败：" .. tostring(err))
-		return { ok = false, yielded = false, error = tostring(err) }
+		return { ok = false, yielded = true, error = tostring(err) }
 	end
 	yielded = false
 	theme.fit(win.H)
@@ -695,6 +797,208 @@ local function restore_display()
 	dirty = true
 	logf(("显示器已收回 %dx%d"):format(win.W, win.H))
 	return { ok = true, yielded = false, w = win.W, h = win.H }
+end
+
+
+-- 当前 DRM master 是谁：读 debugfs 的 master 列，返回 {"sway(3566)", "seatd(412)"}。
+-- 判「sway 到底放没放屏」只能看这个——SDL_Init 成功只说明拿得到 device，
+-- 不说明 scanout 归你（13:29 那次就是 SDL_Init 成功、屏上还是微信）。
+local function dri_master()
+	local f = io.open("/sys/kernel/debug/dri/0/clients")
+
+	if not f then return nil end
+	local out = {}
+
+	for line in f:lines() do
+		local comm, pid, master = line:match("^%s*(%S+)%s+(%d+)%s+%d+%s+(%a)")
+
+		if comm and master == "y" then out[#out + 1] = comm .. "(" .. pid .. ")" end
+	end
+	f:close()
+	return out
+end
+
+local function master_held_by(pat)
+	for _, s in ipairs(dri_master() or {}) do
+		if s:find(pat, 1, true) then return s end
+	end
+	return false
+end
+
+-- 微信会话还在不在。判据是进程，不是 /tmp/desktop-wx-vt（那个文件只有藏成功才写，
+-- 冷启动第一次按返回会被误判成「没会话」）。pattern 里的 [w] 防 pgrep 匹配到自己。
+wx_alive = function()
+	local p = io.popen("pgrep -cf 'sway -c /opt/desktop/[w]echat.conf' 2>/dev/null; pgrep -cx wechat 2>/dev/null")
+
+	if not p then return false end
+	local s = p:read("*a") or ""
+
+	p:close()
+	for v in s:gmatch("%d+") do
+		if tonumber(v) > 0 then return true end
+	end
+	return false
+end
+
+-- ---- sway 的 IPC：会话里所有窗口动作都走它，一个字节都不碰 DRM master ----
+-- 为什么必须 runuser -u box + SWAYSOCK：sway 是 box 起的，IPC socket 在
+-- /run/user/1000 且 sway 自己按 uid 校验；root 直接 swaymsg 只会得到
+-- "Unable to retrieve socket path"（socket 名里带 sway 的 pid，摸错就退）。
+-- socket 每次现找不缓存：会话重启就换名。
+local function sway_sock()
+	local p = io.popen("ls -t /run/user/1000/sway-ipc.*.sock 2>/dev/null | head -n 1")
+
+	if not p then return nil end
+	local s = (p:read("*a") or ""):gsub("%s+$", "")
+
+	p:close()
+	return (s ~= "") and s or nil
+end
+
+local function swaymsg(cmd)
+	local sock = sway_sock()
+
+	if not sock then return false, "找不到 sway IPC socket（会话没在跑）" end
+	local p = io.popen(("runuser -u box -- env XDG_RUNTIME_DIR=/run/user/1000 SWAYSOCK=%s swaymsg %s 2>&1; echo \"[rc=$?]\""):format(sock, cmd))
+
+	if not p then return false, "swaymsg 起不来" end
+	local out = p:read("*a") or ""
+
+	p:close()
+	-- 成功时 swaymsg 打 JSON（数组）；失败打 "Unable to retrieve ..." 且 rc≠0。
+	-- workspace 切换没有 "No matching node" 这种情况，所以只认 rc。
+	if not out:find("[rc=0]", 1, true) then return false, (out:gsub("%s+$", "")) end
+	return true, (out:gsub("%s+$", ""))
+end
+
+-- SDL 的 wayland 驱动靠环境变量找 socket，而桌面是 root 由 systemd 起的，
+-- 进程环境里根本没有 WAYLAND_DISPLAY / XDG_RUNTIME_DIR（那是 box 的会话环境）。
+-- 不设这两条 SDL_VideoInit("wayland") 直接失败。socket 名带序号（wayland-1），
+-- 每次现找不写死 —— 合成器重启序号会变。
+ffi.cdef("int setenv(const char *name, const char *value, int overwrite);")
+
+local function wl_setenv()
+	local p = io.popen("ls -t /run/user/1000/wayland-[0-9] 2>/dev/null | head -n 1")
+	local sock = ""
+
+	if p then
+		sock = (p:read("*a") or ""):gsub("%s+$", "")
+		p:close()
+	end
+	if sock == "" then return false, "找不到 box 的 wayland socket（/run/user/1000/wayland-*）" end
+	ffi.C.setenv("XDG_RUNTIME_DIR", "/run/user/1000", 1)
+	ffi.C.setenv("WAYLAND_DISPLAY", sock:match("[^/]+$"), 1)
+	return true
+end
+
+-- 桌面现在是不是 sway 的客户端。判据用驱动名（KMSDRM / wayland），不用布尔：
+-- 同一进程里两种窗都建过，布尔状态会各说各话（和 yielded 那个坑同源）。
+local function desk_on_wayland()
+	return win.ren ~= nil and (win.driver or ""):lower():find("wayland", 1, true) ~= nil
+end
+
+-- 把桌面变成 sway 客户端并上屏。会话活着才走这条：sway 已经握着 master，
+-- 桌面去抢 KMS 是死路（实测抢得到 master 但 scanout 不跟，屏上还是微信）。
+local function open_wayland_window()
+	if desk_on_wayland() then return true end
+	local eok, eerr = wl_setenv()
+
+	if not eok then return false, eerr end
+	-- 先把焦点切到 desk，再建窗：sway 把新窗口放在**当前 workspace** 上，
+	-- 这样落点由"切到哪"决定，不依赖 app_id hint（实测 SDL 的
+	-- SDL_HINT_APP_ID 在盒上钉不进 xdg_toplevel 的 app_id，criteria 匹配不到，
+	-- 只能绕开它 —— 顺序比 hint 可靠）。
+	if not swaymsg("workspace desk") then return false, "切 workspace desk 失败" end
+	if win.ren then win:suspend() end
+	win.force_driver = "wayland"
+	local ok, err = win:resume()
+
+	if not ok then
+		win.force_driver = nil
+		return false, err
+	end
+	yielded = false
+	-- 新窗尺寸可能和待命时不同，字号/布局按它重算一次
+	if win.H then theme.fit(win.H) end
+	layout()
+	dirty = true
+	logf(("桌面以 sway 客户端上屏：driver=%s %dx%d"):format(tostring(win.driver), win.W or -1, win.H or -1))
+	return true
+end
+
+-- 会话结束：拆掉 sway 客户端窗，驱动回默认（KMSDRM）。
+local function close_wayland_window()
+	if not desk_on_wayland() then return end
+	win:suspend()
+	win.force_driver = nil
+	yielded = true
+end
+
+-- 非桌面 app「返回」= 回桌面，会话一个进程都不杀（2026-12-12 用户口径：
+-- 返回就是隐藏，再点图标立刻回来，不重启不重登）。
+-- 老实现是 chvt 到另一条 VT 逼内核 dropmaster、桌面再抢 KMSDRM —— 实测那条路
+-- 拿得到 master 但 scanout 不跟（屏上仍是微信），已整段换掉。
+-- 现在：sway 一直持 master，桌面当客户端进自己的 desk workspace，
+-- 「返回」= 切 workspace。合成器内部动作，几十毫秒，微信原样留在 workspace 1。
+wx_hide = function()
+	if not wx_alive() then
+		close_wayland_window()
+		local ok, e = restore_display()
+
+		if ok then
+			logf("返回：会话已结束，桌面回 KMS 独占")
+			return { ok = true, kept = false, ended = true }
+		end
+		logf("返回失败：会话已结束但仍拿不到显示器：" .. tostring(e))
+		return { ok = false, error = tostring(e) }
+	end
+	local ok, err = open_wayland_window()
+
+	if not ok then
+		logf("返回失败：桌面没能作为 sway 客户端上屏：" .. tostring(err))
+		return { ok = false, error = tostring(err) }
+	end
+	local sok, sout = swaymsg("workspace desk")
+
+	if not sok then
+		logf("返回失败：切 workspace 失败：" .. tostring(sout))
+		return { ok = false, error = "切 workspace 失败：" .. tostring(sout) }
+	end
+	-- /tmp 那条 VT 记录不再用来切换了，清掉免得旧状态骗人
+	os.remove(VT_FILE)
+	-- launcher:open 此刻正卡在「等 sway 退出」的循环里。会话是被**保留**的，
+	-- 那条循环不会自己结束 —— 不在这里打断，主循环就永远跑不回来：
+	-- wayland 窗建了但一帧都不画（屏上是合成器的空白桌面），
+	-- 遥控器之后的键也全落在这个死循环里。detached = 「别再等我」。
+	if launcher_.pid then
+		launcher_.detached = true
+		launcher_.bg = { pid = launcher_.pid, label = "微信", ts = os.time() }
+	end
+	logf("返回：切到 desk workspace，微信留在 workspace 1（进程没退、没重扫）")
+	return { ok = true, kept = true, wx_ws = "1", desktop_ws = "desk" }
+end
+
+-- 点微信图标 / 遥控「回到微信」：切回 workspace 1，桌面留在 desk 不动。
+-- 不重建、不重启、不重扫码 —— 微信从头到尾没退出过。
+wx_show = function()
+	if not wx_alive() then
+		close_wayland_window()
+		local ok, e = restore_display()
+
+		if ok then
+			logf("切回微信：会话已经不在了，桌面回 KMS 独占")
+			return { ok = true, kept = false, ended = true }
+		end
+		return { ok = false, error = tostring(e) }
+	end
+	local sok, sout = swaymsg("workspace 1")
+
+	if not sok then
+		logf("切回微信失败：" .. tostring(sout))
+		return { ok = false, error = "切 workspace 失败：" .. tostring(sout) }
+	end
+	logf("切回微信：切到 workspace 1（桌面留在 desk，不重建）")
+	return { ok = true, wx_ws = "1" }
 end
 
 local function action_map()
@@ -727,6 +1031,9 @@ local function action_map()
 		-- 让出 / 收回显示器：进程不退出，后台继续跑
 		["view.yield"] = function() return yield_display() end,
 		["view.restore"] = function() return restore_display() end,
+		-- 微信会话：藏到自己的 VT / 切回来（进程不退、不重扫码）
+		["wx.hide"] = function() return wx_hide() end,
+		["wx.show"] = function() return wx_show() end,
 	}
 end
 
@@ -789,7 +1096,9 @@ auto = automation.start(cfg.sock, {
 		-- 重启确认框：开着时 sel=1(确定)/2(取消)，关着是 false
 		st.confirm = pdlg.open and pdlg.sel or false
 		st.window = { w = win.W, h = win.H, driver = win.driver }
-		st.yielded = yielded
+		-- （会话退出的回收已挪到主循环，见 wl_host_gone 那段：不能再指望
+		--  有人来问 state 才恢复，屏上会一直停在最后一帧。）
+	st.yielded = yielded
 		st.cols, st.rows = g.cols, g.rows
 		st.visible = g.rows * g.cols
 		st.roots = {}
@@ -837,6 +1146,9 @@ auto = automation.start(cfg.sock, {
 		if how == "click" and (id == "view.yield" or id == "view.restore") then
 			return (id == "view.yield") and yield_display() or restore_display()
 		end
+		-- 微信会话里按「返回」：keybd 不直通 sway（那会把微信退掉），改成
+		-- 让桌面把屏幕要回来 —— 会话留在自己的 VT 上原地待命。
+		if how == "click" and id == "wx.hide" then return wx_hide() end
 		local back = (how == "click") and CLICK_BACK[id] or false
 
 		if how ~= "click" then back = KEY_BACK[id] or false end
@@ -915,19 +1227,40 @@ end
 -- ---------- 主循环 ----------
 
 local function boot()
+	-- 会话（sway）活着时**连 KMS 都别试**：SDL_VideoInit("kmsdrm") 在 card0
+	-- 已被别人持有时不是返回 false，而是卡在 DRM_IOCTL 里不回来（实测进程
+	-- 存活 9s、automation socket 压根没建，主循环一行都没跑）。所以判据放在
+	-- 开窗之前：会话在 → 直接待命，一个 ioctl 都不发。
+	if wx_alive() then
+		yielded = true
+		logf("启动：微信会话在跑（sway 持 card0），桌面无窗待命，不碰 KMS")
+	else
 	local ok, err = win:open()
 
 	if not ok then
-		io.stderr:write("窗口起不来：" .. tostring(err) .. "\n")
-		os.exit(1)
+		-- 微信会话（sway）已经持着 card0 时，桌面根本抢不到 KMS master。
+		-- 这时候**不许退出**：一退就进 Restart=always 死循环（每 5 秒撞一次），
+		-- 而「返回」恰恰要靠这个进程的自动化口来接 —— 没进程 = 遥控全哑，
+		-- 按返回只能落到 sway 手里，微信被当成"退出"（用户报的那个现象）。
+		-- 改成"无窗待命"：进程活着、目录/纹理/字号状态都在、自动化口照常答；
+		-- 「返回」时以 sway 客户端身份上屏（open_wayland_window），
+		-- 会话结束后由状态检查自动收回 KMS 独占。
+		if wx_alive() then
+			yielded = true
+			logf("启动：检测到微信会话（sway 持 card0），桌面无窗待命：" .. tostring(err))
+		else
+			io.stderr:write("窗口起不来：" .. tostring(err) .. "\n")
+			os.exit(1)
+		end
+	end
 	end
 	-- 随机配色要真随机：LuaJIT 不喂种子，每次开机都是同一条序列
 	math.randomseed(os.time() * 1000 + math.floor(os.clock() * 1e6) % 1000)
 	-- 字号按屏幕高度自适应（1080p 上 22px 的名字在沙发上太细）
-	theme.fit(win.H)
+	if win.H then theme.fit(win.H) end	-- 待命启动时没窗，回来上屏再算
 	layout()
 	rescan()
-	logf(("启动 dir=%s %dx%d driver=%s 字号x%.2f"):format(fs.dir, win.W, win.H,
+	logf(("启动 dir=%s %dx%d driver=%s 字号x%.2f"):format(fs.dir, win.W or -1, win.H or -1,
 		tostring(win.driver), theme.font_scale or 1))
 end
 
@@ -981,7 +1314,11 @@ while running do
 		local ty = ev.type
 
 		if ty == sdl.QUIT then
-			running = false
+			-- sway 走了（微信退出 → wx-session.sh 收尾 → sway 退出）时，桌面这扇
+			-- sway 客户端窗会被 SDL 报成 QUIT。这里**不能退进程**：systemd 会立刻
+			-- 重启它，新版在 KMS 上抢卡、跟还在收尾的 sway 撞车，屏上留白/黑。
+			-- 打记号交给主循环回收成 KMS 独占（wl_host_gone）。
+			if desk_on_wayland() then wl_host_gone = true else running = false end
 		elseif ty == sdl.KEYDOWN then
 			local name = KEYSYM[tonumber(ev.key.sym)]
 
@@ -1034,6 +1371,22 @@ while running do
 		dirty = true
 	end
 
+	-- 会话退了（微信退出登录 / 崩了 → wx-session.sh 收尾 → sway 退出）：
+	-- 桌面这扇窗是 sway 的客户端，宿主没了它就是死窗，屏上停在最后一帧、
+	-- 遥控全哑，而 SDL 还会发一个 QUIT 想把我们送走。两条路都收在这里：
+	-- 拆窗 → 回 KMS 独占。拿不到就下一轮再试。
+	-- `not win.ren` 那一支是「待命启动」的收尾：桌面是按「会话在跑」起的
+	-- （boot 里直接 yielded=true，一个 ioctl 都没发），会话后来退了却没有任何
+	-- 窗口事件来叫我们 —— 只认 wl_host_gone / desk_on_wayland 的话，这条路上
+	-- 没人 restore，屏永久停在 fbcon 的控制台文本上（2026-12-12 实测）。
+	if wl_host_gone or ((desk_on_wayland() or not win.ren) and not wx_alive()) then
+		wl_host_gone = false
+		pcall(close_wayland_window)
+		local ok = restore_display()
+
+		dirty = true
+		logf("会话已退出：桌面回 KMS 独占" .. (ok and "（成功）" or "（失败，下一轮重试）"))
+	end
 	-- 顶栏时间是秒级的：每秒变一次 → 每秒重画一帧，别每帧都 set dirty
 	local now = os.date("%H:%M:%S")
 

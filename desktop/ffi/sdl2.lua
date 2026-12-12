@@ -58,6 +58,7 @@ typedef union SDL_Event {
 
 int SDL_Init(uint32_t flags);
 int SDL_InitSubSystem(uint32_t flags);
+int SDL_VideoInit(const char *driver_name);
 void SDL_QuitSubSystem(uint32_t flags);
 void SDL_Quit(void);
 const char *SDL_GetError(void);
@@ -198,6 +199,15 @@ end
 
 function M.init_video()
 	return lib.SDL_InitSubSystem(M.INIT_VIDEO) == 0
+end
+
+-- 指定驱动起视频子系统（"wayland" 当别人家的客户端 / "kmsdrm" 自己抢 master）。
+-- 走 SDL_VideoInit(name) 的传参而不是设 SDL_VIDEODRIVER 环境变量：同一进程里
+-- 两条路都要能来回切（微信会话里当 wayland 客户端、会话结束回 KMS 独占），
+-- 环境变量只能定一次，传参每次都是确定的（2026-12-12 加，配合 ui/window.lua
+-- 的 force_driver）。
+function M.init_driver(name)
+	return lib.SDL_VideoInit(name) == 0
 end
 
 function M.quit_video()
