@@ -345,9 +345,9 @@ local function open_current()
 	-- /opt/atlas/login.lua:76 就是这两个键）。没设置就**连进程都别起**：
 	-- 它的登录是 pty 驱动的全屏 TUI，凭据缺了只会 exec 失败/卡在登录页，
 	-- 屏上先黑一下再回来，看着像"点了没反应"。
-	-- 所以这里**弹二维码**而不是干瘪地报一行错：手机扫码打开 8080 设置页，
-	-- 在「小白云」tab 里填完保存。桌面这边 atlas_creds() 是现读 .env 的，
-	-- 存完不用重启桌面，再点一次小白云就能起。
+	-- 所以这里**弹二维码**而不是干瘪地报一行错：手机扫码先注册小白云账号，
+	-- 再到 8080 设置页的「小白云」tab 里填账号密码保存。桌面这边 atlas_creds()
+	-- 是现读 .env 的，存完不用重启桌面，再点一次小白云就能起。
 	-- 二维码用 assets/icons/qr.png（run.sh 每次启动按当前 IP 重出，DHCP 换段
 	-- 也不会指到废地址），内容就是 http://<本机IP>:8080/。
 	if item.kind == "atlas" and not cfg.atlas_ready() then
@@ -362,11 +362,11 @@ local function open_current()
 		if src then
 			qr_on, qr_tex, qr_src = true, nil, src
 			dirty = true
-			toast(("小白云没设置%s：扫码打开设置页填（设置 → 小白云）"):format(table.concat(miss, "和")),
-				5, theme.warn)
+			toast(("小白云没设置%s：扫码开设置页填（账号在小白云 App 里注册）")
+				:format(table.concat(miss, "和")), 6, theme.warn)
 		else
-			toast(("小白云没设置%s，无法启动（设置页 → 小白云）"):format(table.concat(miss, "和")),
-				4, theme.warn)
+			toast(("小白云没设置%s：去设置页填（账号在小白云 App 里注册）")
+				:format(table.concat(miss, "和")), 5, theme.warn)
 		end
 		logf("atlas 未启动：.env 缺 ATLAS_USER/ATLAS_PASS（弹二维码指设置页）")
 		if auto then auto.busy = false end
