@@ -276,6 +276,11 @@ local function propfind(n, remote, depth)
 	}, wf, nil)
 
 	if not http then return nil, err end
+	if http == 401 or http == 403 then
+		-- 凭据不对（极空间对错密码回 401，个别版本回 403）。别把裸 HTTP 码
+		-- 甩到桌面上：用户看不懂，也不知道该去哪改 —— 直接指名设置页那个 tab。
+		return nil, "帐号密码错误，请在设置页面修改"
+	end
 	if http ~= 207 and http ~= 200 then
 		return nil, ("HTTP %d %s"):format(http, url)
 	end

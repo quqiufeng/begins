@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0f1115">
-<title>lite 初始化 · @@HOST@@</title>
+<title>设置 · @@HOST@@</title>
 <style>
   :root{
     --bg:#0d1014; --card:rgba(24,28,35,.86); --line:rgba(255,255,255,.09);
@@ -29,11 +29,11 @@
   }
   .card{
     width:100%; max-width:560px; background:var(--card); border:1px solid var(--line);
-    border-radius:var(--radius); padding:34px 32px 28px;
+    border-radius:var(--radius); padding:30px 32px 26px;
     box-shadow:0 24px 70px rgba(0,0,0,.55), inset 0 1px 0 rgba(255,255,255,.05);
     backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px);
   }
-  .brand{display:flex; align-items:center; gap:12px; margin-bottom:22px}
+  .brand{display:flex; align-items:center; gap:12px; margin-bottom:20px}
   .logo{
     width:42px;height:42px;border-radius:13px;display:grid;place-items:center;
     background:linear-gradient(140deg,var(--accent),var(--accent2));
@@ -47,6 +47,18 @@
   }
   .badge.on{color:#8ff0bb; border-color:rgba(47,191,113,.5); background:rgba(47,191,113,.12)}
   .badge.off{color:#ffb4b4; border-color:rgba(255,93,93,.42); background:rgba(255,93,93,.10)}
+
+  /* Tab 切换：一条下划线的分段控件，手机上也好点 */
+  .tabs{display:flex; gap:6px; margin:4px 0 4px; padding:5px; border-radius:13px;
+    background:rgba(9,12,17,.6); border:1px solid var(--line)}
+  .tabs button{
+    flex:1; padding:10px 8px; border:0; border-radius:9px; cursor:pointer;
+    font:600 14px/1 inherit; color:var(--dim); background:transparent; transition:.15s;
+  }
+  .tabs button:hover{color:var(--txt)}
+  .tabs button.on{color:#fff; background:linear-gradient(140deg,var(--accent),var(--accent2));
+    box-shadow:0 6px 16px rgba(79,140,255,.30)}
+
   label{display:block; font-size:13px; color:var(--dim); margin:18px 0 8px}
   label .hint{float:right; color:#6f7c90; font-size:12px}
   .tip{margin-top:8px; font-size:12px; line-height:1.5; color:#6f7c90}
@@ -58,6 +70,7 @@
     font:inherit; font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:14px;
     transition:border-color .15s, box-shadow .15s;
   }
+  input.plain{padding-right:14px}
   select{font-family:inherit; padding-right:14px; appearance:none;
     background-image:linear-gradient(45deg,transparent 50%,var(--dim) 50%),linear-gradient(135deg,var(--dim) 50%,transparent 50%);
     background-position:calc(100% - 19px) 51%,calc(100% - 14px) 51%;
@@ -69,7 +82,7 @@
     background:transparent; color:var(--dim); cursor:pointer; font-size:15px; line-height:1;
   }
   .eye:hover{background:rgba(255,255,255,.07); color:var(--txt)}
-  .row{display:flex; gap:10px; margin-top:24px}
+  .row{display:flex; gap:10px; margin-top:22px}
   button.primary{
     flex:1; padding:14px 18px; border:0; border-radius:12px; cursor:pointer;
     font:600 15px/1 inherit; color:#fff;
@@ -89,7 +102,7 @@
   .msg.ok{color:#a8f0c6; background:rgba(47,191,113,.12); border:1px solid rgba(47,191,113,.4)}
   .msg.err{color:#ffc0c0; background:rgba(255,93,93,.10); border:1px solid rgba(255,93,93,.36)}
   .msg.busy{color:#c3d4ff; background:rgba(79,140,255,.10); border:1px solid rgba(79,140,255,.34)}
-  ol.steps{margin:24px 0 0; padding-left:18px; color:var(--dim); font-size:13px}
+  ol.steps{margin:20px 0 0; padding-left:18px; color:var(--dim); font-size:13px}
   ol.steps li{margin:7px 0}
   code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:12.5px; color:#cbd6e8;
     background:rgba(255,255,255,.06); padding:2px 6px; border-radius:6px}
@@ -97,7 +110,7 @@
     display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap}
   @media (max-width:480px){
     body{padding:14px 12px}
-    .card{padding:24px 18px 20px; border-radius:16px}
+    .card{padding:22px 18px 18px; border-radius:16px}
     h1{font-size:18px} .logo{width:36px;height:36px;border-radius:11px;font-size:16px}
     .badge{display:none} .row{flex-direction:column}
     /* 手机上 hint 别跟标题抢一行，掉到标签下面去；16px 免得 iOS 聚焦时自动放大 */
@@ -111,43 +124,128 @@
   <div class="brand">
     <div class="logo">l</div>
     <div>
-      <h1>lite 初始化</h1>
-      <div class="sub">填写 DeepSeek API Key，发给 <b>@@HOST@@</b></div>
+      <h1>设置</h1>
+      <div class="sub">盒子所有配置都在这里 · <b>@@HOST@@</b></div>
     </div>
     <div class="badge @@BADGE_CLASS@@" id="badge">@@BADGE@@</div>
   </div>
 
-  <form id="form" autocomplete="off">
-    <label for="key">DeepSeek API Key
-      <span class="hint">在 platform.deepseek.com → API keys 创建</span>
-    </label>
-    <div class="field">
-      <input id="key" name="key" type="password" inputmode="text" spellcheck="false"
-             placeholder="粘贴 sk- 开头的 Key" autofocus>
-      <button class="eye" type="button" id="eye" title="显示/隐藏" aria-label="显示或隐藏">👁</button>
-    </div>
-    <div class="tip" id="tip" style="display:none">已保存的 Key 不会回显；要换就直接填新的，提交后覆盖旧的。</div>
+  <div class="tabs" id="tabs">
+    <button type="button" class="on" data-tab="model">模型</button>
+    <button type="button" data-tab="nas">NAS</button>
+    <button type="button" data-tab="atlas">小白云</button>
+  </div>
 
-    <label for="model">模型
-      <span class="hint" id="model-hint">粘贴 Key 后自动列出可用模型</span>
-    </label>
-    <input id="model" name="model" type="text" list="model-list" spellcheck="false"
-           autocomplete="off" placeholder="deepseek-flash" value="@@MODEL@@">
-    <datalist id="model-list"></datalist>
+  <!-- ---------------- 模型 ---------------- -->
+  <section id="tab-model">
+    <form id="form" autocomplete="off">
+      <label for="key">DeepSeek API Key
+        <span class="hint">在 platform.deepseek.com → API keys 创建</span>
+      </label>
+      <div class="field">
+        <input id="key" name="key" type="password" inputmode="text" spellcheck="false"
+               placeholder="粘贴 sk- 开头的 Key" autofocus>
+        <button class="eye" type="button" id="eye" title="显示/隐藏" aria-label="显示或隐藏">👁</button>
+      </div>
+      <div class="tip" id="tip" style="display:none">已保存的 Key 不会回显；要换就直接填新的，提交后覆盖旧的。</div>
 
-    <div class="row">
-      <button class="primary" type="submit" id="save">测试并保存</button>
-      <button class="ghost" type="button" id="paste">粘贴</button>
-    </div>
-  </form>
+      <label for="model">模型
+        <span class="hint" id="model-hint">粘贴 Key 后自动列出可用模型</span>
+      </label>
+      <input id="model" name="model" type="text" list="model-list" spellcheck="false" class="plain"
+             autocomplete="off" placeholder="deepseek-flash" value="@@MODEL@@">
+      <datalist id="model-list"></datalist>
 
-  <div class="msg" id="msg"></div>
+      <div class="row">
+        <button class="primary" type="submit" id="save">测试并保存</button>
+        <button class="ghost" type="button" id="paste">粘贴</button>
+      </div>
+    </form>
 
-  <ol class="steps">
-    <li>保存后 Key 写入 <code>~/.config/lite/.env</code>（权限 0600），不会回显给你。</li>
-    <li>盒子上的 lite 会自动读到它，无需重启系统服务。</li>
-    <li>想换 Key 直接回到本页重填，旧的会被覆盖。</li>
-  </ol>
+    <div class="msg" id="msg"></div>
+
+    <ol class="steps">
+      <li>保存后 Key 写入盒子的 <code>.env</code>（权限 0600），不会回显给你。</li>
+      <li>盒子上的 lite 会自动读到它，无需重启系统服务。</li>
+      <li>想换 Key 直接回到本页重填，旧的会被覆盖。</li>
+    </ol>
+  </section>
+
+  <!-- ---------------- NAS ---------------- -->
+  <section id="tab-nas" hidden>
+    <form id="nas-form" autocomplete="off">
+      <label for="nas-url">WebDAV 地址
+        <span class="hint">形如 http://192.168.1.53:5005</span>
+      </label>
+      <input id="nas-url" name="url" type="text" inputmode="url" spellcheck="false" class="plain"
+             autocomplete="off" placeholder="http://192.168.1.53:5005">
+
+      <label for="nas-user">手机号
+        <span class="hint">NAS 的登录账号就是手机号</span>
+      </label>
+      <input id="nas-user" name="user" type="text" inputmode="tel" spellcheck="false" class="plain"
+             autocomplete="off" placeholder="11 位手机号，如 18072858035">
+
+      <label for="nas-pass">密码
+        <span class="hint" id="nas-pass-hint">保存后不回显</span>
+      </label>
+      <div class="field">
+        <input id="nas-pass" name="pass" type="password" spellcheck="false"
+               autocomplete="off" placeholder="WebDAV 密码">
+        <button class="eye" type="button" id="nas-eye" title="显示/隐藏" aria-label="显示或隐藏">👁</button>
+      </div>
+
+      <label for="nas-base">根目录
+        <span class="hint">网页/文件里看到的那个顶层目录</span>
+      </label>
+      <input id="nas-base" name="base" type="text" spellcheck="false" class="plain"
+             autocomplete="off" placeholder="/sata11-18072858035">
+
+      <div class="row">
+        <button class="primary" type="submit" id="nas-save">测试并保存</button>
+      </div>
+    </form>
+
+    <div class="msg" id="nas-msg"></div>
+
+    <ol class="steps">
+      <li>保存前会先按你填的账号密码连一次 NAS；对不上就直接告诉你「帐号密码错误」。</li>
+      <li>保存到盒子的 <code>.env</code>，桌面 NAS 应用、音乐、播放器都立刻读新的。</li>
+      <li>桌面上打开 NAS 报「帐号密码错误，请在设置页面修改」，就是回来这一页改。</li>
+    </ol>
+  </section>
+
+  <!-- ---------------- 小白云（atlas / digilink） ---------------- -->
+  <section id="tab-atlas" hidden>
+    <form id="atlas-form" autocomplete="off">
+      <label for="atlas-user">邮箱地址
+        <span class="hint">小白云的登录账号是邮箱</span>
+      </label>
+      <input id="atlas-user" name="user" type="text" inputmode="email" spellcheck="false" class="plain"
+             autocomplete="off" placeholder="272097579@qq.com">
+
+      <label for="atlas-pass">密码
+        <span class="hint" id="atlas-pass-hint">保存后不回显</span>
+      </label>
+      <div class="field">
+        <input id="atlas-pass" name="pass" type="password" spellcheck="false"
+               autocomplete="off" placeholder="小白云密码">
+        <button class="eye" type="button" id="atlas-eye" title="显示/隐藏" aria-label="显示或隐藏">👁</button>
+      </div>
+
+      <div class="row">
+        <button class="primary" type="submit" id="atlas-save">保存</button>
+      </div>
+    </form>
+
+    <div class="msg" id="atlas-msg"></div>
+
+    <ol class="steps">
+      <li>保存到盒子的 <code>.env</code>（<code>ATLAS_USER</code> / <code>ATLAS_PASS</code>）。</li>
+      <li>这里只写入，不在线验密码：小白云登录要跑一遍几十秒的全屏 TUI，塞进网页会卡住。</li>
+      <li>密码改完回桌面点「小白云」，能进就是对的；报密码错就回来再改。</li>
+    </ol>
+  </section>
 
   <footer>
     <span>lite setup · v@@VERSION@@</span>
@@ -156,11 +254,27 @@
 </main>
 <script>
 (function(){
+  /* ---------------- tab 切换 ---------------- */
+  var tabs = document.getElementById('tabs');
+  var panes = { model: document.getElementById('tab-model'), nas: document.getElementById('tab-nas'),
+                atlas: document.getElementById('tab-atlas') };
+  tabs.addEventListener('click', function(ev){
+    var b = ev.target.closest('button[data-tab]');
+    if (!b) return;
+    var name = b.getAttribute('data-tab');
+    Array.prototype.forEach.call(tabs.querySelectorAll('button'), function(x){
+      x.classList.toggle('on', x === b);
+    });
+    for (var k in panes) panes[k].hidden = (k !== name);
+  });
+
+  var badge = document.getElementById('badge');
+
+  /* ---------------- 模型 ---------------- */
   var form = document.getElementById('form');
   var input = document.getElementById('key');
   var save = document.getElementById('save');
   var msg = document.getElementById('msg');
-  var badge = document.getElementById('badge');
   var eye = document.getElementById('eye');
   var paste = document.getElementById('paste');
   var modelEl = document.getElementById('model');
@@ -213,10 +327,13 @@
   });
   input.addEventListener('blur', function(){ fetchModels(false); });
 
-  function show(kind, text){
-    msg.className = 'msg show ' + kind;
-    msg.textContent = text;
+  function mkShow(el){
+    return function(kind, text){
+      el.className = 'msg show ' + kind;
+      el.textContent = text;
+    };
   }
+  var show = mkShow(msg);
   function hide(){ msg.className = 'msg'; msg.textContent = ''; }
 
   eye.addEventListener('click', function(){
@@ -242,7 +359,7 @@
     fetch('/api/key', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({key: key, model: document.getElementById('model').value})
+      body: JSON.stringify({key: key, model: modelEl.value})
     }).then(function(r){ return r.text().then(function(t){
         try { return {status: r.status, body: JSON.parse(t)}; }
         catch(e){ return {status: r.status, body: {ok:false, error:{message: t.slice(0,200)}}}; }
@@ -252,7 +369,7 @@
         if (res.status === 200 && b.ok) {
           var extra = '';
           if (b.balance) extra = '余额 ' + b.balance + ' ' + (b.currency || '');
-          show('ok', '✅ 已保存到 ' + (b.path || '~/.config/lite/.env') + (extra ? '（' + extra + '）' : '') + '\n现在可以在盒子上跑 lite 了。');
+          show('ok', '✅ 已保存到 ' + (b.path || '.env') + (extra ? '（' + extra + '）' : '') + '\n现在可以在盒子上跑 lite 了。');
           badge.className = 'badge on';
           badge.textContent = '已配置';
           input.value = '';
@@ -279,6 +396,137 @@
       document.getElementById('tip').style.display = 'block';
     }
   }).catch(function(){});
+
+  /* ---------------- NAS ---------------- */
+  var nasForm = document.getElementById('nas-form');
+  var nasMsg = document.getElementById('nas-msg');
+  var nasSave = document.getElementById('nas-save');
+  var nasUrl = document.getElementById('nas-url');
+  var nasUser = document.getElementById('nas-user');
+  var nasPass = document.getElementById('nas-pass');
+  var nasBase = document.getElementById('nas-base');
+  var nasEye = document.getElementById('nas-eye');
+  var nasPassHint = document.getElementById('nas-pass-hint');
+  var nasShow = mkShow(nasMsg);
+
+  nasEye.addEventListener('click', function(){
+    nasPass.type = nasPass.type === 'password' ? 'text' : 'password';
+    nasPass.focus();
+  });
+
+  /* 把已有的 NAS 配置回填（密码不回显，只标一下"已保存"） */
+  function loadNas(){
+    fetch('/api/nas').then(function(r){ return r.json(); }).then(function(s){
+      if (!s || !s.ok) return;
+      if (s.url) nasUrl.value = s.url;
+      if (s.user) nasUser.value = s.user;
+      if (s.base) nasBase.value = s.base;
+      if (s.pass_set) {
+        nasPass.placeholder = '已保存（留空不改）';
+        nasPassHint.textContent = '已保存，留空则不改';
+      }
+    }).catch(function(){});
+  }
+  loadNas();
+
+  nasForm.addEventListener('submit', function(ev){
+    ev.preventDefault();
+    var url = (nasUrl.value || '').trim();
+    if (!url) { nasShow('err', '请先填写 WebDAV 地址。'); nasUrl.focus(); return; }
+    var body = {
+      url: url,
+      user: (nasUser.value || '').trim(),
+      pass: nasPass.value || '',
+      base: (nasBase.value || '').trim()
+    };
+    nasSave.disabled = true;
+    nasSave.textContent = '连接中…';
+    nasShow('busy', '正在用这组账号密码连一次 NAS…');
+    fetch('/api/nas', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body)
+    }).then(function(r){ return r.text().then(function(t){
+        try { return {status: r.status, body: JSON.parse(t)}; }
+        catch(e){ return {status: r.status, body: {ok:false, error:{message: t.slice(0,200)}}}; }
+      }); })
+      .then(function(res){
+        var b = res.body || {};
+        if (res.status === 200 && b.ok) {
+          nasShow('ok', '✅ NAS 连接成功，已保存。\n回桌面打开 NAS 即可。');
+          nasPass.value = '';
+          nasPass.placeholder = '已保存（留空不改）';
+          nasPassHint.textContent = '已保存，留空则不改';
+        } else {
+          var m = (b.error && b.error.message) || ('保存失败（HTTP ' + res.status + '）');
+          nasShow('err', '❌ ' + m);
+        }
+      })
+      .catch(function(e){ nasShow('err', '❌ 请求失败：' + e); })
+      .then(function(){
+        nasSave.disabled = false;
+        nasSave.textContent = '测试并保存';
+      });
+  });
+  /* ---------------- 小白云（邮箱 + 密码） ---------------- */
+  var atForm = document.getElementById('atlas-form');
+  var atMsg = document.getElementById('atlas-msg');
+  var atSave = document.getElementById('atlas-save');
+  var atUser = document.getElementById('atlas-user');
+  var atPass = document.getElementById('atlas-pass');
+  var atEye = document.getElementById('atlas-eye');
+  var atPassHint = document.getElementById('atlas-pass-hint');
+  var atShow = mkShow(atMsg);
+
+  atEye.addEventListener('click', function(){
+    atPass.type = atPass.type === 'password' ? 'text' : 'password';
+    atPass.focus();
+  });
+
+  fetch('/api/atlas').then(function(r){ return r.json(); }).then(function(s){
+    if (!s || !s.ok) return;
+    if (s.user) atUser.value = s.user;
+    if (s.pass_set) {
+      atPass.placeholder = '已保存（留空不改）';
+      atPassHint.textContent = '已保存，留空则不改';
+    }
+  }).catch(function(){});
+
+  atForm.addEventListener('submit', function(ev){
+    ev.preventDefault();
+    var user = (atUser.value || '').trim();
+    var pass = atPass.value || '';
+    if (!user) { atShow('err', '请先填写邮箱地址。'); atUser.focus(); return; }
+    if (user.indexOf('@') < 0) { atShow('err', '邮箱地址要带 @，例如 272097579@qq.com'); atUser.focus(); return; }
+    if (!pass && !atPass.placeholder) { atShow('err', '请填写密码。'); atPass.focus(); return; }
+    atSave.disabled = true;
+    atSave.textContent = '保存中…';
+    fetch('/api/atlas', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({user: user, pass: pass})
+    }).then(function(r){ return r.text().then(function(t){
+        try { return {status: r.status, body: JSON.parse(t)}; }
+        catch(e){ return {status: r.status, body: {ok:false, error:{message: t.slice(0,200)}}}; }
+      }); })
+      .then(function(res){
+        var b = res.body || {};
+        if (res.status === 200 && b.ok) {
+          atShow('ok', '✅ 已保存到 ' + (b.path || '.env') + '\n回桌面打开「小白云」验证一下。');
+          atPass.value = '';
+          atPass.placeholder = '已保存（留空不改）';
+          atPassHint.textContent = '已保存，留空则不改';
+        } else {
+          var m = (b.error && b.error.message) || ('保存失败（HTTP ' + res.status + '）');
+          atShow('err', '❌ ' + m);
+        }
+      })
+      .catch(function(e){ atShow('err', '❌ 请求失败：' + e); })
+      .then(function(){
+        atSave.disabled = false;
+        atSave.textContent = '保存';
+      });
+  });
 })();
 </script>
 </body>
