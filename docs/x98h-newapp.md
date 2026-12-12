@@ -17,9 +17,15 @@
 | 游戏（直出 + 帧循环） | tetris、game | **要**，独占主平面 | 同上 + `M.inproc`/`M.repeatable` + 无头自检 |
 | 常驻后台服务 | keybd、display-adapt、usb-audio-guard | 不要 | systemd unit（+ 可选 socket） |
 | 纯 HTTP 后端 | 只暴露别人的 socket | 不要 | `bridge.lua` 加一行 `def()` |
+| wayland 客户端（会话内） | 桌面、微信 | 不要（sway 持 master） | 同上，但 `SDL_VIDEODRIVER=wayland`；见 §11 |
 
 **铁律提醒**：只有一条主平面。直出 app 起来前桌面必须先 `app.yield`（`launcher.lua:run()` 已经做了），
-自己退出时放掉 DRM，桌面 `Restart=always` 会回来。别让 app 自己去抢 DRM master。
+自己退出时放掉 DRM。别让 app 自己去抢 DRM master。
+
+**两条路不要混**：没会话时桌面是 KMS 直投（`window.driver=KMSDRM`，`real_mode=true`）；微信会话一起来，
+sway 持 master，桌面降级成 sway 的 wayland 客户端（`driver=wayland`，`run.sh` 自动切驱动、摘 `kmsflip.so`）。
+**你的新 app 走哪条，看它被谁拉起**——被桌面 `cmd` 拉起、又想让「返回」只隐藏不杀，就参考 §11 的微信写法；
+一次性直出 app 保持 KMS 直投、返回即退出。
 
 ### 1 第一层：keybd（遥控键 → 动作）
 
@@ -113,7 +119,11 @@ appreg.register({
 
 - **字段整份流到条目上**（`core/fs.lua:app_items` 不再逐字段白名单）。以前加 `bg`/`keep_kbd`
   忘了在 fs 里搬一行就静默失效，现在新字段零改动生效。
-- 只切目录、不起进程的入口用 `goto = <路径>`（`本机`/`NAS` 就是），不要给 `cmd`；排最后用 `last = true`。
+- 只切目录、不起进程的入口用 `goto = <路径>`（`本机`/`NAS` 就是），不要给 `cmd`。
+- **首页顺序只认 `order`**（`(order, seq)` 排序，小的在前）：lite 10 / 音乐 20 / 微信 30 / 设置 40 / 浏览器 50 /
+  本机 60 / NAS 70 / 游戏 80 / 俄罗斯方块 90 / hello 100 / 小白云 110 / 阅读器 120 / 遥控 130。
+  `last = true` 是**钉到整行最右**，只给「遥控」（二维码）用；想让「设置」排第 4 就得去掉它的 `last`。
+  一屏放不下时末位自动让给「更多」（`goto=apps:` 伪格子，`fs.lua`）。
 - **图标**：`icon` 可以是 `assets/icons/<键>.png` 的**键名**（`"game"`），也可以是**绝对路径**
   （`/opt/photo/icon.png`，`ui/icons.lua:path()` 认 `/` 和 `.png`）。都不给就退到 `kind` 同名键，
   再没有就是文字徽章。新造 `kind` 才需要补图。
@@ -139,8 +149,9 @@ python3 desktopq.py toggle hide 音乐          # 语法是 toggle <hide|show|to
 curl -s -X POST localhost:8080/api/desktop -d '{"cmd":"click","id":"app.hide.音乐"}'
 ```
 
-自动化口的名字：call `app.apps` / `app.hide` / `app.show` / `app.toggle`（参数 `{"name":"音乐"}`），
-click `app.hide.<名字>`。名字没注册过会**明确报错**，不会静默成功。
+自动化口：click `app.hide.<名字>` 可用；但 call `app.apps/hide/show/toggle` **caps 没放行**
+（返 `capability denied`）——**要清单就 `POST {"cmd":"list"}`，要隐藏就改 `apps.hidden` 文件再 restart**。
+名字没注册过会**明确报错**，不会静默成功。
 （`main.lua:342` 用 `APPS_VERB` 白名单匹配动词——别写成 `id:match("^app%.(hide|show)%.(.+)$")`，
 Lua pattern 没有 `|` 交替，那条永远不匹配。）
 
@@ -198,6 +209,8 @@ desktop/sample/photo.sh     /opt/photo/photo.sh    755
 desktop/assets/icons/photo.png  /opt/desktop/assets/icons/photo.png  644
 ```
 
+文档也在 MANIFEST 里：`docs/x98h-AGENTS.md` → `/root/AGENTS.md`（**上限 20000 字节，超了静默切尾**，
+`wc -c` 必查）、`docs/x98h-newapp.md` → `/root/AGENTS-newapp.md`（这份只按需 `read`，没上限）。
 改 `MANIFEST` 后 `tools/deploy-opt.sh --check` 应 0 变更（仓库是唯一源头，盒上版本已回收）。
 新增 unit 记得：`daemon-reload` + `enable`，`resident-heal.sh desktop keybd` 里有兜底列表的也要加。
 
@@ -598,3 +611,29 @@ atlas-connect.lua (pty)  ──写──▶  /root/.atlas-cli/atlas-state  ─�
 - 调试**TUI 状态机**：`luajit connect.lua --trace`，看字符流。
 
 两个 socket 名字像，别混：`desktop-automation.sock` 是桌面的，`atlas-automation.sock` 是 app 的。
+
+### 11 常驻三件套与「返回=隐藏」（微信 / 桌面 / lite）
+
+**只有这三个常驻**，其它 app 返回=退出并释放显示器。目标写法：桌面也是 sway 的一个 wayland 客户端，
+「返回」只切 workspace（客户端自然 dropmaster），要它回来就切回去——**不杀会话、不掉登录态**。
+
+| 件 | 起法 | 返回时 |
+|---|---|---|
+| 桌面 | `desktop.service` 常驻；会话活着时 `run.sh` 走 `SDL_VIDEODRIVER=wayland` + `XDG_RUNTIME_DIR=/run/user/1000` | `swaymsg workspace desk`（`wx.hide` 的反向，桌面被 `assign [title="^desktop$"] desk` 收在 `desk`） |
+| 微信 | `sway -c /opt/desktop/wechat.conf` + `wx-run.sh` 看守 | keybd 派 `wx.hide` → `swaymsg workspace desk` |
+| lite | 桌面 `lite` 格 → `/opt/desktop/deploy/lite.sh` | 走 `swaymsg workspace 1` + `[app_id=lite] fullscreen enable` |
+
+要点（都是踩过的坑）：
+
+- **判 sway 活没活别 `pgrep -f sway`**（会匹配到自己的 ssh）：`pgrep -cf 'sway -c /opt/desktop/[w]echat.conf'`。
+- `wechat.conf` 里**只能用窗口标题**做判据：`assign [title="^desktop$"] desk`、`for_window [title="^desktop$"] border none`。
+  SDL 2.26 的 wayland 后端把窗口标题钉成 `desktop`、`app_id` 恒为 `luajit`，`SDL_HINT_APP_ID` 这版**根本不认**。
+- 微信常驻靠 `wechat.conf` 末行 `exec /opt/desktop/bin/wx-run.sh`：微信退了就地重拉，退避 2/4/8/16/30s，
+  跑满 60s 计数归零，连续 10 次失败才 `swaymsg exit`（把屏还给桌面）。**不要 `Restart=always` 硬拉 sway**。
+- **验收截图只认 wayland 客户端自己拍**：
+  `runuser -u box -- env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1 grim -o HDMI-A-1 /tmp/a.png`。
+  `box shot`（grabplane / DRM plane）在会话里拍到的是滞后帧甚至空白帧，**别拿它当证据**。
+- `box state` 在会话里恒报「屏幕不在桌面手里 / master 被 seatd 占着」，**这是常态误报**，不是故障。
+- 一次按键走两三格是**多路重复**：wayland 下同一次按键会同时走 keybd 自动化口 / uinput→sway→SDL / SDL 自己。
+  修法是「wayland 下不吃 SDL KEYDOWN」+ 入口同名键 `KEYDUP_MS=120` 去重，keybd 侧再压「按下→首个 repeating 帧」220ms。
+  新 app 自己接键时**只选一条路**，别既 `app.key` 又 SDL。
