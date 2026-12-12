@@ -478,9 +478,16 @@ local function handle_music()
     if not f then return fail(413, "body too large (" .. size .. ")", "too_large") end
     local dir = tostring(f.dir or ""):gsub("^%s+", ""):gsub("%s+$", ""):gsub("/+$", "")
 
-    -- 留空 = 恢复内置默认（不是「禁止播放」）：把键写成默认值，比写空串好懂，
-    -- 用户下次打开这页看到的就是真正生效的那个目录。
-    if dir == "" then dir = MUSIC_DEFAULT end
+    -- 留空 = **不改**（用户口径：有值才写 .env）。这里绝不能拿默认值覆盖：
+    -- 用户只是点开这页、没动输入框就点保存，.env 里辛苦填的目录就被换掉了。
+    -- 想回默认就照着输入框的 placeholder 填一遍。
+    if dir == "" then
+        return json(200, {
+            ok = true, unchanged = true,
+            dir = read_env_value("WEBDAV_MUSIC") or MUSIC_DEFAULT,
+            default = MUSIC_DEFAULT,
+        })
+    end
 
     -- 校验 + 探活。探活是刚需：目录写错时音乐格的表现是「进去就退」，
     -- 屏幕上只闪一下，根本看不出是路径错了还是 NAS 挂了，得回这一页才发现。
@@ -533,28 +540,54 @@ local function handle_atlas()
     if not f then return fail(413, "body too large (" .. size .. ")", "too_large") end
     local user = tostring(f.user or ""):gsub("^%s+", ""):gsub("%s+$", "")
     local pass = tostring(f.pass or "")
+    -- 显式「清空账号」按钮要带 clear 标记。不能靠「两个字段都空」来判定：
+    -- 表单里留空提交（用户只是想改密码、或什么都没填就点了保存）也会是空，
+    -- 按旧逻辑那一下就把凭据抹了。
+    local clear = (f.clear == true or f.clear == "1" or f.clear == "true")
 
-    -- 两个都留空 = **清空凭据**（退出小白云账号）。这条必须有：先前这里是
-    -- 「空 user → bad_user、空 pass → 沿用旧值」，于是想清空的人怎么保存都
-    -- 存不进去，.env 里旧账号还在，再点小白云照样直接登录 —— 用户以为
-    -- 「我已经设成空了它还在自动登录」。清空后桌面 atlas_ready()=false，
-    -- 点小白云会弹设置页二维码，不会再起登录进程。
-    if user == "" and pass == "" then
+    -- 清空凭据（退出小白云账号）：清空后桌面 atlas_ready()=false，点小白云
+    -- 弹设置页二维码，不会再起登录进程。
+    if clear then
         local ok, err = write_kv({ ATLAS_USER = "", ATLAS_PASS = "" },
             { "ATLAS_USER", "ATLAS_PASS" })
         if not ok then return fail(500, "写配置失败：" .. tostring(err), "write_failed") end
         return json(200, { ok = true, cleared = true, path = env_path() })
     end
-    -- 小白云（digilink）的账号是邮箱地址
-    if not user:match("^[%w%._%%%+%-]+@[%w%.%-]+%.%a%a+$") then
-        return fail(400, "邮箱地址格式不对，例如 272097579@qq.com", "bad_user")
-    end
-    -- 只填账号不填密码 = 改账号、沿用 .env 里的密码；两者都空已在上面拦掉
-    if pass == "" then pass = read_env_value("ATLAS_PASS") or "" end
-    if pass == "" then return fail(400, "请填写密码", "bad_pass") end
 
-    local ok, err = write_kv({ ATLAS_USER = user, ATLAS_PASS = pass },
-        { "ATLAS_USER", "ATLAS_PASS" })
+    -- 有值才写：留空的字段一律不碰 .env（密码框是密码字段，浏览器不会回填，
+    -- 用户改账号时它天然是空的，这里必须沿用旧密码而不是报错）。
+    local kv, order = {}, {}
+    if user ~= "" then
+        -- 小白云（digilink）的账号是邮箱地址
+        if not user:match("^[%w%._%%%+%-]+@[%w%.%-]+%.%a%a+$") then
+            return fail(400, "邮箱地址格式不对，例如 272097579@qq.com", "bad_user")
+        end
+        kv.ATLAS_USER = user
+        order[#order + 1] = "ATLAS_USER"
+    end
+    if pass ~= "" then
+        kv.ATLAS_PASS = pass
+        order[#order + 1] = "ATLAS_PASS"
+    end
+
+    local cur_user = read_env_value("ATLAS_USER") or ""
+    local cur_pass = read_env_value("ATLAS_PASS") or ""
+    if next(kv) == nil then
+        -- 一个字段都没填：不是「清空」，是「没改动」。
+        return json(200, {
+            ok = true, unchanged = true, path = env_path(),
+            user = cur_user, pass_set = cur_pass ~= "",
+        })
+    end
+    -- 只填密码、但哪儿都没有账号 → 存了也没用
+    if (kv.ATLAS_USER or cur_user) == "" then
+        return fail(400, "请填写邮箱地址", "bad_user")
+    end
+    if (kv.ATLAS_PASS or cur_pass) == "" then
+        return fail(400, "请填写密码", "bad_pass")
+    end
+
+    local ok, err = write_kv(kv, order)
     if not ok then return fail(500, "写配置失败：" .. tostring(err), "write_failed") end
 
     -- 不做在线验活：atlas 的登录是 pty 里的全屏 TUI（/opt/atlas/login.lua），

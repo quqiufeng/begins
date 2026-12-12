@@ -218,7 +218,7 @@
       </label>
       <input id="music-dir" name="dir" type="text" spellcheck="false" class="plain"
              autocomplete="off" placeholder="dav://192.168.1.53:5005/sata11-18072858035/mp3/无损">
-      <div class="tip">留空 = 用默认目录。三种写法都认：<code>dav://主机:端口/路径</code>、
+      <div class="tip">留空 = 不改动（继续用现在生效的目录，想回默认就照灰字填一遍）。三种写法都认：<code>dav://主机:端口/路径</code>、
         <code>http://主机:端口/路径</code>、<code>/顶层目录/路径</code>（跟着上面的 WebDAV 地址走）。</div>
       <div class="row">
         <button class="primary" type="submit" id="music-save">验证并保存</button>
@@ -509,7 +509,7 @@
     var dir = (muDir.value || '').trim();
     muSave.disabled = true;
     muSave.textContent = '连接中…';
-    muShow('busy', dir ? ('正在去 NAS 上找这个目录：' + dir) : '恢复默认目录…');
+    muShow('busy', dir ? ('正在去 NAS 上找这个目录：' + dir) : '正在读当前生效的目录…');
     fetch('/api/music', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
@@ -522,7 +522,11 @@
         var b = res.body || {};
         if (res.status === 200 && b.ok) {
           muDir.value = b.dir || '';
-          muShow('ok', '✅ 已保存：' + (b.dir || '') + '\n回桌面打开「音乐」即可。');
+          if (b.unchanged) {
+            muShow('ok', 'ℹ️ 目录留空，没有改动配置，仍然用：' + (b.dir || '') + '\n想换成默认目录就把灰字里的路径填进来再保存。');
+          } else {
+            muShow('ok', '✅ 已保存：' + (b.dir || '') + '\n回桌面打开「音乐」即可。');
+          }
         } else {
           var m = (b.error && b.error.message) || ('保存失败（HTTP ' + res.status + '）');
           muShow('err', '❌ ' + m);
@@ -549,7 +553,8 @@
     atPass.focus();
   });
 
-  /* 清空账号：把两个字段都留空 POST 上去 = 后端删凭据。清空之后桌面的
+  /* 清空账号：带 clear:true 才删凭据——表单里留空提交不算清空，只算「没改」。
+     清空之后桌面的
      atlas_ready() 变 false，点「小白云」只会弹设置页二维码，不再自动登录。 */
   var atClear = document.getElementById('atlas-clear');
   if (atClear) atClear.addEventListener('click', function(){
@@ -558,7 +563,7 @@
     fetch('/api/atlas', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({user: '', pass: ''})
+      body: JSON.stringify({user: '', pass: '', clear: true})
     }).then(function(r){ return r.json(); }).then(function(b){
       if (b && b.ok) {
         atUser.value = '';
@@ -586,7 +591,14 @@
     ev.preventDefault();
     var user = (atUser.value || '').trim();
     var pass = atPass.value || '';
-    if (!user) { atShow('err', '请先填写邮箱地址。'); atUser.focus(); return; }
+    if (!user) {
+      // 有值才改：账号留空 = 不动已存的账号；连密码也空就是什么都没填
+      if (!pass) {
+        atShow('ok', 'ℹ️ 两个字段都空，没有改动配置。要改就填某一项再保存；要退出账号请点「清空账号」。');
+        return;
+      }
+      atShow('err', '请先填写邮箱地址（只填密码改不了账号）。'); atUser.focus(); return;
+    }
     if (user.indexOf('@') < 0) { atShow('err', '邮箱地址要带 @，例如 272097579@qq.com'); atUser.focus(); return; }
     if (!pass && !atPass.placeholder) { atShow('err', '请填写密码。'); atPass.focus(); return; }
     atSave.disabled = true;
@@ -602,7 +614,7 @@
       .then(function(res){
         var b = res.body || {};
         if (res.status === 200 && b.ok) {
-          atShow('ok', '✅ 已保存到 ' + (b.path || '.env') + '\n回桌面打开「小白云」验证一下。');
+          atShow('ok', '✅ 已保存到 ' + (b.path || '.env') + (pass ? '' : '\n（密码留空，沿用了原来的密码）') + '\n回桌面打开「小白云」验证一下。');
           atPass.value = '';
           atPass.placeholder = '已保存（留空不改）';
           atPassHint.textContent = '已保存，留空则不改';
