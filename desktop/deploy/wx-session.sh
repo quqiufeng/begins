@@ -3,11 +3,15 @@
 #
 # 只做两件事：
 #   1) 单实例 —— 重复点「微信」不起第二个（第二个会把第一个的登录态挤掉）；
-#   2) 起 sway，微信退出就让 sway 退（DRM master 回 desktop.service，屏幕回桌面首页）。
+#   2) 起 sway，wechat.conf 里用 bin/wx-run.sh 托管微信（常驻：退了就地再拉，
+#      sway 不退）。只有 wx-run.sh 连续 10 次拉不起来才 swaymsg exit，把
+#      DRM master 交回 desktop.service。
 #
 # 明确不做的事（2026-12-09 按用户口径全删）：
 #   - 不守登录态、不做 key_info.dat 快照/还原。微信账号在手机上，掉了就扫码，
-#     在盒子上维护一份本地 key 自愈属于多此一举（原 §3/§3b/§6 + bin/wx-run.sh 已删）。
+#     在盒子上维护一份本地 key 自愈属于多此一举（原 §3/§3b/§6 那套已删）。
+#     （bin/wx-run.sh 现在的身份是「进程常驻外壳」，与登录态无关：它只负责
+#      微信退了再拉，不碰 key_info.dat，也不代点登录。）
 #   - 不杀任何进程：清孤儿那套会让正在看的微信凭空消失（sway 树里没窗口、进程被 EOF 带走）。
 set -u
 HOME=${HOME:-/home/box}
@@ -28,7 +32,7 @@ if ! flock -n 9; then
 	exit 0
 fi
 
-# --- 2) 起 sway（wechat.conf 里 exec 微信；微信退出 -> swaymsg exit -> sway 退） ---
+# --- 2) 起 sway（wechat.conf 里 exec bin/wx-run.sh；微信常驻，不退 sway） ---
 # `9>&-` 不能省：锁的 fd 9 开在本进程，不加就会被子进程（dbus-run-session -> sway
 # -> wechat / wx-layout）继承。会话结束后残留进程一直攥着锁，下一次启动就被上面的
 # flock -n 判成"已有会话在跑"直接 exit 0 —— 现象是点微信毫无反应（2026-12-09 22:39 实测）。

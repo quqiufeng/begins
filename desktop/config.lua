@@ -51,11 +51,28 @@ M.proxy = env("DESKTOP_PROXY", "http://127.0.0.1:2080")
 -- 凭据优先 env（DESKTOP_NAS_* → WEBDAV_*），否则读 .env（cwd 向上 → ~/.env）。
 local function env_file(key)
 	local dir = os.getenv("PWD") or "."
-	local candidates = { dir .. "/.env",
-		(os.getenv("HOME") or "") .. "/.env",
-		"/opt/desktop/.env" }
+	-- DESKTOP_ENV_FILE 是最前面的覆盖口：测试/排错时要能指向一份假 .env，
+	-- 否则验证「没配凭据」就得真去动 /root/.env（那是别的东西也在 source 的
+	-- 唯一真相，不能拿来试）。
+	-- 覆盖口是**排他**的：给了就只读那一份，不再往下回退。否则拿一份空 .env
+	-- 去验「没配凭据」根本验不出来 —— 它会顺着列表摸到 /opt/desktop/.env
+	-- （→ /root/.env）把真账号密码捡回来，永远 ready=true。
+	local override = os.getenv("DESKTOP_ENV_FILE")
+	local list = {}
 
-	for _, p in ipairs(candidates) do
+	if override and override ~= "" then
+		list[1] = override
+	else
+		-- 逐条 push 并滤空，绝不用 { a, b, c } 字面量打头写 nil：ipairs 在
+		-- index 1 立刻停，一份 .env 都读不到（NAS 凭据一起失效）。
+		for _, p in ipairs({ dir .. "/.env", (os.getenv("HOME") or "") .. "/.env",
+			"/opt/desktop/.env" }) do
+
+			if p ~= "" then list[#list + 1] = p end
+		end
+	end
+
+	for _, p in ipairs(list) do
 		local f = io.open(p, "rb")
 
 		if f then
@@ -88,6 +105,24 @@ M.nas = {
 	cache = env("DESKTOP_NAS_CACHE", "/tmp/desktop-cache"),
 }
 M.nas.enabled = M.nas.url ~= ""
+
+-- ---------- 小白云（atlas / digilink）----------
+-- 只读 /root/.env 的 ATLAS_USER / ATLAS_PASS —— 盒上 /opt/atlas/login.lua:76
+-- 认的就是这两个键，桌面这边必须走同一份来源，否则设置页填了、app 还说没填。
+-- 用函数现读而不是启动时定格：设置页保存后不需要重启桌面就能生效。
+function M.atlas_creds()
+	return {
+		user = cfgv("DESKTOP_ATLAS_USER", "ATLAS_USER", "") or "",
+		pass = cfgv("DESKTOP_ATLAS_PASS", "ATLAS_PASS", "") or "",
+	}
+end
+
+function M.atlas_ready()
+	local c = M.atlas_creds()
+
+	return c.user ~= "" and c.pass ~= ""
+end
+
 -- 桌面的起始虚拟路径；NAS 没配就退回本地 home
 M.nas.start = M.nas.enabled and ("dav:" .. M.nas.base) or nil
 
