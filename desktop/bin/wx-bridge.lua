@@ -477,57 +477,17 @@ local function spawn_tui()
 	logf("拉起桌面 lite（%s）", TUI_SH)
 end
 
--- ---- 卡片模板：目录 + 现成清单（不写死某一份）------------------------------
--- 2026-12-12 用户口径：提示词里别再钉死「模板就是 /opt/lite/brief_card.lua」。
--- 那边其实已经有好几份不同版式（简报 / 系统画像 / 天气 / 能力清单），钉死一份
--- 等于让 lite 拿简报卡去装天气，而且模板一改名提示词就成了死路径。
--- 所以运行时扫一遍目录：文件名 + 各自动输出变量 + 首行注释里的用途。
--- 新模板也放这里（同目录，命名 <用途>_card.lua），lite 加一份 = 提示词自动多一行。
-local CARD_DIR = os.getenv("LITE_CARD_DIR") or "/opt/lite"
--- lite 那棵树（gui.theme / helper/assets/kami.css / build/liblite_html.so 都在这儿）。
+-- lite 那棵树（helper/trending.lua / build/liblite_html.so 都在这儿）。
 -- 盒子上 unit 写的是 LITE_BIN=/root/.local/share/lite/tools/lite，从它反推根目录。
 local LITE_ROOT = os.getenv("LITE_ROOT")
 	or (os.getenv("LITE_BIN") or ""):gsub("/tools/lite$", "")
 if LITE_ROOT == "" then LITE_ROOT = "/root/.local/share/lite" end
-
-local function card_templates()
-	local list = {}
-	local h = io.popen("ls -1 '" .. CARD_DIR .. "'/*_card.lua 2>/dev/null")
-	if not h then return list end
-	for path in h:lines() do
-		local src = readfile(path) or ""
-		-- 输出变量：模板自己用 os.getenv("<X>_OUT") 定落点，别在提示词里猜。
-		local outvar = src:match('os%.getenv%("(%u[%w]*_OUT)"%)')
-		-- 首行注释当用途：`-- 简报卡 BRIEF v2 —— 版式骨架…` → `简报卡 BRIEF v2`
-		local what = (src:match("^%-%-%s*([^\n]+)") or ""):gsub("%s*——.*$", "")
-		what = what:gsub("^%s+", ""):gsub("%s+$", "")
-		-- 只留一小截：整行塞进提示词会把投递正文撑得过长。
-		if #what > 28 then what = what:sub(1, 28) .. "…" end
-		table.insert(list, {
-			name = path:match("([^/]+)$"),
-			what = what,
-			out = outvar,
-		})
-	end
-	h:close()
-	table.sort(list, function(a, b) return a.name < b.name end)
-	return list
-end
 
 -- ---- 投递三：lite-serve --------------------------------------------------
 -- ---- 投递给 lite 的必须是指令，不是一张抄件 ------------------------------
 -- 只塞原文的后果（2026-12-09 实测）：lite 把它当成用户口述，答案打在终端里
 -- 就完了 —— 微信那头永远收不到回音。所以要三件齐：出处（这是微信来的指令）、
 -- 原文、回发方式（kernel 里封装的微信库 wx.lua send，唯一发消息入口）。
--- ---- 兜底最小模板：随部署下发的那一份 --------------------------------------
--- 模板（/opt/lite/*_card.lua）是各人按用途自己写的，仓库不带、部署也不下发，
--- 所以**新盒子 /opt/lite 是空的**。以前提示词写「盒上现成的模板（都在 /opt/lite）」，
--- 新盒子上那几份根本不存在 —— lite 要么去猜路径，要么把「找不到模板」当故障
--- （2026-12-12 用户第二次纠正：别再拿本机的四份当盒子的既成事实）。
--- 兜底因此不靠 /opt/lite：desktop/bin/wx-card-min.lua 随 deploy-opt.sh 落到
--- /opt/desktop/bin/，只要 lite 与桌面装上了就恒定有一份，只依赖 lite 自己的
--- build/liblite_html.so（render.cpp 入口已注册仓库字体），一次就能跑通。
-local CARD_MIN = os.getenv("WX_CARD_MIN") or "/opt/desktop/bin/wx-card-min.lua"
 
 local function wrap_prompt(body, id)
 	body = body:gsub("[\r\n]+", " "):gsub("^%s+", ""):gsub("%s+$", "")
@@ -561,72 +521,31 @@ local function wrap_prompt(body, id)
 			.. "发给对方）。没有这个文件、或最后一行 id ≤ %s，就照下面这条执行。\n\n",
 			id, id, id, TASKQ, id, id)
 	end
-	-- 模板不是凭空写的：/opt/lite/brief_card.lua 实测 2.7s 出 820×@2x 卡片，
-	-- 微信侧 `image ok` 走通过（/tmp/brief-card.png）。盒子上 lite 没有 md2png 工具，
-	-- 所以只能指名目录里真实存在的那几份；写个不存在的工具名，lite 会自己瞎试十几轮。
-	-- 2026-12-12 用户第二次纠正：**不许把「本机有四份模板」当成盒子的既成事实**。
-	-- 模板是各人按用途自己写的，不进仓库、部署也不带下来 —— 新盒子 /opt/lite 是空的。
-	-- 照旧写「盒上现成的模板（都在 /opt/lite）」= 教 lite 去找四个不存在的文件，
-	-- 它要么报错，要么把「找不到模板」误当成「盒子坏了」。
-	-- 所以按扫到的实际结果分三支，任何一支都不许出现「现成」两个字。
-	local cards = card_templates()
+	-- 出图是 lite 自带的能力（2026-12-12 用户口径）：提示词里**不放任何模板名单**
+	-- —— 名单是某台盒子扫出来的现状，换个新盒子 /opt/lite 就是空的，写进去等于
+	-- 拿旧机器的现实骗它。只教它自己做：先 ls 目录看有没有 → 有就用、
+	-- 不合用再照 trending 新建。
 	local html_so = LITE_ROOT .. "/build/liblite_html.so"
-	local has_render = readfile(html_so) ~= nil
 	local card_hint
-	if #cards > 0 then
-		local clines = {}
-		for i, c in ipairs(cards) do
-			if i > 6 then break end
-			table.insert(clines, string.format("%s%s · %s%s",
-				i == 1 and "" or "      ",
-				c.name, c.what ~= "" and (c.what .. " · ") or "",
-				c.out and (c.out .. "=/tmp/wx-reply.png") or "落点写死在文件里"))
-			if i == 1 then clines[#clines] = "      " .. clines[#clines] end
-		end
-		card_hint = string.format(
-			"\n  【回复别刷屏 · 长内容先出图】一条消息估计超过 200 字，或者带表格/清单/"
-			.. "多级要点 → **不要拆成好几条 send 逐条刷**，先生成一张卡片图发过去，"
+	if readfile(html_so) ~= nil then
+		card_hint = ("\n  【回复别刷屏 · 长内容先出图】一条消息估计超过 200 字，或者带表格/"
+			.. "清单/多级要点 → **不要拆成好几条 send 逐条刷**，先生成一张卡片图发过去，"
 			.. "图后最多再跟一句结论。\n"
-			.. "  这个盒子上已经有的卡片模板（都在 %s，820 宽 @2x，吃 spec 表，2~3 秒出图）：\n%s\n"
-			.. "  用法：`<行尾那个 _OUT 变量>=/tmp/wx-reply.png luajit %s/<模板名>`"
-			.. "（写的「落点写死在文件里」就改文件里 OUT 那一行），出图后照 image 那条命令发过去。\n"
-			.. "  改内容只动文件里的 spec 表（kicker/title/lede/metrics/table/sections/"
-			.. "watch/punch/source 之类），纯长文把段落塞进 sections 的 items；配色用"
-			.. " `<前缀>_THEME=lotus|moon|china|mist|...`，**别重写版式**。\n"
-			.. "  上头都不合，就直接用兜底那份最小模板（恒定在，随部署下发）：`%s`，"
-			.. "用法 `luajit %s \"标题\" \"正文\"`；要自己的版式再往 %s 新建"
-			.. " <用途>_card.lua（提示词扫目录，加一份下次自动出现）。\n"
-			.. "  一两句话、单个数、是/否 → 直接 send 一行，别为了发图而发图。",
-			CARD_DIR, table.concat(clines, "\n"), CARD_DIR, CARD_MIN, CARD_MIN, CARD_DIR)
-	elseif has_render then
-		-- 新盒子的常态：目录空的，但 lite 自己的出图后端在，所以现给一份能直接
-		-- 落盘跑通的最小模板（不是「去抄 /opt/lite 里某份」，那份根本不存在）。
-		card_hint = string.format(
-			"\n  【回复别刷屏 · 长内容先出图】一条消息估计超过 200 字，或者带表格/清单/"
-			.. "多级要点 → **不要拆成好几条 send 逐条刷**，先生成一张卡片图发过去，"
-			.. "图后最多再跟一句结论。\n"
-			.. "  **这个盒子上还没有任何卡片模板**（%s 是空的 —— 这是正常状态，别去里头"
-			.. "找，也别把「没模板」当故障报给用户）。要出图用兜底那份，恒定在：\n"
-			.. "      luajit %s \"标题\" \"第一段\n第二段\""
-			.. "     # → /tmp/wx-reply.png，再照 image 那条命令发过去\n"
-			.. "  它只吃 标题 + 正文（真换行分段）；想要指标格/表格那种版式，就照它"
-			.. "复制一份改 <style>，放到 %s/<用途>_card.lua（提示词扫目录，下次自动出现）。\n"
-			.. "  出图靠 %s/build/liblite_html.so，字体它自己注册好了，别另外装字体。\n"
-			.. "  一两句话、单个数、是/否 → 直接 send 一行，别为了发图而发图。",
-			CARD_DIR, CARD_MIN, CARD_DIR, LITE_ROOT)
+			.. "  出图先 `ls /opt/lite/*_card.lua` 看有没有现成模板：有就挑合用的那份"
+			.. "（只改内容/spec，别重写版式），**都没有、或者都不合用 → 照 %s/helper/"
+			.. "trending.lua 的实现原理自己新建一份** /opt/lite/<用途>_card.lua"
+			.. "（HTML 一次成型 → ffi.cdef `int lite_html_render(const char*,const char*,"
+			.. "int,int,double)` → ffi.load \"%s\"，宽 820、高 0 自动撑、scale 2；"
+			.. "落点写 os.getenv(\"<X>_OUT\") or \"/tmp/wx-reply.png\" 这种可覆盖形式），"
+			.. "出图后照 image 那条命令发。配色字号都在它自己的 <style> 里，字体 .so 已"
+			.. "注册，别装字体、别先写 .html 再转。\n"
+			.. "  一两句话、单个数、是/否 → 直接 send 一行，别为了发图而发图。"):format(
+			LITE_ROOT, html_so)
 	else
-		-- 连出图后端都没有（lite 刚装上还没 ./tools/build.sh）：直说，别让它瞎试。
-		card_hint = string.format(
-			"\n  【回复别刷屏】这个盒子上既没有卡片模板，也还没编出图后端（缺 %s）"
-			.. "—— **不要试着出图、不要装工具、不要跑 build**。长内容压成 1~2 段"
-			.. "短 send，别拆成十条刷屏，别为了发图而卡住这件事。",
-			html_so)
+		card_hint = ("\n  【回复别刷屏】这个盒子上还没编出图后端（缺 %s）—— 想发长内容卡片"
+			.. "先跑一次 lite 自己的构建；这会儿**别装工具、别糊渲染器**，"
+			.. "长内容压成 1~2 段短 send。"):format(html_so)
 	end
-
-	-- 「在盒子 <IP> 本机跑」那串坐标：运行时 getifaddrs 取，取不到就只说「盒子」，
-	-- 绝不回退到手抄的数字（错地址比没地址更坏：lite 会照着去 ssh 或去报错）。
-	local ip = local_ip()
-	local where = ip and ("盒子 " .. ip .. " ") or "盒子"
 
 	return head .. string.format(
 		"【微信来消息】不是用户打字，是微信会话「%s」收到的新消息，请当指令执行：%s"
@@ -638,40 +557,27 @@ local function wrap_prompt(body, id)
 		.. "**每条文字回复的正文必须以 `#lite: ` 开头**（`#lite:` 后面一个空格，"
 		.. "再接正文，一个字符都不能省），这样对方一眼能分清哪条是 lite 回的、"
 		.. "哪条是自己发的。图片和文件不需要前缀。\n"
-		.. "\n    cd /opt/desktop/bin && luajit wx.lua send \"%s\" \"#lite: <给对方的回复正文>\"\n"
-		-- 只教 send 的代价（2026-12-10）：lite 要回图时没别的入口，就把图片路径
-		-- 当正文 send 出去，微信那头收到的是一行 /tmp/xxx.png 文字。于是它自己
-		-- 翻到 image 子命令、在会话里试了 12 次才试通 —— 这段提示词本该直接给。
-		.. "  发图片/文件时只把 send 换成 image（图片）或 file（其它文件），别的照抄：\n"
-		.. "    cd /opt/desktop/bin && luajit wx.lua image \"%s\" \"/tmp/xxx.png\"\n"
-		.. "    cd /opt/desktop/bin && luajit wx.lua file  \"%s\" \"/tmp/xxx.pdf\"\n"
-		-- 2026-12-11 用户要求：发图/发文件前**先验文件真的在**，别拿猜的路径去发。
-		-- 失败几乎都出在路径上：文件名是上一轮留下的、手抄时多一个字符、
-		-- /tmp 里还没生成就去发。而 wx.lua 那一步是「对话框没关 → ESC → die」，
-		-- 所以错路径的代价是白等 30~60s 才收到一个报错。
-		.. "  发之前先验一遍路径（省掉一次 30~60s 的失败）：\n"
-		.. "    ls -l <你要发的那个路径>    # 打不出来就立刻修路径，不要硬发\n"
-		.. "必须是 / 开头的绝对路径、在盒子上真实存在、而且是**你刚生成的那一个**"
-		.. "（别用记忆里的文件名，也别拿 /tmp 里上一轮留下的同名文件充数）。"
-		.. "**绝不要把路径当文字 send 出去** —— 对方只会收到一行路径。"
-		.. "路径怎么进对话框不用你操心：wx.lua 是把整条路径 wl-copy 后 Ctrl+V **粘贴**"
-		.. "进去的（不是逐字符打，打会被自动补全吞掉后半截）。所以带空格、中文、括号"
-		.. "的路径都原样传给它，只要照示例套双引号即可，不要自己加反斜杠转义。%s"
-		.. "（等价写法：%s send \"%s\" \"正文\"，在%s本机跑；"
-		.. "只把答案打在终端里对方收不到。）"
+		-- 2026-12-12 用户口径：别铺三行分别教 send/image/file，一行够了。
+		-- 两次踩过的坑压成两句短话：路径先 ls -l 验（错路径白等 30~60s）、
+		-- 别把路径当文字 send（wx.lua 是 wl-copy 粘贴，不用自己转义）。
+		.. "\n    cd /opt/desktop/bin && luajit wx.lua send|image|file \"%s\" \"<正文或完整路径>\"\n"
+		.. "  send 的正文必须带 `#lite: ` 头；image/file 第二参数给 / 开头的完整路径"
+		.. "（发前 `ls -l` 验一下真的在、而且是刚生成的那一个）。"
+		.. "**路径别当文字 send 出去** —— wx.lua 是 wl-copy 粘贴，带空格/中文/括号"
+		.. "原样传，不用转义。%s"
 		-- 下面这段是拿误判换来的（2026-12-10）：lite 回完信习惯 `sleep 20; tail
 		-- wx-bridge.log` 想确认「自己这条回信被认领掉了」，可 bridge 虽 1s tick，
 		-- 判决要等微信 WAL+copy，实测约 60s 才出一行，20s 醒来看到的几乎必然是
 		-- 旧行，于是把「没看见反例」当成「验证通过」。送达本来就已由 send 的返回值
 		-- 判完，所以这里把口径钉死：不许等、不许 tail；要查就一次 cat 台账比数字。
-		.. "  送达凭证就是上面命令打印的 `send ok ts=<epoch>`（库真被写了才打），"
+		.. "\n  送达凭证就是上面命令打印的 `send ok ts=<epoch>`（库真被写了才打），"
 		.. "**打完即可结束，不要 sleep、不要 tail 日志** —— 日志一轮约 60 秒，"
 		.. "sleep 完看到的往往是上一轮旧行，会把「没看见反例」错当成「验证通过」。"
 		.. "确实要核对「这条回信有没有被当成新指令投回来」，只读一次台账就够："
 		.. "\n    cat %s    # 一行：<epoch> <n> <claimed|delivered|nobody> <正文80字>\n"
 		.. "（第一列 epoch >= 你的 ts 且第三列 claimed = 已认领掉、没回环；"
 		.. "不必轮询，也不必看 wx-bridge.log。）",
-		CHAT, body, CHAT, CHAT, CHAT, card_hint, WX, CHAT, where, CLAIM)
+		CHAT, body, CHAT, card_hint, CLAIM)
 end
 
 -- serve 的 /health 不鉴权、不排队，只报 busy/queued：拿它当「能不能投」的闸门。
@@ -851,7 +757,7 @@ if argv[1] == "--probe" then
 	return
 elseif argv[1] == "--prompt" then
 	-- 只看拼出来的提示词，不投递（改完卡片/路径那段拿它验，别拿真消息试）。
-	-- 想验「新盒子空目录」：LITE_CARD_DIR=/tmp/none luajit wx-bridge.lua --prompt "测试"
+	-- 想验「没编出图后端」那句：LITE_ROOT=/tmp/none luajit wx-bridge.lua --prompt "测试"
 	print(wrap_prompt(argv[2] or "测试", nil))
 	return
 elseif argv[1] == "--deliver" then
