@@ -336,10 +336,16 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 		add_app({
 			name = "lite", kind = "term", meta = "终端",
 			app = true,
-			-- 「返回」= 退出（以前是 bg = true 挂后台继续跑，用户按返回看着像没退出：
-			-- 桌面回来了、lite 还在 VT1 上跑，再点图标又切回去）。
+			-- 常驻三件套之一（桌面 / 微信 / lite）：返回 = 隐藏，不退出。
+			-- 用户在 2026-12-12 定的统一口径：「大家地位一样，轮到谁谁独占显示器，
+			-- 只要有非桌面 app 返回，桌面就接管」。lite 和微信一样挂后台：
+			-- stop() 走 bgable → detach → fbcon.term_pause 冻住 VT1 上那个 fbterm
+			-- （不冻它，它会继续 mmap /dev/fb0 往主 plane 上画字），桌面 resume 回屏。
+			-- 再点图标：lite.sh 的 find_live 找到原进程 → chvt 回 VT1 + SIGCONT，
+			-- 不新起实例、不断会话。666991a 曾把 bg 去掉改成「返回=退出」，现按新口径恢复。
 			-- keep_kbd：lite 跑在 VT1 上、自己又不抓 evdev，keybd 一停遥控器就彻底
 			-- 失灵（连「返回」「主页」都打不到桌面）；留着它，桌面 busy 口子接键。
+			bg = true,
 			keep_kbd = true,
 			cmd = env("DESKTOP_TERM_APP_CMD", "/opt/desktop/deploy/lite.sh"),
 		})

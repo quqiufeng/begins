@@ -35,16 +35,17 @@ function M:open(driver)
 	end
 	-- kmsdrm 上不要独占键盘（keybd 才是遥控的主人），只当普通输入源
 	if sdl.video_driver() == "KMSDRM" then sdl.set_hint("SDL_HINT_KMSDRM_REQUIRE_DRM_MASTER", "1") end
-	-- wayland 下把自己钉成 app_id=desktop：sway 的 assign 靠它把这个窗口放进
-	-- 自己的 workspace（wechat.conf 里 `assign [app_id="desktop"] desk`）。
-	-- 不钉的话 app_id 是 SDL 的默认值，criteria 就匹配不上。
+	-- wayland 下让 sway 认得出自己：wechat.conf 里
+	-- `assign [title="^desktop$"] desk` 把这个窗口关进 desk workspace。
+	-- 判据只能用**标题**：这版 SDL2 的 wayland 后端不认 SDL_HINT_APP_ID /
+	-- SDL_APP_ID（2026-12-12 探针实测，两个 hint 都设了，sway 看到的
+	-- app_id 仍是进程名 "luajit"），所以这里把标题钉成小写 desktop。
 	local on_wayland = d and d:lower():find("wayland", 1, true) ~= nil
-
-	if on_wayland then sdl.set_hint("SDL_APP_ID", "desktop") end
+	local wintitle = on_wayland and "desktop" or cfg.title
 	-- wayland 下 true 全屏 = xdg_toplevel 的 fullscreen 状态，由合成器给尺寸；
 	-- real_mode（按 w×h 去 DRM 模式表里找同名模式做 modeset）是 KMSDRM 专属语义，
 	-- 传给 wayland 驱动只会让 SDL 去改不存在的模式表 —— 一律关掉。
-	local win, real = sdl.create_window(cfg.title, cfg.width, cfg.height, {
+	local win, real = sdl.create_window(wintitle, cfg.width, cfg.height, {
 		fullscreen = cfg.fullscreen, resizable = not cfg.fullscreen,
 		real_mode = cfg.fullscreen and not on_wayland,
 	})
@@ -61,7 +62,7 @@ function M:open(driver)
 	if cfg.fullscreen and not on_wayland and (w ~= cfg.width or h ~= cfg.height) then
 		self.me_fallback = true
 		sdl.destroy(ren, win)
-		win = sdl.create_window(cfg.title, cfg.width, cfg.height, {
+		win = sdl.create_window(wintitle, cfg.width, cfg.height, {
 			fullscreen = true, resizable = false, real_mode = false,
 		})
 		ren = win and sdl.create_renderer(win, false) or nil
