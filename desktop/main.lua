@@ -341,6 +341,38 @@ local function open_current()
 		end
 		toast("切到 lite 失败：" .. tostring(err), 3, theme.warn)
 	end
+	-- 小白云（atlas）：登录只认 .env 里的 ATLAS_USER / ATLAS_PASS（盒上
+	-- /opt/atlas/login.lua:76 就是这两个键）。没设置就**连进程都别起**：
+	-- 它的登录是 pty 驱动的全屏 TUI，凭据缺了只会 exec 失败/卡在登录页，
+	-- 屏上先黑一下再回来，看着像"点了没反应"。
+	-- 所以这里**弹二维码**而不是干瘪地报一行错：手机扫码打开 8080 设置页，
+	-- 在「小白云」tab 里填完保存。桌面这边 atlas_creds() 是现读 .env 的，
+	-- 存完不用重启桌面，再点一次小白云就能起。
+	-- 二维码用 assets/icons/qr.png（run.sh 每次启动按当前 IP 重出，DHCP 换段
+	-- 也不会指到废地址），内容就是 http://<本机IP>:8080/。
+	if item.kind == "atlas" and not cfg.atlas_ready() then
+		local c = cfg.atlas_creds()
+		local miss = {}
+
+		if c.user == "" then miss[#miss + 1] = "账号" end
+		if c.pass == "" then miss[#miss + 1] = "密码" end
+		local dir = cfg.icons_dir or (cfg.assets_dir and (cfg.assets_dir .. "/icons"))
+		local src = dir and (dir .. "/qr.png")
+
+		if src then
+			qr_on, qr_tex, qr_src = true, nil, src
+			dirty = true
+			toast(("小白云没设置%s：扫码打开设置页填（设置 → 小白云）"):format(table.concat(miss, "和")),
+				5, theme.warn)
+		else
+			toast(("小白云没设置%s，无法启动（设置页 → 小白云）"):format(table.concat(miss, "和")),
+				4, theme.warn)
+		end
+		logf("atlas 未启动：.env 缺 ATLAS_USER/ATLAS_PASS（弹二维码指设置页）")
+		if auto then auto.busy = false end
+		return
+	end
+
 	local res, err = launcher_:open(fs, pv, item)
 	-- 微信会话真的结束了（sway 退了）：把「挂在某条 VT 上」的记录也清掉，
 	-- 否则下次点微信会去切一条已经没有会话的 VT。
@@ -534,9 +566,28 @@ local function apps_verb(verb, name)
 		hidden = reg.hidden_names(), state = fs:state() }
 end
 
+-- 一次物理按键会从几条路同时进来，入口只认第一份：
+--   1) keybd 抓物理设备 → 自动化口派 nav.right
+--   2) keybd 把键直通到 uinput 虚拟键盘 → sway 送给本窗口 → SDL_KEYDOWN
+--   3) 上面两条的时序差被 SDL 再报一次（KEYDOWN 重复）
+-- KMS 下只有第 1 条（没有合成器，直通被丢弃）；桌面改成 sway 客户端以后三条
+-- 都活了，实测一次按键光标走 3 格 —— 用户看到的就是「停在音乐自己跳到下一个」。
+-- 三条路彼此相差几毫秒到几十毫秒，同名键在这个窗口里 120ms 内只算一次。
+-- 120ms 不会压掉连发：keybd 自己的 REPEAT_MS=220，人连点也慢于它。
+local KEYDUP_MS = 120
+local KEYDUP = { name = nil, at = 0 }
+local function key_is_dup(name)
+	local now = sdl.ticks()
+
+	if KEYDUP.name == name and now - KEYDUP.at < KEYDUP_MS then return true end
+	KEYDUP.name, KEYDUP.at = name, now
+	return false
+end
+
 -- 遥控键名 → 动作。返回 true 表示已消费
 local function on_key(name)
 	name = tostring(name or ""):upper()
+	if key_is_dup(name) then return true end
 
 	-- 重启确认框在最上层：开着的时候一个键都不许漏到底下的网格/预览
 	if pdlg.open and pdlg:key(name) then dirty = true; return true end
@@ -1343,9 +1394,12 @@ local function draw()
 	g:draw(ren, fs, win.W, win.H)
 	bar:draw_top(ren, fs, win.W, sdl)
 	bar:draw_bottom(ren, fs, win.W, win.H, sdl)
-	bar:draw_toast(ren, win.W, win.H, sdl)
 	pv:draw(ren, win.W, win.H)
+	-- 二维码必须排在 toast **前面**：draw_qr 里先 sdl.clear 再落白底大图，
+	-- 放最后会把「缺账号/密码，扫码去设置页填」那行提示整个盖掉——扫码的人
+	-- 就只看到一块黑白方块，不知道为什么要扫。
 	draw_qr(ren)
+	bar:draw_toast(ren, win.W, win.H, sdl)
 	pdlg:draw(ren, win.W, win.H)
 	win:present()
 end
@@ -1371,9 +1425,16 @@ while running do
 			-- 打记号交给主循环回收成 KMS 独占（wl_host_gone）。
 			if desk_on_wayland() then wl_host_gone = true else running = false end
 		elseif ty == sdl.KEYDOWN then
-			local name = KEYSYM[tonumber(ev.key.sym)]
+			-- 合成器在跑时这个键**已经由 keybd 走自动化口派发过一次**（keybd 抓物理
+			-- 设备后直通到 uinput → sway → 本窗口），这里再吃就是第二份；加上时序差
+			-- 被 SDL 再报一次，实测一次按键光标走 3 格（用户看到的是「停在音乐自己
+			-- 跳到下一个」）。KMS 下没有合成器、直通被丢弃，从来只有自动化口这一路，
+			-- 所以这张 SDL 分支本来就是「没 keybd 时的键盘兜底」，只在 KMS 生效。
+			if not desk_on_wayland() then
+				local name = KEYSYM[tonumber(ev.key.sym)]
 
-			if name then on_key(name) end
+				if name then on_key(name) end
+			end
 		elseif ty == sdl.WINDOWEVENT then
 			if ev.window.event == sdl.WINDOWEVENT_SIZE_CHANGED
 				or ev.window.event == sdl.WINDOWEVENT_RESIZED then
