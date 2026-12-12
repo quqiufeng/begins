@@ -459,10 +459,23 @@ local function handle_atlas()
     if not f then return fail(413, "body too large (" .. size .. ")", "too_large") end
     local user = tostring(f.user or ""):gsub("^%s+", ""):gsub("%s+$", "")
     local pass = tostring(f.pass or "")
+
+    -- 两个都留空 = **清空凭据**（退出小白云账号）。这条必须有：先前这里是
+    -- 「空 user → bad_user、空 pass → 沿用旧值」，于是想清空的人怎么保存都
+    -- 存不进去，.env 里旧账号还在，再点小白云照样直接登录 —— 用户以为
+    -- 「我已经设成空了它还在自动登录」。清空后桌面 atlas_ready()=false，
+    -- 点小白云会弹设置页二维码，不会再起登录进程。
+    if user == "" and pass == "" then
+        local ok, err = write_kv({ ATLAS_USER = "", ATLAS_PASS = "" },
+            { "ATLAS_USER", "ATLAS_PASS" })
+        if not ok then return fail(500, "写配置失败：" .. tostring(err), "write_failed") end
+        return json(200, { ok = true, cleared = true, path = env_path() })
+    end
     -- 小白云（digilink）的账号是邮箱地址
     if not user:match("^[%w%._%%%+%-]+@[%w%.%-]+%.%a%a+$") then
         return fail(400, "邮箱地址格式不对，例如 272097579@qq.com", "bad_user")
     end
+    -- 只填账号不填密码 = 改账号、沿用 .env 里的密码；两者都空已在上面拦掉
     if pass == "" then pass = read_env_value("ATLAS_PASS") or "" end
     if pass == "" then return fail(400, "请填写密码", "bad_pass") end
 

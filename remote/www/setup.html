@@ -235,6 +235,7 @@
 
       <div class="row">
         <button class="primary" type="submit" id="atlas-save">保存</button>
+        <button class="plain" type="button" id="atlas-clear">清空账号</button>
       </div>
     </form>
 
@@ -481,6 +482,30 @@
   atEye.addEventListener('click', function(){
     atPass.type = atPass.type === 'password' ? 'text' : 'password';
     atPass.focus();
+  });
+
+  /* 清空账号：把两个字段都留空 POST 上去 = 后端删凭据。清空之后桌面的
+     atlas_ready() 变 false，点「小白云」只会弹设置页二维码，不再自动登录。 */
+  var atClear = document.getElementById('atlas-clear');
+  if (atClear) atClear.addEventListener('click', function(){
+    if (!confirm('清空小白云的邮箱和密码？清空后桌面点「小白云」会弹二维码，不会自动登录。')) return;
+    atClear.disabled = true;
+    fetch('/api/atlas', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({user: '', pass: ''})
+    }).then(function(r){ return r.json(); }).then(function(b){
+      if (b && b.ok) {
+        atUser.value = '';
+        atPass.value = '';
+        atPass.placeholder = '小白云密码';
+        atPassHint.textContent = '保存后不回显';
+        atShow('ok', '✅ 已清空小白云账号（' + (b.path || '.env') + '）\n桌面点「小白云」会弹二维码。');
+      } else {
+        atShow('err', '❌ ' + ((b && b.error && b.error.message) || '清空失败'));
+      }
+    }).catch(function(e){ atShow('err', '❌ 请求失败：' + e); })
+      .then(function(){ atClear.disabled = false; });
   });
 
   fetch('/api/atlas').then(function(r){ return r.json(); }).then(function(s){
