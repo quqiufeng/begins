@@ -174,6 +174,9 @@ desktop/bin/wx.lua                              /opt/desktop/bin/wx.lua         
 desktop/bin/wx-detect.lua                       /opt/desktop/bin/wx-detect.lua                    755
 # 微信新消息 -> 桌面 lite TUI（pty 注入，TUI 未开时退回 serve /prompt）
 desktop/bin/wx-bridge.lua                       /opt/desktop/bin/wx-bridge.lua                    755
+# 兜底最小卡片模板：/opt/lite 下的 *_card.lua 是各人自己写的、部署不下发，新盒子
+# 那边是空的。提示词在「目录空」时指的就是这份，所以它必须随部署恒定存在。
+desktop/bin/wx-card-min.lua                     /opt/desktop/bin/wx-card-min.lua                  644
 # 微信侧栏：sway 里跟微信并排跑 lite TUI（root 身份，box 读不到 /root 下的 lite）
 desktop/deploy/lite-pane.sh                     /opt/desktop/bin/lite-pane.sh                     755
 desktop/deploy/lite-pane.service                /etc/systemd/system/lite-pane.service             644
