@@ -139,8 +139,13 @@ fbcon_bind
 # 渲染 ttf，能指定字体和字号，中文才有字形。fbcon 这条路在 meson 上走不通：
 # 内核没实现 KDFONTOP，setfont 直接 "Function not implemented"（rc=71），
 # 点阵换不了，8x16 在 2560 宽上有 320 列，小得没法看。
-LITE_FONT=${LITE_FONT:-TsangerJinKai02}
-LITE_FONT_SIZE=${LITE_FONT_SIZE:-22}
+#
+# 字体选等宽 CJK，不选楷体：fbterm 是按 ASCII 步进定格宽的，比例字体
+# （TsangerJinKai02）往这格里塞，中文行松成一团、列对不齐。Noto Sans Mono
+# CJK SC 的中文正好是 ASCII 的 2 倍宽，51 行×182 列的版面才立得住。
+# 字号 30 而不是 22：22 时行距 28px，2560x1440 上塞 51 行，3 米外读不了。
+LITE_FONT=${LITE_FONT:-Noto Sans Mono CJK SC}
+LITE_FONT_SIZE=${LITE_FONT_SIZE:-30}
 if ! command -v fbterm >/dev/null 2>&1; then
 	say "提示：没装 fbterm，退回内核点阵字体（中文会缺字）"
 fi
