@@ -151,13 +151,17 @@
     if (ri < 0) return -1;
     if (dir === 'right') {
       if (pos < rs[ri].length - 1) return rs[ri][pos + 1];
-      if (ri + 1 < rs.length) return rs[ri + 1][0];           /* 换到下一行行首 */
-      return rs[ri][0];                                       /* 最后一个：回到本行行首 */
+      /* 行尾按右：跨到下一行行首（真换行）。
+         **绝不回绕到本行行首**：那会让光标从屏幕最右瞬间窜回最左，
+         用户看到的就是「按一下就乱跳」（2026-12-13 实测 R2C1 按 LEFT
+         直接跳到 R1C4，横跨整个屏幕）。到头就停住。 */
+      if (ri + 1 < rs.length) return rs[ri + 1][0];
+      return -1;
     }
     if (dir === 'left') {
       if (pos > 0) return rs[ri][pos - 1];
       if (ri > 0) return rs[ri - 1][rs[ri - 1].length - 1];    /* 换到上一行行尾 */
-      return rs[ri][rs[ri].length - 1];
+      return -1;                                              /* 第一行行首：停住 */
     }
     if (dir === 'down') {
       if (ri + 1 < rs.length) {                                /* 下一行同列，短行就取最近的 */
@@ -224,7 +228,7 @@
   // （keybd 直通 + 原设备）都会被这里挡掉，保证"按一下移动一格"。
   // 窗口必须大于 keybd 的 REPEAT_MS(220)：直通进来的重复事件不带 repeat 标志，
   // 60ms 的窗口挡不住，一次按键会连跳两格。
-  var lastKeyCode = 0, lastKeyAt = 0, DEDUP_MS = 150;
+  var lastKeyCode = 0, lastKeyAt = 0, DEDUP_MS = 260;
   document.addEventListener('keydown', function (e) {
     var now = Date.now();
     if (e.repeat) return;
