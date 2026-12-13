@@ -343,6 +343,7 @@ deploy() {
 		ensure_libpctl
 		ensure_kmsflip
 		ensure_fbwall
+		ensure_local_dirs
 		ensure_vim
 	fi
 	[ "$MODE" = deploy ] && [ "$BOOT" = 0 ] && ensure_units
@@ -725,6 +726,27 @@ ensure_fbwall() {
 		echo "  编译 build/fbwall-aarch64（$(wc -c < "$_bin") B）"
 	fi
 	push_one "$_bin" /opt/desktop/bin/fbwall 755
+}
+
+# 本机三个落片目录：/root/movie（电影）、/root/music（音乐）、/root/book（书）。
+# 为什么要有：NAS 上的东西想本地看就得先拷下来，以前没地方放，全靠手敲 mkdir，
+# 换台盒子（125 这种重装过的）就发现「拖片子进来」无处可拖。桌面「本机」进去
+# 一眼能看见这三个，不用记路径。
+# 幂等：已经有就不动，只报里面几项 —— 绝不清理、不 chown、不覆盖内容。
+ensure_local_dirs() {
+	local out
+	out=$(ssh -n "$HOST" '
+		for d in movie music book; do
+			if [ -d "/root/$d" ]; then
+				printf "  存在  /root/%s（%s 项）\n" "$d" "$(ls -A "/root/$d" 2>/dev/null | wc -l)"
+			elif mkdir -p "/root/$d" 2>/dev/null && chmod 755 "/root/$d"; then
+				printf "  新建  /root/%s\n" "$d"
+			else
+				printf "  失败  /root/%s 建不出来（/root 只读？）\n" "$d"
+			fi
+		done') || true
+	printf '%s\n' "$out"
+	case "$out" in *失败*) FAILED=$((FAILED + 1));; esac
 }
 
 ensure_vim() {
