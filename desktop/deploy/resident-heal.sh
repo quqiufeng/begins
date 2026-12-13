@@ -57,6 +57,21 @@ want desktop || exit 0
 
 alive desktop.service && exit 0
 
+# 播放链在跑时绝不能插手 —— 这里有两个坑，第二个会把片子播到 90 秒直接杀：
+#   1) play.sh 的 drm_yield 先 stop 桌面、播放器随后才抢 master，中间 ~1s 空窗。
+#      timer 每 10s 扫一次，撞进去就会把桌面拉起来抢 master（=「快进就崩」复发）。
+#   2) 更狠：播放器是 setsid 起的，PPID=1，握着 card0。下面那段「孤儿残留」逻辑
+#      看它 PPID=1、持续超过 ORPH_GRACE=90s，就 kill -9 —— 等于播满 90 秒必崩。
+# 判据用 play.sh 自己留的戳 + 两个进程名，任一命中就整段跳过（并清掉孤儿戳，
+# 免得播完还留着旧时间戳把下一轮当残留）。
+if [ -e /tmp/play.desktop.stopped ] ||
+	pgrep -f '[p]lay\.sh' >/dev/null 2>&1 ||
+	pgrep -f '[v]4l2hevc' >/dev/null 2>&1; then
+	say "播放链在跑（play.sh / v4l2hevc），不碰 desktop"
+	rm -f "$ORPH" "$ORPH.t"
+	exit 0
+fi
+
 # 找谁握着 KMS（kmshold 的 sleep 是有意的常驻 fd，跳过）
 holder=""
 for p in /proc/[0-9]*; do

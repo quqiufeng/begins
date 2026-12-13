@@ -1,0 +1,8 @@
+[Unit]
+Description=每 10s 检查 desktop / keybd 是否还活着
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=10s
+AccuracySec=2s
+[Install]
+WantedBy=timers.target

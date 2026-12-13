@@ -124,6 +124,15 @@ desktop/deploy/keybd-pathfix.conf               /etc/systemd/system/keybd.servic
 # 不动 hub）+ 再跑一遍 audio-unmute.sh。脚本不上 udev，只开机 oneshot——
 # 播放中插拔不该被它打断。
 desktop/deploy/usb-audio-reset.service          /etc/systemd/system/usb-audio-reset.service        644
+# 常驻兜底：Restart=always 只管「进程崩了」，管不到 **有人 systemctl stop 过**
+# （play.sh 让 master 就是这种，systemd 判为授权停止，NRestarts 一直是 0）和
+# StartLimit 打满后 failed。2026-12-14 实测就栽在这：桌面被停，屏黑 7 小时，
+# 没有任何东西去看一眼。脚本以前只在仓库里、MANIFEST 漏登记 → 每次部署整份跳过。
+# 三条一起推：脚本 + service + timer（.units 已拆成两个真文件，单一来源）。
+# 守卫见脚本里「播放链在跑」那段：play.sh/v4l2hevc 活着就完全不碰 desktop。
+desktop/deploy/resident-heal.sh                 /usr/local/sbin/resident-heal.sh                   755
+desktop/deploy/resident-heal.service            /etc/systemd/system/resident-heal.service          644
+desktop/deploy/resident-heal.timer              /etc/systemd/system/resident-heal.timer            644
 # lite-serve：开机常驻 agent（0.0.0.0:8765），起始目录 = 记忆目录 = /opt/lite，
 # 它也持 /opt/lite/mem.lock —— desktop/deploy/lite.sh 的 MEMLOCK 必须指同一个路径。
 # ——桌面点 lite 时 TUI 抢不到锁只能 --readonly，靠的就是它。单元以前只在盒上，
@@ -867,9 +876,11 @@ ensure_vim() {
 # 用户桌面掀掉；其余三个守护进程（鼠标/微信检测/分辨率适配）没跑就直接拉起来。
 ensure_units() {
 	units=""
-	for u in desktop vmoused keybd wx-detect wx-bridge wx-bridge.path display-adapt usb-audio-reset lite-serve; do
+	for u in desktop vmoused keybd wx-detect wx-bridge wx-bridge.path display-adapt usb-audio-reset lite-serve resident-heal.timer; do
 		f=/etc/systemd/system/$u
-		[ "${u%.path}" != "$u" ] || f="$f.service"
+		# 名字自带后缀（wx-bridge.path / resident-heal.timer）就按原样查，
+		# 否则补 .service。以前只特判 .path，加 .timer 会被拼成 .timer.service。
+		case "$u" in *.*) ;; *) f="$f.service" ;; esac
 		ssh -n "$HOST" "[ -e $f ]" && units="$units $u"
 	done
 	[ -n "$units" ] || return 0

@@ -24,7 +24,8 @@
 | `keybd-resident.conf` | `/etc/systemd/system/keybd.service.d/resident.conf` |
 | `keybd-pathfix.conf` | `/etc/systemd/system/keybd.service.d/pathfix.conf` |
 | `resident-heal.sh` | `/usr/local/sbin/resident-heal.sh`（`chmod +x`） |
-| `resident-heal.units` | 拆成 `/etc/systemd/system/resident-heal.{service,timer}` |
+| `resident-heal.service` | `/etc/systemd/system/resident-heal.service` |
+| `resident-heal.timer` | `/etc/systemd/system/resident-heal.timer` |
 
 装完 `systemctl daemon-reload && systemctl enable --now resident-heal.timer`。
 （旧名 `desktop-heal.{sh,service,timer}` 已废弃，装新的时先 `disable --now` 再删。）
@@ -96,6 +97,11 @@ systemctl daemon-reload && systemctl enable --now keybd
   跑全屏测试时，stop 之前 touch，用完 rm。成对使用，忘了 rm 就再也拉不起来。
   keybd 不受它影响 —— 它不占屏，停了遥控就废了。
 - `touch /run/keybd-hold`：手工学码/改键位时用，heal 不碰 keybd。
+- **播放链在跑时整段不插手**：`/tmp/play.desktop.stopped` 存在，或 `play.sh` /
+  `v4l2hevc` 进程活着，就直接 `exit 0`。这条是 2026-12-14 补的，堵两个坑：
+  一是 `play.sh` 先 `stop desktop` 再让播放器抢 master，中间约 1s 空窗，timer 撞进去
+  会把桌面拉起来抢 master（「快进就崩」复发）；二是 `play.sh`/播放器走 `setsid`，
+  PPID=1，会被下面的孤儿逻辑当成残留，播满 `ORPH_GRACE` 就 `kill -9`。
 - KMS（`/dev/dri/card*`、`render*`）被别的程序占着时先不动 —— 那通常说明有人正在用屏。
   只有 PPID=1 且持续超过 `ORPH_GRACE`（默认 90s）才当孤儿 `kill -9`，
   避免把正常播放/测试打断。`kmshold` 的常驻 `sleep` fd 在扫描里已白名单跳过。
