@@ -483,20 +483,25 @@ local function go_up()
 	end
 end
 
--- ---------- HOME 连按两次 = 重启盒子 ----------
--- 遥控器上没有电源键，重启只能 ssh，沙发上做不到。约定：1.2 秒内连按两下
--- HOME 弹确认框（默认选中「取消」），左右换项、OK 执行、BACK/ESC 关。
--- 只按一下还是原来的「回桌面」，所以不会破坏既有习惯。
+-- ---------- HOME 连按两次 = 重启/关机 ----------
+-- 遥控器上没有电源键，重启和关机都只能 ssh，沙发上做不到。约定：1.2 秒内
+-- 连按两下 HOME 弹确认框（重启 / 关机 / 取消，默认落「重启」），左右换项、
+-- OK 执行、BACK/ESC 关。只按一下还是原来的「回桌面」，所以不破坏既有习惯。
 local HOME_DBL = 1200   -- 两次 HOME 的最大间隔（毫秒）
 local home_last, home_at = nil, 0
 
-local function do_reboot()
-	logf("重启：HOME 连按两次 + 确认")
+-- action 由 ui/powerdlg 给："reboot" / "shutdown"
+local function do_power(action)
+	local off = (action == "shutdown")
 
-	-- 先落日志、给屏幕一句话，再交给 systemd。桌面进程被 reboot 打断不用管。
-	toast("正在重启…", 5, theme.warn)
+	logf((off and "关机" or "重启") .. "：HOME 连按两次 + 确认")
+
+	-- 先落日志、给屏幕一句话，再交给 systemd。桌面进程被打断不用管；
+	-- 1 秒是留给这一帧画上屏的，sync 保证 NAS 上刚写的 memo 不丢。
+	toast(off and "正在关机…" or "正在重启…", 5, theme.warn)
 	dirty = true
-	os.execute("nohup sh -c 'sleep 1; sync; systemctl reboot' >/dev/null 2>&1 &")
+	os.execute("nohup sh -c 'sleep 1; sync; systemctl " .. (off and "poweroff" or "reboot")
+		.. "' >/dev/null 2>&1 &")
 end
 
 -- HOME = 回桌面首页（cfg.home_dir 那个虚拟目录），不是「光标挪到第一项」。
@@ -520,15 +525,15 @@ local function go_home()
 	return true
 end
 
--- HOME 一次 = 回桌面；1.2 秒内两次 = 弹重启确认框（遥控器没电源键）
+-- HOME 一次 = 回桌面；1.2 秒内两次 = 弹电源确认框（遥控器没电源键）
 local function home_press()
 	local now = sdl.ticks()
 
 	if home_last and now - home_last <= HOME_DBL then
 		home_last = nil
 		pdlg:show()
-		toast("连按两次 HOME：重启盒子？", 2, theme.text_dim)
-		logf("HOME 连按两次 → 重启确认框")
+		toast("连按两次 HOME：重启还是关机？", 2, theme.text_dim)
+		logf("HOME 连按两次 → 电源确认框")
 		dirty = true
 		return true
 	end
@@ -536,7 +541,7 @@ local function home_press()
 	return go_home()
 end
 
-pdlg.on_confirm = do_reboot
+pdlg.on_confirm = do_power
 
 function rescan()
 	fs:scan(fs.dir, fs:current() and fs:current().name)
@@ -590,7 +595,7 @@ local function on_key(name)
 	name = tostring(name or ""):upper()
 	if key_is_dup(name) then return true end
 
-	-- 重启确认框在最上层：开着的时候一个键都不许漏到底下的网格/预览
+	-- 电源确认框在最上层：开着的时候一个键都不许漏到底下的网格/预览
 	if pdlg.open and pdlg:key(name) then dirty = true; return true end
 	-- 二维码全屏：任意键关掉。必须排在预览前面，否则 LEFT/RIGHT 会被预览吃掉
 	if qr_on then qr_on = false; dirty = true; return true end
@@ -1185,7 +1190,7 @@ auto = automation.start(cfg.sock, {
 
 		for k, v in pairs(sem:state()) do st[k] = v end
 		st.preview = pv.open and pv.idx or false
-		-- 重启确认框：开着时 sel=1(确定)/2(取消)，关着是 false
+		-- 电源确认框：开着时 sel=1(重启)/2(关机)/3(取消)，关着是 false
 		st.confirm = pdlg.open and pdlg.sel or false
 		st.window = { w = win.W, h = win.H, driver = win.driver }
 		-- （会话退出的回收已挪到主循环，见 wl_host_gone 那段：不能再指望

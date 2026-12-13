@@ -1,19 +1,24 @@
--- ui/powerdlg.lua — 「是否重启盒子？」确认框
+-- ui/powerdlg.lua — 「重启还是关机？」确认框
 --
--- HOME 连按两次（main.lua 判间隔）弹这个：左「确定」右「取消」，左右键切换、
+-- HOME 连按两次（main.lua 判间隔）弹这个：重启 / 关机 / 取消三选一，左右键切换、
 -- OK/ENTER 定、BACK/ESC 关。选中项用色块高亮，遥控器上一个 OK 就执行，
--- 中间还隔着一层确认，不会误按一下就重启。
+-- 中间还隔着一层确认，不会误按一下就重启或关机。
 --
 -- 独立成模块是因为桌面主循环已经够长，而且验收要能单测几何（rect()）。
+-- 模块本身不知道「怎么重启」，动作名（reboot/shutdown）交给 main.lua 注入的
+-- on_confirm 去执行，单测里也不会真把机器关掉。
 
 local M = {}
 M.__index = M
 
 local floor = math.floor
 
--- 第 1 项「确定」在左，第 2 项「取消」在右。弹出来默认选中「确定」：
--- 连按两次 HOME 就是奔着重启来的，一下 OK 就执行；不想重启按 LEFT 到取消。
-local LABELS = { "确定", "取消" }
+-- 第 1 项「重启」在左，第 2 项「关机」，第 3 项「取消」。弹出来默认选中「重启」：
+-- 连按两次 HOME 就是奔着这个来的，一下 OK 就执行；要关机按一下 RIGHT，
+-- 不想动按 LEFT 到最右的取消（或直接 BACK）。
+local LABELS = { "重启", "关机", "取消" }
+-- sel → on_confirm 的参数；nil = 只是关框
+local ACTIONS = { reboot = true, shutdown = true }
 
 function M.new(cfg, sdl, ttf, theme)
 	local font = (type(cfg.font_path) == "function") and cfg.font_path() or cfg.font_path
@@ -29,7 +34,7 @@ end
 
 function M:show()
 	self.open = true
-	self.sel = 1   -- 默认落「确定」
+	self.sel = 1   -- 默认落「重启」
 end
 
 function M:close()
@@ -46,37 +51,54 @@ function M:rect(W, H)
 	return { x = floor((W - w) / 2), y = floor((H - h) / 2), w = w, h = h }
 end
 
--- 两个按钮的矩形（面板内）
+-- 每个按钮的矩形（面板内）。三按钮后每格只剩 (620 - 4*49)/3 ≈ 141px，
+-- 「重启」两个字在 22 号字下约 44px，居中够放。
 function M:buttons(W, H)
 	local r = self:rect(W, H)
+	local n = #LABELS
 	local pad = floor(r.w * 0.08)
-	local bw = floor((r.w - pad * 3) / 2)
+	local bw = floor((r.w - pad * (n + 1)) / n)
 	local bh = math.max(52, floor(r.h * 0.28))
 	local by = r.y + r.h - bh - floor(r.h * 0.12)
 	local out = {}
 
-	for i = 1, 2 do
+	for i = 1, n do
 		out[i] = { x = r.x + pad * i + bw * (i - 1), y = by, w = bw, h = bh }
 	end
 	return out
 end
 
+-- 选中项的语义动作名；「取消」返回 nil
+local function action_of(sel)
+	local label = LABELS[sel]
+
+	if label == "重启" then return "reboot" end
+	if label == "关机" then return "shutdown" end
+	return nil
+end
+
+-- 定下来：能执行就执行，否则（取消）只关框
+function M:commit()
+	local act = action_of(self.sel)
+
+	self.open = false
+	if act and ACTIONS[act] and self.on_confirm then self.on_confirm(act) end
+end
+
 -- 返回 true 表示吃掉这个键。确认才调 on_confirm，取消/返回只是关框。
 function M:key(name)
 	if not self.open then return false end
+
+	local n = #LABELS
+
 	if name == "LEFT" or name == "UP" or name == "PAGEUP" then
-		self.sel = 1
+		self.sel = math.max(1, self.sel - 1)
 		return true
 	elseif name == "RIGHT" or name == "DOWN" or name == "PAGEDOWN" then
-		self.sel = 2
+		self.sel = math.min(n, self.sel + 1)
 		return true
 	elseif name == "OK" or name == "ENTER" then
-		if self.sel == 1 then
-			self.open = false
-			if self.on_confirm then self.on_confirm() end
-		else
-			self.open = false
-		end
+		self:commit()
 		return true
 	elseif name == "BACK" or name == "ESC" or name == "EXIT" or name == "HOME" then
 		-- HOME 也当取消：框开着时再按 HOME 是想「算了」，不该又弹一层
@@ -91,17 +113,12 @@ function M:click(x, y, W, H)
 	if not self.open then return false end
 	local bs = self:buttons(W, H)
 
-	for i = 1, 2 do
+	for i = 1, #bs do
 		local b = bs[i]
 
 		if x >= b.x and x < b.x + b.w and y >= b.y and y < b.y + b.h then
 			self.sel = i
-			if i == 1 then
-				self.open = false
-				if self.on_confirm then self.on_confirm() end
-			else
-				self.open = false
-			end
+			self:commit()
 			return true
 		end
 	end
@@ -122,17 +139,17 @@ function M:draw(ren, W, H)
 	sdl.fill(ren, r.x, r.y, 2, r.h, t.border, 255)
 	sdl.fill(ren, r.x + r.w - 2, r.y, 2, r.h, t.border, 255)
 
-	local title = "是否重启盒子？"
+	local title = "重启还是关机？"
 	local fsz = t.font_title or 30
 
 	self.ttf.draw(ren, self.font, title, fsz, r.x + floor(r.w / 2),
 		r.y + floor(r.h * 0.18), t.ink or t.text, "center")
-	self.ttf.draw(ren, self.font, "重启会中断正在播放/阅读的内容", t.font_small or 16,
+	self.ttf.draw(ren, self.font, "都会中断正在播放/阅读的内容", t.font_small or 16,
 		r.x + floor(r.w / 2), r.y + floor(r.h * 0.18) + fsz + 14, t.muted, "center")
 
 	local bs = self:buttons(W, H)
 
-	for i = 1, 2 do
+	for i = 1, #bs do
 		local b = bs[i]
 		local on = (self.sel == i)
 
