@@ -416,8 +416,9 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 	local AS_BOX = "install -d -m 700 -o box -g box /run/user/1000; "
 		.. "exec runuser -u box -- env HOME=/home/box "
 		.. "XDG_RUNTIME_DIR=/run/user/1000 WLR_XWAYLAND=/bin/true "
-	-- 浏览器：cage 独占 DRM + chromium kiosk。这台盒子上 cog/WPE 已经不在系统里了
-	-- （dpkg 无 cog、全盘无 cog 二进制），cage+chromium 是还能跑通的直出路线。
+	-- 浏览器：sway 独占 DRM + chromium kiosk（原先是 cage，2026-12-13 换掉，
+	-- 原因见下面 sway-run.sh 那段注释）。cog/WPE 早就撤了：dpkg 无 cog、
+	-- 全盘无 cog 二进制，chromium 是这条直出路线上唯一的引擎。
 	if exists("/usr/bin/cage") and exists("/usr/bin/chromium") then
 		add_app({
 			name = "浏览器", kind = "browser", meta = "网页", order = 50,
@@ -432,13 +433,14 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 				-- 所以合成器一律 runuser 到 box（uid 1000，video/render/input 组），
 				-- 桌面本身仍是 root（它要 DRM master 和 /dev/input 独占）。
 				.. AS_BOX
-				-- 黑屏：cage 0.1.4 没有背景色选项，拿到 DRM master 就用自己的
-				-- 空 buffer 清屏（实测点下 ~1.0s 起全黑），要黑到 chromium 提交
-				-- 首页首帧（~4.3s）。中间三秒多的黑就是这么来的。
-				-- 修法：browser-run.sh 先起 chromium，0.6s 后把一张首页快照
-				-- （xdg-shell 窗口，desktop/bin/splash.c）map 上去盖住，固定盖 5s
-				-- 再撤掉，cage 回落到 chromium；撤图后再 kick.lua 戳一次重绘。
-				.. "dbus-run-session -- cage -- /opt/desktop/bin/browser-run.sh "
+				-- 合成器换 sway（2026-12-13）：cage 0.1.4 不实现 wlroots 的
+				-- buffer_age，焦点框换格时旧橙框永远留在另一张 buffer 上 ——
+				-- 实测 LEFT 后连抓 4 帧，橙框在「知乎/微博/知乎/微博」逐帧交替，
+				-- 用户看到的「乱跳、像两个选中」就是它，改页面救不了。
+				-- sway-run.sh 同时接管启动画面：sway 有背景层，
+				-- `output * bg <splash.png>` 把「首页 + 加载中」铺在窗口下面，
+				-- chromium 首帧一到自然盖住，所以 splash.c / 固定 5 秒 / kick 全废。
+				.. "dbus-run-session -- /opt/desktop/bin/sway-run.sh "
 				.. "chromium --kiosk --no-sandbox "
 				-- lang/translate：cage 直接起没有 locale，chromium 会判定页面是外语，
 				-- 右上角弹「翻译成英语」气泡盖住页面，一并关掉
@@ -449,6 +451,15 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 				.. "--disable-backgrounding-occluded-windows "
 				.. "--disable-renderer-backgrounding "
 				.. "--disable-dev-shm-usage --ozone-platform=wayland "
+				-- **这条是「按左却选中右边」的真解**（2026-12-13 实测）：
+				-- chromium 走 GPU 合成时提交的是带 modifier 的 dmabuf，sway 的
+				-- DRM 后端 import 不进 scanout（本次会话 /tmp/sway.log 里
+				-- "Failed to import buffer for scan-out" 累计 2556 次），
+				-- 于是屏幕长期停在旧帧、永远落后一格。
+				-- 关掉 GPU 合成后同一开关下失败降到个位数（本次 8 次），实测按键→上屏当场一致：
+				-- DOM 知乎#5 屏上就是知乎、DOM 抖音#6 屏上就是抖音（橙框像素定位）。
+				-- 只关合成就够，别退到 --disable-gpu（那连 GPU 栅格也丢了，翻页更慢）。
+				.. "--disable-gpu-compositing "
 				-- 关掉启动期后台联网（组件 CRX 校验、Sync、崩溃上报、域名可靠性探测），
 				-- 这些在盒子上全走 mihomo 代理。**实测收益≈0**：同口径「点图标→
 				-- 首页 target 可读」4196ms（关前）/ 4047ms（关后），噪声内；慢的是

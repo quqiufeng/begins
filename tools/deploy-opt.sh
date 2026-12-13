@@ -188,6 +188,10 @@ desktop/deploy/lite-pane.sh                     /opt/desktop/bin/lite-pane.sh   
 desktop/deploy/lite-pane.service                /etc/systemd/system/lite-pane.service             644
 # 微信会话唯一入口：只做单实例 + 起 sway（登录态掉了扫码，不在本地维护快照）
 desktop/deploy/wx-session.sh                    /opt/desktop/bin/wx-session.sh                    755
+# 合成器是 sway（不是 cage）：cage 0.1.4 缺 buffer_age，焦点框在两张 buffer
+# 之间逐帧交替。sway-run.sh 同时用 swaybg 背景层顶掉 splash.c/kick.lua。
+desktop/deploy/sway-run.sh                      /opt/desktop/bin/sway-run.sh                      755
+# cage 时代的启动壳与撤图戳（已不调用，留着给回滚用）
 desktop/deploy/browser-run.sh                   /opt/desktop/bin/browser-run.sh                   755
 # 撤 splash 后逼 chromium 提交一帧（被遮挡期间它不提交，撤图后屏上是空 buffer）
 desktop/deploy/kick.lua                         /opt/desktop/bin/kick.lua                         755

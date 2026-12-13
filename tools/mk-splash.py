@@ -43,6 +43,10 @@ def main():
     ap.add_argument("--w", type=int, default=2560)
     ap.add_argument("--h", type=int, default=1440)
     ap.add_argument("--text", default=TEXT)
+    # --png：同一张图另存 PNG。sway 这条路线不需要裸 RGBA —— 它用
+    # ·output * bg <png>· 铺背景层（swaybg 自己解码），比 splash.c 那个
+    # 独立窗口可靠：背景层永远在窗口下面，不会跟 chromium 抢「谁后 map」。
+    ap.add_argument("--png", default="")
     a = ap.parse_args()
 
     im = Image.open(a.src).convert("RGB")
@@ -65,6 +69,8 @@ def main():
     data = im.tobytes()          # RGBA，小端 8:8:8:8，splash.c 按这个顺序上传
     with open(a.dst, "wb") as f:
         f.write(data)
+    if a.png:
+        im.convert("RGB").save(a.png)
     print(f"{a.dst}: {len(data)}B ({a.w}x{a.h} RGBA), box={box}")
 
 
