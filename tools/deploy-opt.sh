@@ -162,6 +162,10 @@ desktop/sample/hello.md                         /opt/hello/DEPLOY.md            
 # 只读 /root/.atlas-cli/atlas-state + 调 systemctl atlas.service，不碰 mihomo 自身。
 desktop/sample/atlas.lua                        /opt/atlas/atlas.lua                              644
 desktop/sample/atlas.sh                         /opt/atlas/atlas.sh                               755
+# atlas.service 以前只在盒上手写，换机就凭记忆重来一遍，且**没有登录这一步**——
+# 只跑 connect.lua，靠 atlas-cli 在 /root/.atlas-cli 里的磁盘缓存会话冒充「已登录」
+# （12-13：.env 的 ATLAS_USER/ATLAS_PASS 清空后照样连上外网，就是它）。收编进库。
+desktop/deploy/atlas.service                    /etc/systemd/system/atlas.service                  644
 desktop/main.lua                                /opt/desktop/main.lua                             644
 desktop/bin/vmoused.lua                         /opt/desktop/bin/vmoused.lua                      755
 desktop/bin/vmouse.lua                          /opt/desktop/bin/vmouse.lua                       755

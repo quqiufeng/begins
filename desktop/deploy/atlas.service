@@ -1,0 +1,22 @@
+[Unit]
+Description=digilink 梯子（先用 .env 帐号密码登录，再自动选站点 + TUN 透明代理）
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# 两步，顺序不能换：
+#   ① login.lua --login-only  读 /root/.env 的 ATLAS_USER/ATLAS_PASS 真登录一次
+#   ② connect.lua --no-refresh 刷新以外照旧：TUN + 选站点 + 校验引擎
+# 少了 ①，atlas-cli 会拿 /root/.atlas-cli 里的磁盘缓存会话当「已登录」——
+# 12-13 就是这样：.env 两个键已经清空，服务却照样连上外网。
+# 缺凭据时 ① 直接 exit 2，整个单元失败，② 不会执行（也不会留假状态）。
+ExecStart=/usr/local/bin/luajit /opt/atlas/login.lua --login-only
+ExecStart=/usr/local/bin/luajit /opt/atlas/connect.lua --no-refresh
+ExecStop=/bin/sh -c "pkill -x atlas-cli; pkill -x mihomo; true"
+# 登录 pty 自己有 180s deadline，刷新订阅 + 选站点再要 1~2 分钟。
+TimeoutStartSec=600
+
+[Install]
+WantedBy=multi-user.target
