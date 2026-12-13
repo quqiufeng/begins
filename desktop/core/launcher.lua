@@ -166,6 +166,15 @@ end
 -- opts.watch = { log, pat = 上屏判据, fail = 失败判据, ms = 宽限毫秒 }
 -- opts.bg    = true → 按「返回」不是退出，是把这个 app 挂到后台继续跑（term app）
 -- 给了 watch 就边等边看：日志出现 fail 立刻收掉，宽限期内没出现 pat 也收掉。
+-- 启动分段打点（/tmp/launch.log）：点下到 cage exec 之间是黑屏，秒数要能查
+local function mark(tag)
+	local f = io.open("/proc/uptime", "r")
+	local up = f and f:read("*l") or ""
+	if f then f:close() end
+	local g = io.open("/tmp/launch.log", "a")
+	if g then g:write((up:match("^(%S+)") or "0"), " ", tag, "\n") g:close() end
+end
+
 function M:run(label, cmd, opts)
 	local cfg, screen = self.cfg, self.screen
 
@@ -191,24 +200,38 @@ function M:run(label, cmd, opts)
 		-- 打到自动化口才有的。停了它，用户就再也回不到桌面（实测卡在 VT1）。
 		if not self.bgable then term_gate(false) end
 		screen:suspend()
+		mark("suspend_done")
 		fbcon_bind()
 		-- 桌面持有显示器期间把 bg 的 lite 冻住了（见 util/fbcon.term_pause），
 		-- 要交给 VT 之前先解冻，否则切过去是一屏冻住的旧字。
 		fbcon.term_wake()
 		os.execute(("chvt %d >/dev/null 2>&1"):format(TERM_VT))
 	else
+		mark("run_enter")
 		self.chrome:toast(self.bgable
 			and ("启动 " .. label .. " …（返回 = 放后台继续跑）")
 			or ("启动 " .. label .. " …（退出后自动回桌面）"), 4)
 		if screen.ren then screen.sdl.present(screen.ren) end
+		mark("toast+present")
 		-- 让出 master 的空档（suspend 到子进程上屏之间）里，fbcon 会立刻把
 		-- 命令行推上主 plane：读文件开头说的「闪回命令行」。先解绑再放手。
 		fbcon.hold()
+		mark("fbcon_hold")
 		-- 非 term app：VT1 上常驻的 lite 若还在画，master 空档里屏上就是它
 		-- （「点什么都显示 lite」）。冻住 + 铺壁纸，露出的是壁纸。
 		if not self.bgable and not self.keep_kbd then
 			fbcon.term_pause()
-			fbcon.wall(true)
+			mark("term_pause")
+			-- 浏览器：chromium 在 A55 上要 4.5~4.9s 才可交互（分段实测见
+			-- config.lua 浏览器 cmd 上的注释），这期间主 plane 上是空的。
+			-- 铺一张首页快照，点下去是「立刻就是首页」，真起来后同图无缝接上。
+			if label == (cfg.KIND_LABEL and cfg.KIND_LABEL.browser) then
+				fbcon.wall_home()
+				mark("wall_home")
+			else
+				fbcon.wall(true)
+				mark("wall")
+			end
 		end
 		-- 反过来：term app（lite）自己就是 VT1 上那个 fbterm，起来前先解冻，
 		-- 否则切过去是一屏冻住的旧字（lite.sh 里也兜了一次，两手都要）。
@@ -231,6 +254,7 @@ function M:run(label, cmd, opts)
 		local env = (self.bgable or self.keep_kbd) and "LITE_KEEP_KEYBD=1 " or ""
 		local full = ("setsid sh -c %s </dev/null >>%s 2>&1 & echo $!"):format(
 			shq(env .. cmd .. "; echo $? >" .. shq(rcfile)), shq(cfg.launch_log))
+		mark("popen")
 		local h = io.popen(full)
 
 		pid = h and tonumber(h:read("*l") or "") or nil

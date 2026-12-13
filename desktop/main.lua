@@ -1366,6 +1366,20 @@ local function boot()
 	rescan()
 	logf(("启动 dir=%s %dx%d driver=%s 字号x%.2f"):format(fs.dir, win.W or -1, win.H or -1,
 		tostring(win.driver), theme.font_scale or 1))
+
+	-- 浏览器冷启动预热：把 chromium 主程序（270M）和它那 108 个依赖库读进 page
+	-- cache，用户过一会儿按「浏览器」时那些缺页换入就直接命中内存。
+	-- **必须在这里顺序做，绝不能塞进浏览器的启动命令里并行**：并行版实测把
+	-- 「点图标→首页可读」从 8.3/9.7s *拖慢到* 11.9/12.7s（同口径 drop_caches），
+	-- 因为 270M 的读盘正好抢走 cage/chromium 自己要的 eMMC 带宽；顺序做则
+	-- 6.4/6.7s。内存 3694M、空闲 2G，这 270M 留得住。
+	-- 浏览器已经在跑（桌面重启会恢复上次的 app）就不预热，免得又撞成并行。
+	if io.open("/usr/bin/chromium", "rb") then
+		os.execute("(pgrep -x chromium >/dev/null 2>&1 || setsid nohup "
+			.. "sh -c 'cat /usr/bin/chromium /usr/lib/chromium/*.so* >/dev/null 2>&1' "
+			.. "</dev/null >/dev/null 2>&1 &)")
+		logf("启动：预热 chromium 到 page cache（顺序，不抢浏览器启动的 I/O）")
+	end
 end
 
 -- 二维码全屏：白底黑块尽量铺满（按框等比 contain，倍数取整让模块边缘不糊）。

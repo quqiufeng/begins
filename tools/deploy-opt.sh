@@ -188,6 +188,9 @@ desktop/deploy/lite-pane.sh                     /opt/desktop/bin/lite-pane.sh   
 desktop/deploy/lite-pane.service                /etc/systemd/system/lite-pane.service             644
 # 微信会话唯一入口：只做单实例 + 起 sway（登录态掉了扫码，不在本地维护快照）
 desktop/deploy/wx-session.sh                    /opt/desktop/bin/wx-session.sh                    755
+desktop/deploy/browser-run.sh                   /opt/desktop/bin/browser-run.sh                   755
+# 撤 splash 后逼 chromium 提交一帧（被遮挡期间它不提交，撤图后屏上是空 buffer）
+desktop/deploy/kick.lua                         /opt/desktop/bin/kick.lua                         755
 # 微信卡在登录页时自动点绿按钮（root 侧常驻：点击要 /dev/uinput，box 点不了）
 desktop/bin/wxmouse.lua                         /opt/desktop/bin/wxmouse.lua                      755
 # 目录同步：本地目录/  远端目录/  默认权限  find -name 模式（省略=*.lua）
@@ -352,6 +355,7 @@ deploy() {
 		ensure_libpctl
 		ensure_kmsflip
 		ensure_fbwall
+		ensure_home_splash
 		ensure_local_dirs
 		ensure_vim
 	fi
@@ -735,6 +739,52 @@ ensure_fbwall() {
 		echo "  编译 build/fbwall-aarch64（$(wc -c < "$_bin") B）"
 	fi
 	push_one "$_bin" /opt/desktop/bin/fbwall 755
+}
+
+# 首页快照（浏览器启动期那块「立刻就是首页」的底图）。
+# 为什么需要：chromium 在 A55 上从 exec 到可交互 4.5~4.9s（分段实测 cage 1.0s /
+# 主进程 1.1s / GPU 3.7s / renderer 4.3s），这段里主 plane 是空的。桌面在让出
+# DRM master 之前把这张图写进 fb0，点下去第一帧就是首页，真页面起来后同图无缝接上。
+# 为什么在这里生成而不是入库：整屏 BGRA 是 14MB（2560x1440x4），入 git 没意义；
+# 而且它必须和 browser-home.html 同版本 —— 改了首页却贴旧快照，焦点框会先跳到
+# 上一版的卡片上。盒上有 chromium，就地 headless 截一张最省事、也永不过期。
+# 幂等：html 没比快照新就跳过。
+ensure_home_splash() {
+	local _html=$ROOT/desktop/assets/browser-home.html
+	[ -f "$_html" ] || return 0
+	# 为什么快照里不许有焦点框：首页把「上次停在哪张卡」写在 localStorage，
+	# 启动时是从那一格恢复的；快照却是固定的一帧。带框贴上去，4.4s 后真页面
+	# 一接管框就跳到另一格 —— 看着就是「自己乱跳」。所以快照拍一张「没有选中」
+	# 的干净版：临时副本末尾补一条 CSS 把 :focus 的橙色抹掉，盒子上的真页面不动。
+	ssh -n "$HOST" 'bash -s' <<'REMOTE' 2>&1 || FAILED=$((FAILED + 1))
+set -e
+h=/opt/desktop/deploy/browser-home.html
+s=/opt/desktop/assets/home.bgra
+p=/opt/desktop/assets/home.png
+[ -f "$h" ] || { echo '  跳过 home.bgra（盒上还没有 browser-home.html）'; exit 0; }
+if [ -f "$s" ] && [ -f "$p" ] && [ "$s" -nt "$h" ]; then echo '  已是新的 home.bgra（html 未变）'; exit 0; fi
+t=$(mktemp -d)
+trap 'rm -rf "$t"' EXIT
+cp "$h" "$t/splash.html"
+cat >>"$t/splash.html" <<'CSS'
+<style>
+  /* 只用于生成启动快照：抹掉选中态，避免快照的焦点框和真页面的焦点框对不上 */
+  a.card:focus { border-color: #e6e1d8 !important; box-shadow: none !important; }
+  a.card:focus .t { color: inherit !important; }
+</style>
+CSS
+# 无头截整屏：--window-size 就是屏分辨率，--hide-scrollbars 免得右侧多一条。
+# --disable-gpu 走软件光栅即可，出来的是静态图，不需要 GPU 路径。
+chromium --headless=new --disable-gpu --no-sandbox --hide-scrollbars \
+	--window-size=2560,1440 --screenshot="$t/h.png" "file://$t/splash.html" >/dev/null 2>&1 \
+	|| chromium --headless --disable-gpu --no-sandbox --hide-scrollbars \
+		--window-size=2560,1440 --screenshot="$t/h.png" "file://$t/splash.html" >/dev/null 2>&1 \
+	|| { echo '  失败 home.bgra（无头截图挂了）'; exit 1; }
+cp "$t/h.png" "$p" && chmod 644 "$p"
+ffmpeg -y -loglevel error -i "$t/h.png" -pix_fmt bgra -f rawvideo "$s" \
+	|| { echo '  失败 home.bgra（ffmpeg 转 BGRA 挂了）'; exit 1; }
+echo "  生成 home.bgra（$(wc -c < "$s") B）"
+REMOTE
 }
 
 # 本机三个落片目录：/root/movie（电影）、/root/music（音乐）、/root/book（书）。

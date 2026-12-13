@@ -319,7 +319,12 @@ local function http_get_json_list()
       c.take(2)  -- 丢弃 \r\n
     end
   else
-    parts[#parts+1] = c.drain()
+    -- 不能 drain 到 EOF：chromium 忽视请求里的 Connection: close，连接照旧长着，
+    -- 实测每次要等满 SO_RCVTIMEO（5s）才返回。warm.lua 轮询 160 次 = 13 分钟，
+    -- splash 永远撤不掉（踩过：黑屏没了但一直停在快照上）。按 Content-Length 收满就走。
+    local clen = tonumber(head:match("[Cc]ontent%-[Ll]ength:%s*(%d+)"))
+    local body = clen and c.take(clen)
+    parts[#parts+1] = body or c.acc
   end
   c.close()
   return status, table.concat(parts)

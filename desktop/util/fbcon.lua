@@ -100,6 +100,13 @@ end
 -- 这里把壁纸直接铺进 fb0，之后无论谁释放 master，露出来的都是壁纸。
 local WALL_BIN = os.getenv("DESKTOP_FBWALL") or "/opt/desktop/bin/fbwall"
 local WALL_RAW = os.getenv("DESKTOP_WALLPAPER") or "/opt/desktop/assets/wallpaper.bgra"
+-- 首页快照（浏览器启动期盖在屏上的那张）。点「浏览器」到首页可交互要
+-- 4.5~4.9s（A55 上 chromium 自己初始化了 3.4s，见 config.lua 那段实测注释），
+-- 这段时间主 plane 上只有壁纸 —— 用户看到的是「点了，黑着，过一会儿才有东西」。
+-- 把首页的样子铺进 fb0，点下去立刻就是首页，chromium 真起来后画面无缝接上
+-- （同一张图，接缝看不出来）。生成物，不入库：
+--   ffmpeg -i home.png -pix_fmt bgra -f rawvideo /opt/desktop/assets/home.bgra
+local SPLASH_HOME = os.getenv("DESKTOP_WALLPAPER_HOME") or "/opt/desktop/assets/home.bgra"
 local WALL_W = tonumber(os.getenv("DESKTOP_WALLPAPER_W") or "") or 2560
 local WALL_H = tonumber(os.getenv("DESKTOP_WALLPAPER_H") or "") or 1440
 
@@ -113,6 +120,8 @@ local function exists(p)
 end
 
 local wall_at
+-- 上一次铺的是哪张 raw（壁纸 / 首页快照），wall 的幂等判据要连它一起看
+local wall_raw
 
 -- 壁纸原始数据是生成物（2560x1440 BGRA = 14MB），不入库，新盒子/重装后必然没有。
 -- 缺文件就按当前配色的 paper 色自己铺一块纯色（桌面背景也是这个色，接缝看不见），
@@ -166,20 +175,30 @@ end
 -- 幂等：同一秒内重复调用直接返回（切 app 一次只需要铺一张）
 -- bg = theme.bg（打包成 0xRRGGBB）：壁纸缺席时用它合成纯色；换配色时跟着重铺，
 -- 免得主 plane 空档里露出上一套配色的底色。
-function M.wall(force, bg)
+-- img：给一张别的 raw（目前只有浏览器用 SPLASH_HOME），不给就是壁纸。
+-- 铺过一次要记住铺的是哪张 —— 同一秒里先铺壁纸再铺首页（或者反过来）不能被
+-- 时间窗当成重复调用吞掉，否则表现是「点了浏览器还是壁纸」。
+function M.wall(force, bg, img)
 	local now = os.time()
+	local raw = (type(img) == "string" and exists(img)) and img or WALL_RAW
 
-	if not force and wall_at == now then return true end
+	if not force and wall_at == now and wall_raw == raw then return true end
 	if not exists(WALL_BIN) then return false end
 	if type(bg) == "number" and bg ~= wall_bg then
 		wall_bg = bg
 		if uniform_wall() then synth_raw(bg) end
 		force = true
 	end
-	if not exists(WALL_RAW) and not synth_raw(bg) then return false end
-	os.execute(("%s %s %d %d >/dev/null 2>&1"):format(WALL_BIN, WALL_RAW, WALL_W, WALL_H))
-	wall_at = now
+	if raw == WALL_RAW and not exists(WALL_RAW) and not synth_raw(bg) then return false end
+	if not exists(raw) then return false end
+	os.execute(("%s %s %d %d >/dev/null 2>&1"):format(WALL_BIN, raw, WALL_W, WALL_H))
+	wall_at, wall_raw = now, raw
 	return true
+end
+
+-- 浏览器启动期铺首页快照。缺图（新盒子没生成过）就退回普通壁纸，不会白屏。
+function M.wall_home(bg)
+	return M.wall(true, bg, SPLASH_HOME)
 end
 
 -- ---------- VT1 上常驻的 lite（fbterm）----------

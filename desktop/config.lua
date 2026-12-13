@@ -432,11 +432,22 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 				-- 所以合成器一律 runuser 到 box（uid 1000，video/render/input 组），
 				-- 桌面本身仍是 root（它要 DRM master 和 /dev/input 独占）。
 				.. AS_BOX
-				.. "dbus-run-session -- cage -- chromium --kiosk --no-sandbox "
+				-- 黑屏：cage 0.1.4 没有背景色选项，拿到 DRM master 就用自己的
+				-- 空 buffer 清屏（实测点下 ~1.0s 起全黑），要黑到 chromium 提交
+				-- 首页首帧（~4.3s）。中间三秒多的黑就是这么来的。
+				-- 修法：browser-run.sh 先起 chromium，0.6s 后把一张首页快照
+				-- （xdg-shell 窗口，desktop/bin/splash.c）map 上去盖住，固定盖 5s
+				-- 再撤掉，cage 回落到 chromium；撤图后再 kick.lua 戳一次重绘。
+				.. "dbus-run-session -- cage -- /opt/desktop/bin/browser-run.sh "
+				.. "chromium --kiosk --no-sandbox "
 				-- lang/translate：cage 直接起没有 locale，chromium 会判定页面是外语，
 				-- 右上角弹「翻译成英语」气泡盖住页面，一并关掉
 				.. "--lang=zh-CN --accept-lang=zh-CN,zh "
 				.. "--disable-features=Translate,TranslateUI "
+				-- 铺截图窗口遮盖期间 chromium 会停帧（实测真实首帧从 4.9s 拖到 6.9s），
+				-- 这两个开关是官方给「被遮挡也别降速」准备的
+				.. "--disable-backgrounding-occluded-windows "
+				.. "--disable-renderer-backgrounding "
 				.. "--disable-dev-shm-usage --ozone-platform=wayland "
 				-- 关掉启动期后台联网（组件 CRX 校验、Sync、崩溃上报、域名可靠性探测），
 				-- 这些在盒子上全走 mihomo 代理。**实测收益≈0**：同口径「点图标→
