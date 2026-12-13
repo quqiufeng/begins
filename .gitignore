@@ -83,3 +83,7 @@ tags
 
 # vim 发布包产物（tools/pack-vim.sh 生成）
 dist/
+
+# CDP/浏览器自动化的 cookie 导出（真会话票，绝不入库）
+tools/chrome3/cookies/
+/tmp-cookies*.lua

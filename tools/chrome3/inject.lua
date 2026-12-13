@@ -159,14 +159,10 @@ if not cfg then
   os.exit(2)
 end
 
--- cookie 文件：优先用仓库里随脚本走的 cookies/<站>.lua（盒上 /root/*cookies.lua 是原始导出，仓库这份是快照）
-local cookiefile = select(2, ...)
-if not cookiefile then
-  local here = (arg and arg[0] or ""):match("^(.*)/[^/]+$") or "."
-  local local_copy = here .. "/cookies/" .. site .. ".lua"
-  local f = io.open(local_copy, "r")
-  if f then f:close() cookiefile = local_copy else cookiefile = cfg.cookies end
-end
+-- cookie 文件：**只在目标机上**（export_cookies.lua 的产物，如 /root/dycookies.lua）。
+-- 仓库里曾经放过一份 cookies/<站>.lua 快照，那是真的会话票（kt_member/_xsrf…），
+-- 一进 git 就等于把登录态推到远端，已删并 gitignore。别再往仓库写。
+local cookiefile = select(2, ...) or cfg.cookies
 local url = select(3, ...) or cfg.url
 -- cdplib 在加载时读全局 arg[3] 定 CDP 端口，所以要在 dofile 之前塞好
 arg = { [3] = select(4, ...) or "9222" }
