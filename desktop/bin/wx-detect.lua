@@ -49,6 +49,21 @@ local VFD    = env("WX_VFD")    or "/run/x98h-vfd.sock"
 -- 窗口被 wechat.conf 钉在左半屏 1280x1440，用户不拖不缩放 -> 常量，不每次量。
 local ROW_X, ROW_Y, ROW_W, ROW_H = 62, 81, 354, 65
 
+-- ── 一级判据：头像槽像素占比（2026-12-13，用户口径「先是用像素占比的」）──────
+-- 文件传输助手是**纯微信绿方块头像**（#07C160），照片头像里没有那块绿。
+-- 同一张图（125 / 2560x1440，行区 62,81 354x65）实测：
+--   第 1 行 文件传输助手  头像槽绿 48.1%(804/1672)   名字区绿 0.53%
+--   第 3 行 达人(照片头像) 头像槽绿  0.0%(0/1672)
+-- 所以「绿只集中在头像槽」就能认出这一行，**不用 OCR、不用模型**，0ms。
+-- 反例必须防：整行被选中时微信把整行刷绿（历史实测 95.6%），那时头像槽也绿
+-- —— 所以名字区必须**不绿**才算数，否则判不出、退回 OCR。
+-- 坐标相对行区左上角（换分辨率只改 ROW_* 和这四个）。
+local AVA_X0, AVA_Y0, AVA_X1, AVA_Y1 = 4, 8, 42, 52      -- 头像槽
+local NAME_X0, NAME_Y0, NAME_X1, NAME_Y1 = 45, 8, 200, 30 -- 名字（不含时间戳）
+local AVA_GREEN_RATIO = 0.30      -- 头像槽绿占比 ≥30% 认（实测 48.1%，照片头像 0%）
+local AVA_GREEN_MAX   = 0.05      -- ≤5% 明确不是（照片头像实测精确 0）
+local NAME_GREEN_MAX  = 0.10      -- 名字区绿 ≤10% 才认（实测 0.53%；整行选中会满绿）
+
 local POLL_MS    = tonumber(env("WX_POLL_MS")) or 2000   -- 采样周期
 -- 角标一直亮、但 bridge 那边没成功（取不到正文/投不出去）时，隔这么久再 append
 -- 一条**同一个 n** 的事件行把 bridge 再叫起来一次。bridge 的游标是「成功才推进」，
@@ -148,6 +163,43 @@ local function ppm_header(d)
   end
   if tok[1] ~= "P6" then return nil end
   return tonumber(tok[2]), tonumber(tok[3]), i + 1
+end
+
+-- 微信绿 #07C160(7,193,96)：g 明显高、r/b 都低。
+local function is_wx_green(r, g, b)
+  return g >= 150 and g - r >= 80 and g - b >= 60
+end
+
+-- 某矩形里「微信绿像素」占比；矩形是相对行区左上角的。返回 ratio, hit, total
+local function green_in(d, x0, y0, x1, y1)
+  local w, h, off = ppm_header(d)
+  if not w or not h then return nil end
+  local tot, hit = 0, 0
+  local ymax, xmax = math.min(h - 1, y1 - 1), math.min(w - 1, x1 - 1)
+  for y = math.max(0, y0), ymax do
+    local row = off + y * w * 3
+    for x = math.max(0, x0), xmax do
+      local i = row + x * 3
+      local r, g, b = d:byte(i, i + 2)
+      tot = tot + 1
+      if r and is_wx_green(r, g, b) then hit = hit + 1 end
+    end
+  end
+  if tot == 0 then return nil end
+  return hit / tot, hit, tot
+end
+
+-- 一级判据：像素占比判「这一行是不是文件传输助手」。
+-- true=是 / false=明确不是 / nil=判不出（整行选中、头像花、图坏了）-> 交给 OCR。
+local function row_is_wanted_px(d)
+  if not d or d == "" then return nil end
+  local a, ah, at = green_in(d, AVA_X0, AVA_Y0, AVA_X1, AVA_Y1)
+  local n = green_in(d, NAME_X0, NAME_Y0, NAME_X1, NAME_Y1)
+  if not a or not n then return nil end
+  if n > NAME_GREEN_MAX then return nil end        -- 整行绿底（选中）-> 判不出
+  if a >= AVA_GREEN_RATIO then return true, a, ah, at end
+  if a <= AVA_GREEN_MAX then return false, a, ah, at end
+  return nil
 end
 
 -- 未读角标：微信红底 #FA5151（r250 g81 b81）。
@@ -334,14 +386,29 @@ local function name_hit(name)
   return nil
 end
 
--- 名字块：y 最小那一行（容差 6px 吃掉抗锯齿/基线差），其中 x 最小者
+-- 名字块：y 最小那一行（容差 6px 吃掉抗锯齿/基线差），其中 x 最小者。
+-- 「要有字」才算候选（2026-12-13 修）：原来纯按 x 最小取，实测红点角标和 emoji
+-- 都排在名字左边 —— 2026-12-13 21:57 那条真消息就是这么被静默拦掉的：
+--   [ocr] 😄 1 文件传输助手  ->  row_name 取到「😄」-> 判「不是文件传输助手」
+-- 所以只有**含字母或汉字**（UTF-8 多字节 >=0x80，或 ASCII 字母）的框才配当名字，
+-- 纯数字（角标「1」）和纯符号（emoji）直接跳过。
+local function is_wordy(t)
+  return t ~= nil and t:find("[%a\128-\255]") ~= nil
+end
+
 local function row_name(bs)
+  local cand = {}
   local top = math.huge
-  for _, b in ipairs(bs) do if b.y < top then top = b.y end end
-  if top == math.huge then return nil end
-  local best
   for _, b in ipairs(bs) do
-    if b.y <= top + 6 and (not best or b.x < best.x) then best = b end
+    if is_wordy(b.text) and b.y < top then top = b.y end
+  end
+  if top == math.huge then return nil end
+  for _, b in ipairs(bs) do
+    if is_wordy(b.text) and b.y <= top + 6 then cand[#cand + 1] = b end
+  end
+  local best
+  for _, b in ipairs(cand) do
+    if not best or b.x < best.x then best = b end
   end
   return best and (best.text or ""):gsub("%s+", "") or nil
 end
@@ -349,7 +416,14 @@ end
 local ROW_PNG = env("WX_ROW_PNG") or ("/tmp/wx-detect-row-" .. tostring(C.getpid()) .. ".png")
 
 -- true=是文件传输助手（放行）/ false=明确是别的会话（拦）/ nil=判不出（放行）
-local function row_is_wanted(way)
+-- 两级：先像素占比（0ms，复用已抓的行区 PPM），判不出才 OCR。
+local function row_is_wanted(way, d)
+  local v, a = row_is_wanted_px(d)
+  if v ~= nil then
+    log("名字门(像素): 头像槽绿 %s -> %s", a and string.format("%.1f%%", a * 100) or "-",
+        v and "是文件传输助手" or "明确不是（照片头像，没有那块绿）")
+    return v
+  end
   local m = ocr()
   if not m then return nil end
   if not popen_ok(string.format("%s timeout %d grim -g '%d,%d %dx%d' -t png %s",
@@ -435,11 +509,16 @@ local function probe(path)
   end
   -- 名字门：只对现场抓的图做（给了一个 ppm 路径时没有 wayland env，抓不了）
   if way then
-    local g = row_is_wanted(way)
+    local g = row_is_wanted(way, d)
     log("probe: 名字门 = %s", g == true and "是文件传输助手 -> 会报"
         or g == false and "明确不是 -> 不报" or "判不出 -> 放行")
   else
-    log("probe: 传了图片路径，跳过名字门（要现场抓才能 OCR）")
+    -- 传了 ppm 路径（离线看图）：像素那级不需要 wayland，照样能验
+    local v, a = row_is_wanted_px(d)
+    log("probe: 名字门(像素) = %s（头像槽绿 %s）",
+        v == true and "是文件传输助手 -> 会报" or v == false and "明确不是 -> 不报"
+        or "判不出 -> 该走 OCR（这里抓不了图）",
+        a and string.format("%.1f%%", a * 100) or "-")
   end
   return 0
 end
@@ -471,14 +550,15 @@ local function startup_reconcile(way, st)
         cn, verdict, when)
     return
   end
-  local red = has_badge(scan_red(read_file(TMP) or ""))
+  local rowdata = read_file(TMP) or ""
+  local red = has_badge(scan_red(rowdata))
   os.remove(TMP)
   if not red then
     log("对账: lite 最后处理 n=%d（%s @%s），bridge 游标 n=%d seq=%d；"
         .. "屏幕无未读红点 -> 对得上，不动", cn, verdict, when, bn, bs)
     return
   end
-  local gate = row_is_wanted(way)
+  local gate = row_is_wanted(way, rowdata)
   if gate == false then
     log("对账: 屏幕有未读，但第一行不是%s -> 不报（lite 最后处理 n=%d %s @%s）",
         WANT_NAME, cn, verdict, when)
@@ -549,14 +629,15 @@ local function main()
         log("grim 失败 -> 重探 wayland")
         way = nil
       else
-        local red = has_badge(scan_red(read_file(TMP) or ""))
+        local rowdata = read_file(TMP) or ""
+        local red = has_badge(scan_red(rowdata))
         os.remove(TMP)
         if red then
           red_run = red_run + 1
           if red_run >= CONFIRM then
             if not st.unread then
               -- 上升沿候选：先过名字门（只在这一刻 OCR 一次，结果缓存在 gate）
-              if gate == nil then gate = row_is_wanted(way) end
+              if gate == nil then gate = row_is_wanted(way, rowdata) end
               if gate ~= false then
                 -- 上升沿：这是「有新消息」唯一的出处
                 -- seq 用 epoch 秒：单调、重启不复用，bridge 靠它判新旧。
