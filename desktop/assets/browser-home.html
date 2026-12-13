@@ -1,22 +1,36 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" translate="no">
 <head>
 <meta charset="utf-8">
+<meta name="google" content="notranslate">
 <title>首页</title>
 <style>
   :root { color-scheme: light; }
   * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  /* 盒子屏是 2560x1440、人坐两米外：原来是「内容按文档流从上往下堆」，
+     只有两行小卡片，顶部占 542px、下面 900px 全空，看起来就是一页贴在上边的
+     小方块。改成整屏 flex 布局，卡片网格 flex:1 吃掉中间全部高度，
+     每行等高，字号放大到电视可读。 */
   body {
     margin: 0; padding: 56px 72px;
+    display: flex; flex-direction: column;
     font-family: "Noto Sans CJK SC", "Noto Sans SC", system-ui, sans-serif;
     background: #fbfaf7; color: #22201d;
     outline: none;
   }
-  h1 { font-size: 44px; font-weight: 600; margin: 0 0 6px; letter-spacing: .02em; }
-  .sub { font-size: 20px; color: #8a8279; margin-bottom: 48px; }
-  .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 22px; }
+  h1 { font-size: 68px; font-weight: 600; margin: 0 0 10px; letter-spacing: .02em; }
+  .sub { font-size: 24px; color: #8a8279; margin-bottom: 40px; }
+  /* 行高给固定值 + 整块竖向居中：用 1fr 把卡片拉到 520px 高时，
+     每张卡里只有两行字浮在正中，看着像"一排空格子"。 */
+  .grid {
+    flex: 1 1 auto; min-height: 0;
+    display: grid; grid-template-columns: repeat(4, 1fr);
+    grid-auto-rows: 240px; align-content: center; gap: 26px;
+  }
   a.card {
-    display: block; padding: 26px 24px; border-radius: 14px;
+    display: flex; flex-direction: column; justify-content: center;
+    padding: 40px 36px; border-radius: 18px;
     background: #fff; border: 2px solid #e6e1d8;
     text-decoration: none; color: inherit; outline: none;
     /* 焦点切换必须是"瞬时"的：原来这里留着 .12s 过渡，过渡中途抓到的
@@ -31,12 +45,12 @@
   a.card:hover, a.card:focus { box-shadow: 0 8px 24px rgba(0,0,0,.08); border-color: #c9c0b2; }
   /* 遥控焦点：比 hover 更硬，隔两米也要一眼看见 */
   a.card:focus { border-color: #c2410c; box-shadow: inset 0 0 0 3px #c2410c; }
-  .t { font-size: 26px; font-weight: 600; margin-bottom: 6px; }
-  .d { font-size: 16px; color: #8a8279; }
+  .t { font-size: 42px; font-weight: 600; margin-bottom: 10px; }
+  .d { font-size: 24px; color: #8a8279; }
   a.card:focus .t { color: #c2410c; }
-  .key { display: inline-block; margin-top: 44px; font-size: 17px; color: #a0968a; }
+  .key { flex: 0 0 auto; margin-top: 34px; font-size: 22px; color: #a0968a; }
   kbd {
-    font: inherit; font-size: 15px; padding: 2px 8px; border-radius: 6px;
+    font: inherit; font-size: 19px; padding: 3px 10px; border-radius: 7px;
     background: #efeae0; border: 1px solid #ddd5c7; color: #5d564d;
   }
   #toast {
