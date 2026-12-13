@@ -603,14 +603,16 @@ curl -x 127.0.0.1:2080 -o /dev/null -w '%{http_code}\n' https://www.google.com  
 
 #### 10.9 为什么不引 python / expect / tmux
 
-| 备选 | 为什么不 |
+| 备选 | 为什么不（**是「不用于生产」，不是「盒上没装」**） |
 |---|---|
-| `pexpect` / `pyte` | 盒上没装、也没 pip 源；加了就是新增依赖面 |
-| `expect` | 语法老、没法做「高亮名导航」「新帧判据」这类有状态的判断 |
-| `tmux send-keys` | 盒上没有 tmux；而且它是**另一个人**在敲，拿不到帧边界（`fresh()` 失效） |
-| `script -q -c` | 能拿到 pty 但没有 `poll` 粒度，只能整段读，判不了「这一键到底生效没」 |
+| `pexpect` / `pyte` | 盒上没装，也没有 pip 源；加了就是新增依赖面 |
+| `expect` | 盒上有（`/usr/bin/expect`），但语法老、没法做「高亮名导航」「新帧判据」这类有状态的判断 |
+| `tmux send-keys` | **盒上有 tmux 3.3a、screen 也有**。不用它做生产是因为它是**另一个人**在敲，拿不到帧边界（`fresh()` 失效）；但**排查时它最快**，见 §10.11 |
+| `script -q -c` | 盒上有；能拿到 pty 但没有 `poll` 粒度，只能整段读，判不了「这一键到底生效没」 |
 
 FFI 直调 libc 只有 20 行 `cdef`，且完全同步可控。**这是盒子上的既定风格**：能用 luajit+FFI 就不引新运行时。
+（2026-12-13 更正：本表原写「盒上没有 tmux」，实测 `tmux 3.3a` / `/usr/bin/screen` / `/usr/bin/script`
+/ `/usr/bin/expect` 全在，只有 python2 没有。别再拿「没装」当理由。）
 
 #### 10.10 和桌面那张卡的关系（别串）
 
@@ -627,6 +629,80 @@ atlas-connect.lua (pty)  ──写──▶  /root/.atlas-cli/atlas-state  ─�
 - 调试**TUI 状态机**：`luajit connect.lua --trace`，看字符流。
 
 两个 socket 名字像，别混：`desktop-automation.sock` 是桌面的，`atlas-automation.sock` 是 app 的。
+
+#### 10.11 排查：一条一条往上爬，别猜（2026-12-13 拿血换的）
+
+「有帐号有密码却访问不了外网」这句话里藏着三层完全不同的故障，**先用五级台阶定位到层，再动代码**。
+每级一条命令，越往上越便宜：
+
+| 级 | 命令 | 答「是」说明 |
+|---|---|---|
+| 1 服务 | `systemctl is-active atlas` | 单元起了；`failed` 就 `journalctl -u atlas -o cat \| tail -40` |
+| 2 引擎 | `pgrep -x mihomo; ss -lntp \| grep 2080` | 引擎独立活着（**注意它跟 TUI 生死无关**） |
+| 3 状态 | `cat /root/.atlas-cli/atlas-state` | `NODE=` 空 / `STATE=off` = 状态机没走完，问题在 TUI，不在网络 |
+| 4 真出口 | `atlas status`；`curl -s -m12 https://ipinfo.io/json` | 出口 IP 是 HK 就真通了，`state` 说 on 也可能是假的 |
+| 5 卡在哪步 | `journalctl -u atlas -o cat \| grep -aE "刷新订阅\|TUN\|下移\|状态已写"` | 看它停在哪个关键词之前 |
+
+**第 3 级和第 4 级必须都查**：`atlas-state` 是 `connect.lua` 自己写的，它会撒谎（写 `STATE=on`
+但 mihomo 没起来是可能的）；反过来 mihomo 活着而 `atlas-state` 是空的，说明是上一轮残留。
+`mihomo 在跑` + `2080 监听` + `ipinfo 出口 HK` 三条同时成立才算通。
+
+##### 「登录成功，但说没有缓存的节点」——查这两个文件，别查密码
+
+这是 12-13 卡了几天的那口井。`~/.atlas-cli/` 下两个缓存**由两个不同动作写**：
+
+```bash
+ls -l --time-style=+%m-%d_%H:%M:%S /root/.atlas-cli/
+# 804f4c01.d290           登录时那句「正在拉取订阅」写（两万字节上下）
+# group_data_cache.json   ★只有「刷新订阅」才写★（`连接代理` 读的是它）
+```
+
+判据只有一条：**`group_data_cache.json` 的 mtime 早于 `*.d290` 的 mtime ⇒ 登录做过、刷新没做过 ⇒
+`连接代理` 必报 `❌ 没有缓存的节点，请先登录或刷新订阅`**。实测（15:36）：`d290` 14:31:57 已更新 22380B，
+`group_data_cache.json` 还停在 13:01:09 —— 帐号一直是对的，缺的只是那一刷新。
+
+所以看到「没有缓存的节点」**不要**去重跑登录、不要改密码、不要删会话文件。**要看的是登录那句
+「正在拉取订阅」到底写没写 `group_data_cache.json`——实测它不写。**
+
+##### 手工复现：用 tmux 驱动一次，比读状态机代码快十倍
+
+盒上 tmux 3.3a 在（`/usr/bin/tmux`），这是**排查**的正解（生产仍走 §10.2 的 pty，理由见 §10.9）：
+
+```bash
+ssh -tt root@192.168.1.125                    # ★ 必须 -tt：atlas-cli 要求 stderr 是终端
+tmux new-session -d -s at -x 100 -y 40 'atlas-cli'
+tmux capture-pane -pt at | grep -v '^$'       # 看现在画到哪
+tmux send-keys -t at Down Down Enter          # 逐键推进，一次一屏对一次
+tmux capture-pane -pt at | tail -20
+```
+
+两个实测到的硬约束：
+
+- **没有 tty 就只打印一行**「无法进入交互菜单：当前环境没有可交互终端」，然后退出——
+  裸 `ssh root@125 atlas-cli`、`nohup`、systemd 里直接跑，全是这个结果。要 `ssh -tt`，或塞进
+  tmux/screen，或像 `atlas.service` 那样由 pty 包一层。
+- **`atlas-cli` 一退，mihomo 还活着**：所以 `pgrep -x mihomo` 不能当「这次 TUI 成功」的判据，
+  上一个进程留下的引擎会让假象看起来像成功（这正是 `ExecStartPre` 里 `pkill -x mihomo` 的原因）。
+  同理 tmux 会话在 `atlas-cli` 退出瞬间就没了（`no server running on ...`），
+  **别拿 tmux 会话在不在当判据**。
+
+##### 两个别再改回去的地方
+
+`tools/atlas-connect.lua` 里这两处是 12-13 的修复点，谁「精简」谁复现 240 秒卡死：
+
+1. **`refresh_once` 的 ENTER 要重试**：crossterm 会偶发丢键，单发一次再 `wait_any(...,240)`
+   就是干等满 240s 然后判 `false`（日志里 `刷新订阅 = false` 紧跟着 `没有缓存的节点`）。
+   现写法：4 次、每次 4s 内 `#since()` 没涨就重发，`reacted` 之后才进 `wait_any`。
+2. **`connect_once` 见「没有缓存的节点」立刻 `return false`**：别白等 25s 的 TUN 询问框
+   （它不会来），让外层立刻去刷新重连。
+
+修完的真机证据（`systemctl start atlas`，含 `--force-login`）：
+
+```
+[+ 1s] 刷新订阅：发 ENTER      [+19s] 刷新订阅 = 获取到
+[+27s] TUN 高亮 = [是 (TUN 透明代理，需要 root)]
+[+27s] 下移 3 次 → [香港 A｜家宽]   [+30s] 状态已写 STATE=on · mihomo=1
+```
 
 ### 11 常驻三件套与「返回=隐藏」（微信 / 桌面 / lite）
 

@@ -250,7 +250,22 @@ log("主菜单就绪")
 local function refresh_once()
   if not REFRESH then return true end
   if not goto_item("刷新订阅", 20) then log("刷新订阅：导航失败"); dump(800); return false end
+  -- ENTER 会被偶发丢掉（crossterm）；发一次就干等 240s 是 12-13 卡死的真因。
+  -- 每次发完 4s 内没新帧就重发，最多 4 次；一旦有反应就进 wait_any。
   log("刷新订阅：发 ENTER")
+  local reacted = false
+  for i = 1, 4 do
+    local before = #since()
+    put(ENTER)
+    local stop = os.time() + 4
+    while os.time() < stop do
+      pump(200)
+      if #since() > before then reacted = true; break end
+    end
+    if reacted then break end
+    log("刷新订阅 ENTER 无响应（第 %d 次），重发", i)
+  end
+  if not reacted then dump(800); return false end
   local ok = wait_any({"已缓存", "获取到", "成功", "已更新"}, 240)
   log("刷新订阅 = %s", tostring(ok))
   if not ok then dump(800) end
@@ -305,6 +320,12 @@ if not goto_item("连接代理", 20) then log("导航失败（本轮跳过）");
 bump()
 log("按下 连接代理")
 if not enter_ok() then log("连接代理 ENTER 完全没反应") end
+
+-- ①-0 没缓存节点：立刻返回，让外层去刷新订阅（别白等 25s 等一个不会来的 TUN 框）
+if wait_fresh("没有缓存的节点", 8, true) then
+  log("连接代理 = 没有缓存的节点（需先刷新订阅）")
+  return false
+end
 
 -- ① TUN 询问
 if wait_fresh("TUN", 25, true) then
