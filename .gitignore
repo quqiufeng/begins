@@ -62,6 +62,8 @@ meson-vdec/logs/
 
 # 本地临时脚本（rk.sh 之类的一次性调试，不入库）
 .scratch/
+# 临时基准/抓帧草稿（ocrbench.lua、验图 png 这类跑完就该丢的）
+.tmp/
 
 # EDID 池的调试草稿（edid-pool/ 才是正式产物）
 /tmp/

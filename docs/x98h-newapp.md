@@ -684,3 +684,28 @@ atlas-connect.lua (pty)  ──写──▶  /root/.atlas-cli/atlas-state  ─�
   否则落到 `location /api/` 前缀 → `api.lua` 报 `unknown backend: xxx`。现在有
   `state key models nas music atlas health`。改完 lua **必须 `reload openresty`**（`lua_code_cache on`）。
 - 探活/保存这类接口**不要 `curl -X POST -d ''`**：空 body 会被当成「留空不改」，看着像没生效。
+
+## 13 OCR：升级到 PP-OCRv5（2026-12-13）
+
+- 两个模型目录都放 v5，**v4 保留作回落**：盒上 `/opt/desktop/models/`、本机 `/data/models/ocr/`。
+  三件套 `PP-OCRv5_mobile_det.onnx`(4.8M) / `PP-OCRv5_mobile_rec.onnx`(16.6M) /
+  `ppocr_keys_ocrv5.txt`(18383 条，md5 `4ec56068debe8c97d220bf99fe812109`)。
+- 选择顺序 v5→v4 写在调用方，**不是靠文件名硬编码**：`/opt/desktop/bin/wx-ocr.lua`（`SETS` 表，
+  自检入口 `M.model_set()`）、lite `lua/ffi/ocr.lua`（`model_set()`）、`ocrsrc/ocrd.c`（`try_dir()`）。
+  目录里只放 v4 的老机器行为完全不变。
+- **踩坑：字典 `cap = 8192` 是老常量**。v5 字典 18383 条 → 静默截断到 8192，识别不出字还看不出来
+  （实测丢 `NAS`、`0.37%`；日志只报 `dict 8192 chars`）。已改 `cap = 32768` + 截断时打 stderr。
+  换任何更大的字典先看这一行。
+- 实测（同一张 1520×632 中英混排图，3 次取最好）：盒 A55 **v4 14.49s → v5 13.71s（快 5%）**，
+  且 v5 保住空格；x86 上 v5 略慢（0.69→0.73s），单图无所谓。
+- 部署（模型不进 git，手工推）：
+  `scp det.onnx 125:/opt/desktop/models/PP-OCRv5_mobile_det.onnx` 等三件；**库必须一起换**
+  （否则还是 cap=8192）。盒上的 `libocr_simple.so` 用它自带的 ORT 1.20.1 编：
+  ```
+  gcc -O2 -fPIC -shared -o libocr_simple.so ocr_simple.c -I<ORT头> \
+      -L/opt/desktop/lib -l:libonnxruntime.so.1.20.1 -lm -Wl,-rpath,'$ORIGIN'
+  ```
+  本机 lite 那份链 ORT 1.26（`libocr_simple.so` 里有 `VERS_1.26.0`，混用直接 dlopen 失败）。
+- 盒上 `ocrd.service` 未启用（`/run/ocrd.sock` 不存在），`ocrd.c` 已同步 v5 优先，但二进制没重编
+  （盒上没有 ORT 头）；要用时先补头再 `helper/build.sh libocr_simple ocrd`。
+- **不升级 PP-OCR-VL-1.8**：PaddleOCR 3.8 默认模型，要 GPU/1.92G 权重，A55 + 3.7G 内存跑不动。

@@ -43,18 +43,43 @@ local function load()
   return lib
 end
 
-local handle
+-- 模型组：v5 优先，缺件回落 v4。盒上同一张 1520x632 图实测
+-- v4 14.5s / v5 13.7s，且 v5 保住「NAS」「0.37%」这类中英数字混排里的空格。
+-- 目录里只放 v4 的旧机器行为完全不变。
+local SETS = {
+  { "PP-OCRv5_mobile_det.onnx", "PP-OCRv5_mobile_rec.onnx", "ppocr_keys_ocrv5.txt" },
+  { "ch_PP-OCRv4_det_infer.onnx", "ch_PP-OCRv4_rec_infer.onnx", "ppocr_keys_v1.txt" },
+}
+
+local function file_ok(p)
+  local f = io.open(p, "rb")
+  if f then f:close(); return true end
+  return false
+end
+
+local handle, model_set_name
 local function get()
   if handle then return handle end
   local l = load()
   if not l then return nil end
-  handle = l.ocr_simple_create(MODELS .. "/ch_PP-OCRv4_det_infer.onnx",
-                               MODELS .. "/ch_PP-OCRv4_rec_infer.onnx",
-                               MODELS .. "/ppocr_keys_v1.txt")
-  if handle == nil then
-    load_err = "ocr_simple_create 失败（模型路径/ORT 不对？）"
+  for _, s in ipairs(SETS) do
+    local det, rec, dict = MODELS .. "/" .. s[1], MODELS .. "/" .. s[2], MODELS .. "/" .. s[3]
+    if file_ok(det) and file_ok(rec) and file_ok(dict) then
+      handle = l.ocr_simple_create(det, rec, dict)
+      if handle ~= nil then model_set_name = s[1]; break end
+      load_err = "ocr_simple_create 失败（模型路径/ORT 不对？）上一组：" .. s[1]
+    end
+  end
+  if handle == nil and load_err == nil then
+    load_err = "模型不全（" .. MODELS .. " 里既无 v5 也无 v4 三件套）"
   end
   return handle
+end
+
+-- 当前生效的模型组（排错用：/wx-ocr 自检会打印）
+function M.model_set()
+  get()
+  return model_set_name
 end
 
 function M.available()

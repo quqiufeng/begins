@@ -46,6 +46,7 @@
 | 盒上新增一个 app（遥控/书架/socket/HTTP/部署五层） | `docs/x98h-newapp.md`（盒上 `/root/AGENTS-newapp.md`；**故意拆出** AGENTS.md，否则被 20000 截掉） |
 | 浏览器自动化的调试口（CDP：爬虫/网页自动化测试/抓图抓请求） | `docs/x98h-newapp.md` **§9** |
 | 驱动第三方 TUI（没有 connect 子命令、只有全屏菜单）：pty + luajit FFI | `docs/x98h-newapp.md` **§10** |
+| OCR 模型版本（v5 优先/v4 回落）、换字典必看的 `cap` 坑 | `docs/x98h-newapp.md` **§13** |
 | lite 自身怎么改 | `~/.local/share/lite/AGENTS.md` |
 | 内核 7.2.12 从零编/装/回滚 | `x98h.md` §9（9.0 源码从 NAS、9.3 config、9.5 编译、9.6 安装、9.8 回滚） |
 | arm64 缺件/部署/装包 | `arm64fix.md` |
