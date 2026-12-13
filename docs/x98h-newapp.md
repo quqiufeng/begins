@@ -287,6 +287,13 @@ sleep 2; curl -s localhost:8080/api/box | head -c 300
 
 **别把它挂到 bridge / openresty 上**：CDP 等于「任意 JS 执行 + 读全部 cookie」，只留 127.0.0.1，远程走 ssh 隧道。
 
+**cookie / 会话票永不入库**（2026-12-13 踩的坑，我干的）：`export_cookies.lua` 导出的
+`cookies/<站>.lua` 里是**真票**——知乎 `z_c0`+`_xsrf`、抖音 `sessionid`+`sid_guard`、
+`kt_member`+`PHPSESSID`+`cf_clearance`，拿到就能直接冒充登录态。当初「随脚本走一份快照
+方便注入」把它们 commit 了，等于把账号推给远端。规矩：导出只落**目标机**
+（`/root/<站>cookies.lua`，600），仓库里只有 `export_cookies.lua`/`inject.lua` 代码；
+`.gitignore` 已挡 `tools/chrome3/cookies/`。已经泄露过的，只能去站点「退出所有设备」让票失效。
+
 #### 9.1 三个端点，curl 就能看
 
 ```sh
