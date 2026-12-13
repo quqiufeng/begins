@@ -52,16 +52,15 @@ fi
 # 扫 /proc/*/fd，把还挂在 /dev/dri/card0 上的进程认出来，属于「早该退出」的
 # （mpv / music.sh / 播放器 / ffmpeg）就 kill -9，然后最多等 3 秒让它掉 fd；
 # 认不出的只记日志不动它 —— 别把别的拿卡进程莫名其妙杀了。
+# 谁握着 /dev/dri/card0（pid 列表，去重）。一次 ls -l 扫完所有 fd 的软链目标：
+# 逐个 readlink 是 N 次 fork，盒上 772 个 fd 实测 **6986ms**；一次 ls 只要 71ms
+# （同一台 125 实测）。这个函数在**每次起桌面**的路上（播放器退出 → 回桌面），
+# 6986ms × 最多 6 轮 = 半分钟的黑屏，全白等在这里。play.sh 里同名函数 2026-12-04
+# 就换成这个写法了，run.sh 是另一份拷贝，漏改。
 card0_holders() {
-	for _d in /proc/[0-9]*; do
-		_p=${_d#/proc/}
-		[ "$_p" = "$$" ] && continue
-		for _f in "$_d"/fd/*; do
-			[ "$(readlink "$_f" 2>/dev/null)" = /dev/dri/card0 ] || continue
-			echo "$_p"
-			break
-		done
-	done
+	ls -l /proc/[0-9]*/fd/* 2>/dev/null |
+	sed -n 's#^.* /proc/\([0-9][0-9]*\)/fd/[0-9][0-9]* -> /dev/dri/card0$#\1#p' |
+	sort -un | grep -vx "$$"
 }
 
 drm_evict_music() {
@@ -69,11 +68,24 @@ drm_evict_music() {
 	# 先清 music.sh 这个 while 循环外壳：只 kill mpv 的话它 2 秒后就把 mpv 又拉
 	# 起来，新 mpv 抢不到 master → "Failed initializing any suitable GPU context"
 	# → 非 143 退出码 → 外壳判定崩溃再拉，无限循环。
-	for _pid in $(pgrep -f '[m]usic\.sh' 2>/dev/null); do
-		kill "$_pid" 2>/dev/null && _killed=1
+	# 一条 grep 扫完全部 cmdline，别用两条 pgrep：盒上 631 个进程里
+	# `pgrep -f '[m]usic\.sh'` 169ms、`pgrep -x mpv` 173ms（两次 342ms），
+	# 一次 `grep -la /proc/*/cmdline` 只要 43ms。这条路上每 100ms 都是黑屏。
+	# 模式里的 [m] / dr[m] 是防自匹配：grep 自己的 cmdline 里就带着这个模式串。
+	_shells=
+	_mpvs=
+	for _cf in $(grep -la -E 'gpu-context=dr[m]|[m]usic\.sh' /proc/[0-9]*/cmdline 2>/dev/null); do
+		_p=${_cf#/proc/}; _p=${_p%%/*}
+		[ -n "$_p" ] && [ "$_p" != "$$" ] || continue
+		if [ "$(cat "/proc/$_p/comm" 2>/dev/null)" = mpv ]; then
+			# cmdline 里已确认带 gpu-context=drm（grep 匹配的就是它）
+			_mpvs="$_mpvs $_p"
+		elif tr '\0' ' ' < "/proc/$_p/cmdline" 2>/dev/null | grep -q '[m]usic\.sh'; then
+			_shells="$_shells $_p"
+		fi
 	done
-	for _pid in $(pgrep -x mpv 2>/dev/null); do
-		tr '\0' ' ' < "/proc/$_pid/cmdline" 2>/dev/null | grep -q 'gpu-context=drm' || continue
+	# 外壳先死再杀 mpv：反了就等着外壳 2 秒后把 mpv 再拉起来（见上面注释）
+	for _pid in $_shells $_mpvs; do
 		kill "$_pid" 2>/dev/null && _killed=1
 	done
 	if [ "$_killed" = 1 ]; then
@@ -87,18 +99,22 @@ drm_evict_music() {
 	while [ "$_i" -lt 6 ]; do
 		_h=$(card0_holders)
 		[ -n "$_h" ] || return 0
+		_k=0
 		for _p in $_h; do
 			_c=$(cat "/proc/$_p/comm" 2>/dev/null)
 			_s=$(awk '{print $3}' "/proc/$_p/stat" 2>/dev/null)
 			case "$_c" in
 			mpv|ffmpeg|v4l2hevc*|hevcplay*)
 				echo "[run.sh] card0 仍被残留 $_c($_p) 持有，kill -9" >&2
-				kill -9 "$_p" 2>/dev/null ;;
+				kill -9 "$_p" 2>/dev/null && _k=1 ;;
 			*)
 				echo "[run.sh] card0 被 $_c($_p) 持有（state=$_s，不是已知播放进程，不动它）" >&2 ;;
 			esac
 		done
 		_i=$((_i + 1))
+		# 这一轮一个都没杀成 = 剩下的都是「不该碰」的，再扫 5 遍结论一模一样，
+		# 只会白睡 2.5s。用户看到的就是「播完回桌面莫名多等三秒」。
+		[ "$_k" = 1 ] || return 0
 		sleep 0.5
 	done
 	return 0

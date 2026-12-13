@@ -775,15 +775,37 @@ drm_restore() {
 	# 收尾时可能还短暂持着 card0，那时新桌面抢不到 master，靠 Restart=always
 	# 5s 一次硬转 —— 实测转过 64 圈（六分钟黑屏）。这里最多试 3 次，中间让
 	# /opt/desktop/run.sh 的 card0 兜底再清一遍，起不来就不再放手。
+	# 判据换成「desktop.log 里新出现一行 启动 dir=」：那是 main.lua 末尾统一
+	# 打的（窗建好、目录扫完、字号算完），比 is-active 准得多 —— Type=simple
+	# 下 systemctl start 一返回进程就是 active，而它 0.2s 后才可能 kmsdrm 失败。
+	# 原来的 `sleep 1.5` 是纯死等：run.sh 现在自己 0.7s 跑完，桌面实测
+	# 1.0~1.1s 就打这一行，白等 400ms 以上。
+	_dlog=$(printf '%s' "${DESKTOP_LOG:-/tmp/desktop.log}")
 	_i=0
 	while [ "$_i" -lt 3 ]; do
 		_i=$((_i + 1))
+		_sz=$(stat -c %s "$_dlog" 2>/dev/null || echo 0)
 		systemctl start desktop 2>/dev/null
-		sleep 1.5
-		systemctl is-active --quiet desktop 2>/dev/null && {
-			say "桌面已恢复（第 ${_i} 次起来）"
+		_t0=$(date +%s%N)
+		_ok=0
+		_j=0
+		while [ "$_j" -lt 40 ]; do     # 最多 4s，100ms 一粒
+			_j=$((_j + 1))
+			sleep 0.1
+			# 进程自己退了（kmsdrm not available）就别等满：立刻进重试，
+			# 原来那 1.5s 是死等，白等 1s 才知道它已经死了。
+			systemctl is-active --quiet desktop 2>/dev/null || break
+			_nz=$(stat -c %s "$_dlog" 2>/dev/null || echo 0)
+			[ "${_nz:-0}" -gt "${_sz:-0}" ] || continue
+			tail -n 4 "$_dlog" 2>/dev/null | grep -q '启动 dir=' && { _ok=1; break; }
+		done
+		# 兜底判据：日志写不出来（/tmp 满之类）时，稳定 active 也算起来了
+		[ "$_ok" = 0 ] && [ "$_j" -ge 12 ] \
+			&& systemctl is-active --quiet desktop 2>/dev/null && _ok=1
+		if [ "$_ok" = 1 ]; then
+			say "桌面已恢复（第 ${_i} 次起来，$(( ($(date +%s%N) - _t0) / 1000000 ))ms 上屏）"
 			return 0
-		}
+		fi
 		say "桌面第 ${_i} 次没起来（DRM 可能还被占），清一遍再试"
 		kill_players
 		pkill -9 -f 'ffmpeg .*-f s16le' 2>/dev/null
@@ -804,6 +826,25 @@ load_state() {
 }
 
 alive() { [ -n "${1:-}" ] && [ -r "/proc/$1/stat" ] 2>/dev/null; }
+
+# 等一个进程真的消失，最多 $2 毫秒（50ms 一粒）。返回 0=已经没了，1=还活着。
+# 原来是 `pctl quit; sleep 0.4; TERM; sleep 0.3; KILL` 三段死等 700ms：
+# 播放器收到 quit 实测 100ms 内就退了，剩下 600ms 纯白等，而这段全在
+# 「按返回 → 桌面回来」的关键路径上（用户报的"返回后要等好久"）。
+# 用轮询代替死等：死得快就早走，死不掉照样按原节奏 TERM/KILL，行为不变。
+wait_gone() {
+	_ms=${2:-400}
+	_n=$((_ms / 50))
+	[ "$_n" -gt 0 ] || _n=1
+	_i=0
+	while [ "$_i" -lt "$_n" ]; do
+		alive "$1" || return 0
+		_i=$((_i + 1))
+		sleep 0.05
+	done
+	alive "$1" && return 1
+	return 0
+}
 
 group_sig() {   # group_sig <SIG> <pgid>
 	_sig=$1; _pg=$2
@@ -1998,11 +2039,14 @@ do_stop() {
 	# 用户看到的就是「按返回键不退出、画面接着放」。
 	load_state >/dev/null 2>&1 || true
 	if alive "${VPID:-}"; then
-		# 先让播放器自己收尾（它知道要关 aout、还原 DRM），再兜底杀组
+		# 先让播放器自己收尾（它知道要关 aout、还原 DRM），再兜底杀组。
+		# 三段死等 700ms 改成轮询：正常退出 100ms 内就跳出，省 600ms。
 		pctl quit >/dev/null 2>&1
-		sleep 0.4
-		alive "${VPID:-}" && group_sig TERM "${VPID:-}"
-		sleep 0.3
+		if ! wait_gone "${VPID:-}" 400; then
+			group_sig TERM "${VPID:-}"
+			wait_gone "${VPID:-}" 300
+		fi
+		# 无条件再 KILL 整组：组里可能还有 ffmpeg 在往管道里灌（和原来一致）
 		group_sig KILL "${VPID:-}"
 	fi
 	# 音频那条是独立 setsid 组，不在 VPID 组里，单独收
