@@ -228,7 +228,10 @@ static void build_lut(float *out)
 		else if (h0)
 			tp.on = 0;
 		else
-			tp.on = hc_auto_on(tp.tf, g_cm.bit_depth);
+			/* 位深只是必要条件；还要宽色域/SEI 亮度元数据才算
+			 * 未标 HDR（cm_hdr_by_meta，见 csig.h）。 */
+			tp.on = hc_auto_on(tp.tf, g_cm.bit_depth) &&
+				cm_hdr_by_meta();
 	}
 	if (e && !strcmp(e, "clip")) tp.curve = TM_CLIP;
 	if (e && !strcmp(e, "reinhard")) tp.curve = TM_REINHARD;

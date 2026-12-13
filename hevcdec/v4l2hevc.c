@@ -3185,17 +3185,22 @@ static void tm_build(void)
 			return;
 		} else {
 			/* VUI 没写：HDR= 显式优先，否则按位深判（hc_auto_on：
-			 * 10bit 才当 HDR）。别再无脑兜底成 PQ——8bit SDR 片会被
-			 * 压一遍，中灰发白、高光削平。 */
+			 * 10bit 才当 HDR），但位深只是必要条件——还要有宽色域
+			 * 或 SEI 亮度元数据（cm_hdr_by_meta，见 csig.h）。只靠
+			 * 10bit 就压，整片 1080p 10bit SDR 会被当 PQ 压一遍：
+			 * 中灰发白、高光削平，外加 sat=0.90 去饱和。 */
 			if (hdr && (!strcmp(hdr, "1") || !strcmp(hdr, "on")))
 				tm.on = 1;
 			else if (hdr && (!strcmp(hdr, "0") || !strcmp(hdr, "off")))
 				tm.on = 0;
+			else if (!hc_auto_on(g_cm.transfer, g_cm.bit_depth))
+				tm.on = 0;
 			else
-				tm.on = hc_auto_on(g_cm.transfer, g_cm.bit_depth);
-			printf("TM: VUI=未标，按位深判 %s（bd=%d，HDR= 可覆盖）\n",
+				tm.on = cm_hdr_by_meta();
+			printf("TM: VUI=未标，判 %s（bd=%d 色域=%s SEI峰值=%.0f，HDR= 可覆盖）\n",
 			       tm.on ? "HDR" : "SDR 透传",
-			       g_cm.bit_depth ? g_cm.bit_depth : 0);
+			       g_cm.bit_depth ? g_cm.bit_depth : 0,
+			       cm_gamut(), csig_peak());
 		}
 	}
 	tm.tf = g_cm.transfer;		/* 0=未标，按 PQ 兜底（hc_is_hdr） */

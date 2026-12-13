@@ -102,6 +102,29 @@ static __attribute__((unused)) int cm_is_hdr(void)
 	return g_cm.transfer ? 0 : -1;
 }
 
+/* transfer 没写时，光"10bit"能不能算 HDR？不能。
+ *
+ * 实测（硅谷 S01-S04，同一个压制组）：1080p hevc Main10、yuv420p10le(tv)、
+ * primaries/transfer 全未标、无 CLL/MasteringDisplay —— 是彻头彻尾的 SDR 片。
+ * 旧规则 hc_auto_on() 只看 bit_depth>=10 就判 HDR，于是整片被
+ * PQ→bt1886 压一遍（中灰抬、高光削）+ sat=0.90 去饱和，屏上就是"发闷、脏、
+ * 暗部糊"；PC 上 mpv/VLC 对无标签 1080p 按 bt709 直显，所以只有盒子难看。
+ *
+ * 新规则：未标时要再拿两条硬证据，缺一条就按 SDR 透传——
+ *   1. VUI 自己说宽色域（primaries=BT.2020 / P3-D65）；
+ *   2. SEI 带了亮度元数据（maxCLL / mastering_max_luminance）。
+ * 真 HDR 片 transfer=16 走 cm_is_hdr() 那条，根本到不了这里；漏网的真 HDR
+ * 仍可用 HDR=1 强制开、HDR=0 强制关。
+ */
+static __attribute__((unused)) int cm_hdr_by_meta(void)
+{
+	if (g_cm.primaries == 9 || g_cm.primaries == 12)
+		return 1;
+	if (g_cm.max_cll > 0.0f || g_cm.mastering_max_luminance > 0.0f)
+		return 1;
+	return 0;
+}
+
 /* 色域名：只认枚举，不再拿浮点坐标去猜 */
 static __attribute__((unused)) const char *cm_gamut(void)
 {
