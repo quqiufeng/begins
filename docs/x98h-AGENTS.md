@@ -154,11 +154,13 @@ P.state()  P.ctl("status")  P.stop()  P.wait(ms)  P.pos_ms()  P.au()
 
 ## 7 音乐（mpv 单例）
 
-- `music.sh` 起全屏 mpv，歌单 `/opt/player/music.m3u`（433 行 WebDAV 直链 FLAC，路径带 `%XX` 别解开）。
+- **开 app 先选曲库**（本地 `~/music` 默认 / NAS `WEBDAV_MUSIC`）：mpv 以 `--idle --force-window` 起，
+  `pl-osd.lua` 画选择页，OK 后现扫生成 `/tmp/music-pick.m3u` 再 `loadlist`+shuffle。
+  `MUSIC_PICK=0`/`MUSIC_DIR` 可跳过；键位复用 `music-select`。
 - 控制走 `/tmp/m.sock`：`set_property pause/volume/playlist-pos`、`playlist-next/prev`、`script-message
   music-select/music-lyric`；keybd 的 `apps/music.lua` 是键位真相。
-- 曲库目录/检索靠 `.env` 的 `WEBDAV_MUSIC`/`WEBDAV_SEARCH`，设置页可改（表单留空=不改，要回默认就照灰字
-  填一遍；临时覆盖 `MUSIC_DIR` 最优先）。**凭据只从环境读**，不 print、不进 argv。
+- 曲库靠 `.env` 的 `WEBDAV_MUSIC`/`WEBDAV_SEARCH`，设置页可改（留空=不改）。**凭据只从环境读**，
+  不 print、不进 argv。老歌单 `/opt/player/music.m3u`（`%XX` 别解开）。
 
 ## 8 阅读器（懒起，进书架/开书都归它）
 

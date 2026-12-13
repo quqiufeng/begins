@@ -143,9 +143,11 @@ fbcon_bind
 # 字体选等宽 CJK，不选楷体：fbterm 是按 ASCII 步进定格宽的，比例字体
 # （TsangerJinKai02）往这格里塞，中文行松成一团、列对不齐。Noto Sans Mono
 # CJK SC 的中文正好是 ASCII 的 2 倍宽，51 行×182 列的版面才立得住。
-# 字号 30 而不是 22：22 时行距 28px，2560x1440 上塞 51 行，3 米外读不了。
+# 字号 22（2026-12-13 用户口径）：「22 太小」那次结论是**楷体比例字体**造成的错觉，
+# 换成等宽 CJK 后 22 号在 2560x1440 上是 14x28 一格、51 行，读得清也装得下内容；
+# 30 号太大（一行几句就换行）。想临时试别的字号仍可 env 覆盖 LITE_FONT_SIZE。
 LITE_FONT=${LITE_FONT:-Noto Sans Mono CJK SC}
-LITE_FONT_SIZE=${LITE_FONT_SIZE:-30}
+LITE_FONT_SIZE=${LITE_FONT_SIZE:-22}
 if ! command -v fbterm >/dev/null 2>&1; then
 	say "提示：没装 fbterm，退回内核点阵字体（中文会缺字）"
 fi

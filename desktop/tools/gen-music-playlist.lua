@@ -96,6 +96,24 @@ local function split(spec)
 	return nil, nil
 end
 
+-- ---------------- 本地目录 ----------------
+-- 参数是「机器上真存在、读得到的绝对目录」（/root/music）时不走 PROPFIND，
+-- 直接 find 扫盘、歌单里写绝对路径。本地曲库和 NAS 曲库是两条路：
+-- 混进来的话本地目录会被当成 dav 路径 → 一首也扫不到。
+local function shq(s) return "'" .. (s:gsub("'", "'\\''")) .. "'" end
+
+local function is_local_dir(p)
+	if p == "" or p:sub(1, 1) ~= "/" then return false end
+	local f = io.popen("test -d " .. shq(p) .. " && echo y")
+
+	if not f then return false end
+	local r = f:read("*l")
+
+	f:close()
+	return r == "y"
+end
+
+local local_dir = is_local_dir((arg and arg[1] or ""):gsub("%s+$", ""))
 local origin, start = split(arg and arg[1] or "")
 local base = origin or (env("WEBDAV_URL") or ""):gsub("/+$", "")
 
@@ -130,6 +148,34 @@ local function is_audio(name)
 	local ext = tostring(name or ""):match("%.([%w]+)$")
 
 	return ext ~= nil and AUDIO[ext:lower()] == true
+end
+
+-- 本地目录：find 一遍 → 排序 → 只留音频后缀 → 写绝对路径
+if local_dir then
+	local dir = (arg[1]):gsub("%s+$", ""):gsub("/+$", "")
+
+	if dir == "" then dir = "/" end
+	local f = io.popen("find " .. shq(dir) .. " -type f 2>/dev/null")
+	local files = {}
+
+	if f then
+		for line in f:lines() do files[#files + 1] = line end
+		f:close()
+	end
+	table.sort(files)
+
+	local out, n = { "#EXTM3U\n" }, 0
+
+	for _, p in ipairs(files) do
+		if is_audio(p) then
+			out[#out + 1] = p
+			out[#out + 1] = "\n"
+			n = n + 1
+		end
+	end
+	io.write(table.concat(out))
+	io.stderr:write(("gen-music-playlist: 本地 %s 音频 %d 首\n"):format(dir, n))
+	os.exit(n > 0 and 0 or 3)
 end
 
 start = start:gsub("/+$", "")

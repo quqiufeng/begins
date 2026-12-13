@@ -397,7 +397,28 @@ local function lyric_block(tp)
   return table.concat(out, "\n")
 end
 
+--------------------------------------------------------------------------- 曲库选择
+-- music.sh 起 mpv 时带 MUSIC_PICK=1（--idle=yes --force-window=yes，没歌单），
+-- 说明还没定放哪个目录：先画一页两行选择，默认光标在「本地 music」。
+-- 键位复用 keybd apps/music.lua 已经发的那三个 script-message：
+--   UP/DOWN = music-select up/down    OK = music-select play
+-- 选完自己跑生成器（mpv 的 subprocess，不阻塞、不用改 keybd），
+-- 拿到歌单写 /tmp/music-pick.m3u 再 loadlist，然后回到正常播放界面。
+local PICK_ON = (os.getenv("MUSIC_PICK") or "0") == "1"
+local PICK = { idx = 1, done = not PICK_ON, busy = false, msg = nil, items = {} }
+if PICK_ON then
+  local function trim(s) return ((s or ""):gsub("^%s+", ""):gsub("%s+$", "")) end
+  PICK.items = {
+    { label = "本地 music", dir = trim(os.getenv("MUSIC_PICK_LOCAL")) },
+    { label = "NAS 音乐目录", dir = trim(os.getenv("MUSIC_PICK_NAS")) },
+  }
+  if PICK.items[1].dir == "" then PICK.items[1].dir = "/root/music" end
+end
+
+local picker_block   -- 前向声明：draw 里要用，真正的实现放在 pick_choose 旁边
+
 draw = function()
+  if PICK_ON and not PICK.done then return mp.set_osd_ass(VW, VH, picker_block()) end
   local pos   = cur_pos()
   local sel   = cur_sel()
   local cnt   = mp.get_property_number("playlist-count") or 0
@@ -426,11 +447,93 @@ draw = function()
   local lyr = lyric_block(tp)
   if lst ~= "" then body = body .. "\n" .. lst end
   if lyr ~= "" then body = body .. "\n" .. lyr end
+  -- 选完曲库的确认提示：自己画一行小字（mp.osd_message 是大号居中字，
+  -- 会把频谱和标题压住，--osd-level=0 下也不受控），3 秒后自动消失。
+  if PICK.notice and os.time() <= (PICK.notice_until or 0) then
+    body = body .. "\n" .. string.format(
+      "{\\fn%s\\an8\\pos(%d,40)\\fs9\\c&H00C8FFC8&\\bord1.2\\3c&H00000000&}%s{\\r}",
+      FONT, VW / 2, esc(PICK.notice))
+  end
   mp.set_osd_ass(VW, VH, body)
+end
+
+-- 选择页：两行大字（本地 / NAS），光标行亮黄，底部一句提示 + 正在扫盘时的状态
+picker_block = function()
+  local out = {}
+  local function line(s, y, fs, col, bold)
+    return string.format(
+      "{\\fn%s\\an5\\pos(%d,%d)\\fs%d\\b%d\\c&H%s&\\bord1.4\\3c&H00000000&}%s{\\r}",
+      FONT, VW / 2, y, fs, bold, col, esc(s))
+  end
+  out[#out + 1] = line("选择曲库", 110, 22, "00FFFFFF", 1)
+  for i, it in ipairs(PICK.items) do
+    local on = (i == PICK.idx)
+    out[#out + 1] = line((on and "▸ " or "  ") .. it.label, 168 + (i - 1) * 30,
+      16, on and "0000E5FF" or "00A8A8A8", on and 1 or 0)
+  end
+  -- 光标那项的真实目录：NAS 可能是 dav://… 长路径，截一段够认
+  local d = PICK.items[PICK.idx].dir or ""
+  if d == "" then d = "（没配置：设置页 → NAS → 音乐目录）" end
+  out[#out + 1] = line(cut(d, 56), 236, 9, "00808080", 0)
+  out[#out + 1] = line(PICK.msg or "上下键选择 · OK 播放 · 返回 退出", 262, 10,
+    PICK.msg and "0040C0FF" or "0090B0B0", 0)
+  return table.concat(out, "\n")
+end
+
+-- 选中 → 现扫目录（subprocess 不阻塞渲染）→ 写歌单 → loadlist 开播
+local function pick_choose()
+  if PICK.busy then return end
+  local it = PICK.items[PICK.idx]
+  local dir = it.dir or ""
+  if dir == "" then
+    PICK.msg = "NAS 音乐目录没配置：先去设置页填"
+    return draw()
+  end
+  PICK.busy, PICK.msg = true, "正在扫 " .. it.label .. " …"
+  draw()
+  mp.command_native_async({
+    name = "subprocess",
+    args = {
+      os.getenv("MUSIC_LUAJIT") or "/usr/local/bin/luajit",
+      os.getenv("MUSIC_GEN") or "/opt/player/gen-music-playlist.lua", dir,
+    },
+    capture_stdout = true, capture_stderr = true, playback_only = false,
+  }, function(ok, res, err)
+    local out = (ok and type(res) == "table" and res.status == 0 and res.stdout) or ""
+    local n = select(2, (out or ""):gsub("\n", "")) - 1   -- 首行是 #EXTM3U
+    if n < 1 then
+      PICK.busy, PICK.msg = false, "这个目录里没扫到歌（" .. tostring(it.label) .. "）"
+      local tail = (type(res) == "table" and res.stderr or ""):gsub("%s+$", "")
+      if DEBUG and tail ~= "" then dbg("pick fail: %s", tail) end
+      return draw()
+    end
+    local path = os.getenv("MUSIC_PICK_M3U") or "/tmp/music-pick.m3u"
+    local f = io.open(path, "wb")
+    if not f then
+      PICK.busy, PICK.msg = false, "歌单写不进去：" .. path
+      return draw()
+    end
+    f:write(out)
+    f:close()
+    PICK.busy, PICK.done = false, true
+    mp.commandv("loadlist", path)
+    mp.commandv("playlist-shuffle")      -- mpv 0.35.1 有这个命令（--input-cmdlist 已验证）
+    mp.set_property_number("playlist-pos", 0)
+    PICK.notice = string.format("曲库：%s（%d 首）", it.label, n)
+    PICK.notice_until = os.time() + 3
+    draw()
+  end)
 end
 
 -- 遥控（keybd apps/music.lua）→ {"command":["script-message","music-select","up|down|play"]}
 mp.register_script_message("music-select", function(what)
+  if PICK_ON and not PICK.done then
+    if what == "up" and PICK.idx > 1 then PICK.idx = PICK.idx - 1
+    elseif what == "down" and PICK.idx < #PICK.items then PICK.idx = PICK.idx + 1
+    elseif what == "play" then return pick_choose() end
+    PICK.msg = nil
+    return draw()
+  end
   if what == "up" then clamp_sel(-1)
   elseif what == "down" then clamp_sel(1)
   elseif what == "play" then

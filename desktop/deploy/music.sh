@@ -8,8 +8,13 @@
 # apps/music.lua 走下面的 IPC 控制口，不靠 evdev 抢设备：
 #   OK=播放/暂停  左右=上一首/下一首  音量±  静音  返回=退出（桌面自动回来）
 #
+# 开 app 先让人选曲库（2026-12-13 用户要的）：mpv 先起 idle 窗口，「本地 music」
+# （默认光标）/「NAS 音乐目录」两行，上下选、OK 确认后 pl-osd.lua 现扫目录再开播。
+#   MUSIC_PICK     1=开选择页（默认）；0=不问，直接按下面的目录开播
+#   MUSIC_LOCAL_DIR 本地曲库目录，默认 $HOME/music（盒上是 /root/music）
+#
 # 环境变量（都可覆盖，调试用）：
-#   MUSIC_DIR      曲库目录，优先级最高（临时换目录/调试用）
+#   MUSIC_DIR      曲库目录，优先级最高（临时换目录/调试用；给了它就不问，直接放它）
 #   否则读 ~/.env 的 WEBDAV_MUSIC（设置页「NAS → 音乐目录」改的就是它）
 #   再否则用内置默认 dav://192.168.1.53:5005/sata11-18072858035/mp3/无损
 #                  （也认 /sata11-... 纯路径和 http://host:port/path）
@@ -33,6 +38,16 @@ DIR=${MUSIC_DIR:-}
 # 万一没 source 成功（权限/换盒子）再手动剥一层，免得路径里混进引号扫不到文件。
 [ -n "$DIR" ] || DIR=$(printf '%s' "${WEBDAV_MUSIC:-}" | sed -e "s/^'//" -e "s/'$//" -e 's/^"//' -e 's/"$//')
 [ -n "$DIR" ] || DIR=dav://192.168.1.53:5005/sata11-18072858035/mp3/无损
+
+# ---- 曲库选择：开 app 时先问「本地 music / NAS 音乐目录」，默认光标在本地 ----
+# 默认开；MUSIC_PICK=0 关掉（回到「直接用 WEBDAV_MUSIC 那条链」的老行为）。
+# MUSIC_DIR 显式给定（调试/换目录）时不再问，那个值就是要放的目录。
+LOCAL_DIR=${MUSIC_LOCAL_DIR:-}
+[ -n "$LOCAL_DIR" ] || LOCAL_DIR=${HOME:-/root}/music
+# NAS 那一项就是 DIR（WEBDAV_MUSIC 的 dav://… / http(s)://… / /顶层路径 三种写法都认）
+NAS_DIR=$DIR
+PICK=${MUSIC_PICK:-1}
+[ -n "${MUSIC_DIR:-}" ] && PICK=0
 # 歌单生成器是 LuaJIT + libcurl FFI（复用桌面 core/dav.lua），不需要 python3
 LUAJIT=${MUSIC_LUA:-${LUAJIT:-}}
 if [ -z "$LUAJIT" ]; then
@@ -94,6 +109,17 @@ raise_usb_vol() {
 # 上一轮留下的 socket：mpv 启动时自己会 unlink，别提前删（可能正在播）
 rm -f "$SOCK.stale" 2>/dev/null || true
 
+# 选择模式下歌单由 mpv 里的 pl-osd.lua 现扫（pl-osd 拿 MUSIC_* 这几条 env 去调生成器，
+# 选完自己 loadlist），这里不再预扫——否则会先白扫一遍 NAS 才让人选。
+if [ "$PICK" = 1 ] && [ -n "$LUAJIT" ] && [ -f "$GEN" ]; then
+	export MUSIC_PICK=1 MUSIC_PICK_LOCAL="$LOCAL_DIR" MUSIC_PICK_NAS="$NAS_DIR"
+	export MUSIC_GEN="$GEN" MUSIC_LUAJIT="$LUAJIT"
+	export MUSIC_PICK_M3U="${MUSIC_PICK_M3U:-/tmp/music-pick.m3u}"
+	say "曲库选择：本地 $LOCAL_DIR ／ NAS ${NAS_DIR:-（未配置）}"
+	PLAY_ARGS="--idle=yes --force-window=yes"
+else
+	PLAY_ARGS="--playlist=$LIST --shuffle"
+
 # ---- 1) 先生成歌单，落盘到 /opt/player ----
 if [ "${MUSIC_REGEN:-1}" != 0 ] && [ -f "$GEN" ] && [ -n "$LUAJIT" ]; then
 	TMP="$LIST.tmp.$$"
@@ -111,6 +137,14 @@ fi
 
 if [ ! -s "$LIST" ]; then
 	echo "music.sh: 歌单不存在或为空：$LIST" >&2
+	exit 1
+fi
+fi   # ← 非选择模式
+
+# 选择模式却起不来（缺 luajit/生成器）时别让 mpv 空着手进 idle：
+# 那种组合下 PLAY_ARGS 根本没赋过值，这里直接说明原因退出，桌面会自己回来。
+if [ -z "${PLAY_ARGS:-}" ]; then
+	echo "music.sh: 没进选择模式也没有歌单（PICK=$PICK LUAJIT=${LUAJIT:-无} GEN=$GEN）" >&2
 	exit 1
 fi
 
@@ -180,7 +214,7 @@ mpv --no-config --vo=gpu --gpu-context=drm $MODE_ARG $GPU_FLAGS --fs --osc=no \
 	--lavfi-complex="$LAVFI" \
 	--osd-level=0 --osd-font="${OSD_FONT:-TsangerJinKai02}" \
 	--script=/opt/player/pl-osd.lua \
-	--playlist="$LIST" --shuffle --loop-playlist=inf \
+	$PLAY_ARGS --loop-playlist=inf \
 	--cache=yes --cache-secs=10 --demuxer-max-bytes=32MiB \
 	--input-ipc-server="$SOCK"
 	rc=$?
