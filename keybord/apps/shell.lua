@@ -10,10 +10,13 @@ local M = {
 }
 
 M.map = {
-	HOME = "launch.reader", HOMEPAGE = "launch.reader", HOMEPAGE2 = "launch.reader",
+	-- 空屏（桌面没有、播放器没有）时按主页/OK 的老语义是「拉起阅读器」，
+	-- 但主页键撞上全局主页（keybd CFG.home_keys）后就是坑：播放期桌面被
+	-- play.sh 停掉，nav.home 失败 fallback 到这里 → 按主页反而起了阅读器
+	-- （2026-12-13 09:47:55 日志）。主页一律 noop，ENTER/OK 仍可拉阅读器。
+	HOME = "noop", HOMEPAGE = "noop", HOMEPAGE2 = "noop", ["C-1"] = "noop",
 	ENTER = "launch.reader", OK = "launch.reader", MENU = "launch.reader",
 	BACK = "noop", ESC = "noop",
-	["C-1"] = "launch.reader",
 }
 
 function M.repeatable(action) return action == "noop" end

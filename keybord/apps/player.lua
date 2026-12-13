@@ -30,6 +30,12 @@ M.map = {
 	VOLUMEUP = "volup", VOLUMEDOWN = "voldn", MUTE = "mute",
 	MENU = "menu", OPTION = "menu", C = "menu",
 	STOP = "quit", STOPCD = "quit", BACK = "quit", ESC = "quit", EXIT = "quit",
+	-- ⌂ 主页：播放中按主页 = 退出播放 **并**回桌面首页（不是只退出、停在片单）。
+	-- 遥控器实测报 KEY_1+Ctrl（C-1），键盘/别家遥控是 HOME/HOMEPAGE。
+	-- keybd 的 home_global 只在桌面**真可达**时才把 HOME 截给桌面；播放期
+	-- play.sh 用 systemctl stop desktop 停了桌面（DRM master 让给播放器），
+	-- 桌面不在 → HOME 落到这里（以前落到 shell → 反而去起阅读器）。
+	HOME = "home", HOMEPAGE = "home", ["C-1"] = "home",
 	INFO = "status", BLUE = "status",
 	["C-2"] = "mute", ["C-3"] = "menu", ["C-4"] = "volup", ["C-5"] = "voldn",
 }
@@ -49,9 +55,9 @@ local PCTL = {
 	backmore = "seek -300",
 }
 
-function M.repeatable(action)
+function M.repeatable(action)  -- home 不连发：一次按到底就够了
 	return action ~= "toggle" and action ~= "mute" and action ~= "quit"
-		and action ~= "menu" and action ~= "status"
+		and action ~= "menu" and action ~= "status" and action ~= "home"
 end
 
 -- 优先走 libpctl.so（FFI 直连，零 fork）；没编进/没装上再退回 sock.lua
@@ -98,12 +104,42 @@ function M.detect(env)
 	return true, "status ok"
 end
 
+-- ⌂ 主页：退出播放 + 请桌面回首页。
+-- play.sh 的 do_stop 会把桌面拉起来（drm_restore），但桌面从起播时那个目录
+-- （DESKTOP_START_DIR）开跑，只 quit 的话停在片单里，还得再按一次主页。
+-- 所以 quit 之后等桌面自动化口就绪，补一发 nav.home。
+local HOME_WAIT = 12   -- 12 × 0.2s = 2.4s：实测桌面 ~1.8s 上屏
+
+function M.go_home(env)
+	local rc = os.execute(("%s key quit >/dev/null 2>&1"):format(M.play_sh))
+	local quit_ok = (rc == 0 or rc == true)
+	local sock = env and env.sock
+	local dsock = os.getenv("DESKTOP_AUTOMATION_SOCK") or "/tmp/desktop-automation.sock"
+
+	if not sock or not sock.json_req then return quit_ok, "quit（没有 sock 模块，桌面自己起来后请手按主页）" end
+	local err
+
+	for _ = 1, HOME_WAIT do
+		local r, e = sock.json_req(dsock, '{"cmd":"click","id":"nav.home"}', 800)
+
+		if r then
+			if r.ok == false then return quit_ok, "桌面回了 error: " .. tostring(r.error) end
+			return true, "退出播放 + nav.home"
+		end
+		err = e
+		os.execute("sleep 0.2")
+	end
+	return quit_ok, "退出播放 OK，桌面口没等到: " .. tostring(err)
+end
+
 function M.run(action, key, env)
 	if action == "status" then
 		local ok, r = pctl(env, "status")
 
 		return ok, r
 	end
+
+	if action == "home" then return M.go_home(env) end
 
 	if PCTL[action] then return pctl(env, PCTL[action]) end
 

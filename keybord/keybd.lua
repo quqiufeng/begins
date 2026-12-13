@@ -465,6 +465,84 @@ local function wx_session_live()
 	return WXCHK.live
 end
 
+-- —— 黑屏兜底：每次按键顺手查一遍"屏幕是不是没人管" ——
+-- 判据两条同时成立才动手：
+--   1) 前台解析落到兜底层 shell —— 说明桌面(10)/阅读器/播放器**一个都没认领**；
+--   2) DRM 上没有任何 master —— 内核 debugfs clients 表里没人 master=y，
+--      也就是屏幕是真黑，不是被播放器/音乐/sway 占着出图。
+-- 那时把 desktop.service 拉起来。为什么需要它：desktop 自己 Restart=always，
+-- 但 play.sh 起播第一步就 systemctl stop desktop（DRM master 让给播放器），
+-- 退出时 do_stop → drm_restore 再 start 回来；中间任何一步炸掉（播放器被 KILL、
+-- play.sh 没接住 pctl quit、ssh 断在 do_stop 里）屏幕就一直黑着，遥控器按什么
+-- 都没人接 —— 用户看到的就是"盒子死了"，实际只差一次 start。
+-- 反过来的地方：播放器/音乐**故意**占屏时桌面是被让出去的，抢回来会把播放抢崩，
+-- 所以有 /tmp/play.desktop.stopped 或 play.sh/music.sh 在跑就一律不救。
+local DESKGUARD = { at = -1e9 }
+local DESK_THROTTLE_MS = 8000
+
+-- true=没人出图（黑屏） / false=有人在当 master / nil=debugfs 判不了
+local function screen_dark()
+	local set = proc.drm_masters()
+
+	if set == nil then return nil end
+	for _ in pairs(set) do return false end
+	return true
+end
+
+local function desk_unit_state()
+	local p = io.popen("systemctl is-active desktop 2>/dev/null")
+
+	if not p then return "" end
+	local s = (p:read("*a") or ""):gsub("%s+$", "")
+
+	p:close()
+	return s
+end
+
+local function desk_yielded()
+	local f = io.open("/tmp/play.desktop.stopped")
+
+	if f then f:close() return "播放器让出中" end
+	f = io.open("/tmp/play.state")
+	if f then
+		local s = f:read("*a") or ""
+
+		f:close()
+		if s:find("%S") then return "播放中" end
+	end
+	if proc.cmdline("play.sh") then return "play.sh 在跑" end
+	if proc.cmdline("music.sh") then return "music.sh 在跑" end
+	return nil
+end
+
+local function rescue_desktop(app, key)
+	if app and app.name ~= "shell" then return end
+	local now = evdev.now_ms()
+
+	if now - DESKGUARD.at < DESK_THROTTLE_MS then return end
+	local busy = desk_yielded()
+
+	if busy then return end
+	local dark = screen_dark()
+
+	if dark == false then return end          -- 有人在出图（桌面自己/播放器/sway）
+	DESKGUARD.at = now
+	local st = desk_unit_state()
+
+	-- 不起 unit 只管启：Restart=always 已经在兜，这里只在"没有进程"时补一刀。
+	-- --no-block 必须有：keybd 是单线程，key 处理路径上不能等 systemd 起桌面。
+	if st == "active" or st == "activating" or st == "reloading" then
+		if dark == nil then return end        -- 判不了黑不黑，别乱重启一个活桌面
+		log("黑屏：desktop 单元=%s 但没人当 DRM master → restart（按 %s 触发）",
+			st, tostring(key))
+		os.execute("systemctl --no-block restart desktop >/dev/null 2>&1")
+		return true
+	end
+	log("黑屏：desktop 单元=%s 且没人出图 → start（按 %s 触发）", st, tostring(key))
+	os.execute("systemctl --no-block start desktop >/dev/null 2>&1")
+	return true
+end
+
 local function press(name, code, val, devname, t)
 	-- 微信会话跑着 + 遥控器「返回」：显示器交回桌面，一个事件都不往 sway 直通。
 	-- 桌面活着（有窗口）时走它的 wx.hide；桌面没窗口（sway 持 card0 时它根本
@@ -503,19 +581,39 @@ local function press(name, code, val, devname, t)
 	end
 
 	local app, why = resolve()
-	-- 主页键：前台是播放器/阅读器/浏览器/music/lite 也交给桌面 —— 那些 app 自己
-	-- 收到 HOME 只会 noop（浏览器里甚至会被页面吃掉），遥控器上就"按主页没反应"。
+	-- 主页键：前台是播放器/阅读器/浏览器/music/lite 也交给桌面 ——
 	-- 桌面在外部 app 运行期间只放行 busy 口子的几条命令，nav.home 就在里面：
 	-- 它收掉 app 再回到 cfg.home_dir（desktop/main.lua busy()）。
+	-- 但桌面必须**真的可达**才截走：播放期间 play.sh 用 systemctl stop desktop
+	-- 把桌面停了（DRM master 让给播放器），socket 也没了 → nav.home 连不上，
+	-- 日志里就是 "nav.home FAILED exec act.lua"，再 fallback 到 shell 去起
+	-- 阅读器（2026-12-13 09:47:55）。这时 HOME 应留给前台 app：播放器的
+	-- HOME = "home"（退出播放 + 回首页）。detect 走 force 绕过 2s 缓存。
 	if CFG.home_global and CFG.home_keys[name] then
 		local d = app_of(CFG.home_app)
+		local alive = d ~= nil
 
-		if d then app, why = d, "global:home" end
+		if d and d.detect then
+			ENV.force = true
+			local ok, det = pcall(d.detect, ENV)
+
+			ENV.force = nil
+			alive = (ok and det) and true or false
+			if not alive then
+				log("主页：%s 不可达（%s）→ 交给前台 %s", tostring(d.name),
+					tostring(det), tostring(app and app.name or "无"))
+			end
+		end
+		if alive then app, why = d, "global:home" end
 	end
 	if not app then
 		log("press %s code=%s: 没有前台 app（%s）", name, tostring(code), tostring(why))
+		if val == 1 then rescue_desktop(nil, name) end
 		return
 	end
+	-- 落到兜底层 = 没人认领；顺手看看屏是不是黑的（黑就拉起桌面）。
+	-- 放在派发之前：这一步只是判定 + start，真正的动作照旧交给 app。
+	if val == 1 then rescue_desktop(app, name) end
 
 	local layer = tostring(why or "up")
 

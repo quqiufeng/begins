@@ -66,7 +66,7 @@ function M.detect(env)
 		now = f and tonumber(f:read("*a"):match("([%d%.]+)")) * 1000 or 0
 		if f then f:close() end
 	end
-	if now - cache.t < CACHE_MS then return cache.ok, cache.det end
+	if not (env and env.force) and now - cache.t < CACHE_MS then return cache.ok, cache.det end
 
 	-- 只发 brief：它就是"人在不在 + 当前在哪"的完整答案，成功即 up。
 	-- 以前先 ping 再 brief，两次往返白等一次（state 冷启动那 150ms 就出在这）。
