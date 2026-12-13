@@ -283,7 +283,11 @@ function M:draw(ren, fs, W, H)
 	local last = min(n, (self.row0 + self.rows) * self.cols)
 
 	if n == 0 then
-		local msg = fs.err and ("无法读取目录：" .. tostring(fs.err)) or "这里没有可显示的文件"
+		local e = fs.err and tostring(fs.err)
+		-- dav 层给的已经是完整人话（"NAS 不存在，请重新设置…"），别再套
+		-- 「无法读取目录：」前缀 —— 屏上同一件事说两遍，用户还看不出重点。
+		local msg = e and (e:find("请重新设置", 1, true) and e or ("无法读取目录：" .. e))
+			or "这里没有可显示的文件"
 		local col = fs.err and t.warn or t.text_dim
 
 		sdl.clip(ren)

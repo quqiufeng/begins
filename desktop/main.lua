@@ -510,6 +510,12 @@ local function go_home()
 
 		if not ok then toast(tostring(err), 2, theme.warn); return false end
 		logf("HOME → 桌面（从 " .. tostring(from) .. "）")
+	elseif fs.err or #fs.items == 0 then
+		-- dir 已经是首页但 items 是空的：上一次 scan 失败（典型是点了 NAS，
+		-- 而 NAS 不在线）后 self.dir 没变、items 被清空 —— 这时只说「已在桌面」
+		-- 等于按键失灵，屏上那行报错永远修不好。重扫一次当场恢复。
+		fs:scan(cfg.home_dir)
+		logf("HOME 重扫首页（上次 scan 失败：" .. tostring(fs.err) .. "）")
 	else
 		-- 已经在桌面：退化成光标回第一项，按键别像失灵的
 		toast("已在桌面", 1.4, theme.text_dim)

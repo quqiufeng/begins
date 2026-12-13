@@ -245,8 +245,16 @@ local function perform(url, opts, write_fn, write_data)
 	curl.curl_easy_cleanup(h)
 	if slist then curl.curl_slist_free_all(slist) end
 	if rc ~= 0 then
-		return nil, ("curl: %s"):format(ffi.string(curl.curl_easy_strerror(rc)))
+		-- 别把 libcurl 的英文甩到桌面上：用户看到 "Couldn't connect to server"
+		-- 既不知道是自己 NAS 关了，也不知道该去哪改。NAS 这条路径上唯一能
+		-- 照着做的动作就是首页「设置」→ NAS，所以直接说这句话。
+		-- 原始 rc/strerror 留在 M.last_raw 里，排错时看得到，屏上不出现。
+		local raw = ("curl %d: %s"):format(rc, ffi.string(curl.curl_easy_strerror(rc)))
+
+		M.last_raw = raw
+		return nil, "NAS 不存在，请重新设置（首页「设置」→ NAS）"
 	end
+	M.last_raw = nil
 	return http
 end
 
@@ -282,7 +290,19 @@ local function propfind(n, remote, depth)
 		return nil, "帐号密码错误，请在设置页面修改"
 	end
 	if http ~= 207 and http ~= 200 then
-		return nil, ("HTTP %d %s"):format(http, url)
+		if http == 404 then
+			-- 极空间换了账号/共享目录后 /sata11-<uid> 就整条不存在了。base 本身
+			-- （或它的祖先）404 = 地址配错，正是「不存在，请重新设置」该出现
+			-- 的地方；子目录 404 只是那个目录被删/改名，别让人去改设置。
+			local base = tostring(n.base or "/"):gsub("/+$", "")
+			local r = tostring(remote):gsub("/+$", "")
+
+			if r == "" or r == "/" or base == "" or base:sub(1, #r) == r then
+				return nil, "NAS 不存在，请重新设置（首页「设置」→ NAS）"
+			end
+			return nil, "NAS 上不存在这个目录（可能已删除或改名）"
+		end
+		return nil, ("NAS 返回 HTTP %d，请稍后重试"):format(http)
 	end
 	return table.concat(buf)
 end
@@ -418,7 +438,8 @@ function M.download(cfg, vpath, dest)
 	end
 	if http ~= 200 and http ~= 206 then
 		os.remove(dest)
-		return nil, ("HTTP %d"):format(http)
+		if http == 404 then return nil, "NAS 上不存在这个文件（可能已删除或改名）" end
+		return nil, ("NAS 下载失败（HTTP %d）"):format(http)
 	end
 	return dest
 end
