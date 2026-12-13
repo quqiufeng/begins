@@ -7,16 +7,25 @@ Wants=network-online.target
 Type=oneshot
 RemainAfterExit=yes
 # 两步，顺序不能换：
-#   ① login.lua --login-only  读 /root/.env 的 ATLAS_USER/ATLAS_PASS 真登录一次
-#   ② connect.lua --no-refresh 刷新以外照旧：TUN + 选站点 + 校验引擎
+#   ① login.lua --login-only --force-login  读 /root/.env 的 ATLAS_USER/ATLAS_PASS 真登录一次
+#   ② connect.lua（**不带** --no-refresh）    刷新订阅 + TUN + 选站点 + 校验引擎
 # 少了 ①，atlas-cli 会拿 /root/.atlas-cli 里的磁盘缓存会话当「已登录」——
 # 12-13 就是这样：.env 两个键已经清空，服务却照样连上外网。
+# --force-login 是 12-13 追加的：光加 ① 还不够，缓存会话还在时 atlas-cli 直接
+# 回一句「已是登录态」就过去了，密码压根没被用过（开机日志里就是这么显示的）。
+# 它会把 ~/.atlas-cli 下的会话文件挪成 *.forcelogin.bak 再登录，失败自动还原。
+# ② 必须留刷新订阅（12-13 实测）：节点缓存的 key 由会话派生，强制登录换了会话，
+# 老的 804f4c01.d290 就认不出来，--no-refresh 会直接报「没有缓存的节点」。
+# 刷新订阅多花 ~10-30s，但这是每次开机必过的路径。
 # 缺凭据时 ① 直接 exit 2，整个单元失败，② 不会执行（也不会留假状态）。
-ExecStart=/usr/local/bin/luajit /opt/atlas/login.lua --login-only
-ExecStart=/usr/local/bin/luajit /opt/atlas/connect.lua --no-refresh
+# 前缀 - ：强制登录失败（验证码/网络没起）也不掐掉 ②——旧会话已被 restore_session
+# 原样还原，② 拿旧 cache 能连就连，最坏也只是连不上，不会「开机无代理」
+ExecStart=-/usr/local/bin/luajit /opt/atlas/login.lua --login-only --force-login
+ExecStartPre=-/bin/sh -c "pkill -x mihomo; pkill -x atlas-cli; true"
+ExecStart=/usr/local/bin/luajit /opt/atlas/connect.lua
 ExecStop=/bin/sh -c "pkill -x atlas-cli; pkill -x mihomo; true"
-# 登录 pty 自己有 180s deadline，刷新订阅 + 选站点再要 1~2 分钟。
-TimeoutStartSec=600
+# 登录 pty 自己有 180s deadline；刷新订阅按实测能到 240s，connect.lua 里最多重试 3 轮。
+TimeoutStartSec=1200
 
 [Install]
 WantedBy=multi-user.target

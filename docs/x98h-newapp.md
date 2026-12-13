@@ -570,7 +570,15 @@ After=network-online.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/local/bin/luajit /opt/atlas/connect.lua --no-refresh
+# 每次开机先「真登录」再连：login.lua 的 --force-login 会把缓存会话改名备份，
+# 强制走一遍邮箱/密码（缓存快通道会让「已是登录态」变成假登录，token 过期也不自知）
+# ① 前缀 -：强制登录失败也不掐 ②，旧会话已还原，拿旧 cache 能连就连
+ExecStartPre=-/bin/sh -c "pkill -x mihomo; pkill -x atlas-cli; true"
+ExecStart=-/usr/local/bin/luajit /opt/atlas/login.lua --login-only --force-login
+# ② 不能带 --no-refresh：强制登录换了会话，节点缓存 key 由会话派生 → 旧缓存认不出，
+#    直接报「没有缓存的节点」（12-13 实测）。刷新订阅 ~10-30s，是开机必过的路。
+ExecStart=/usr/local/bin/luajit /opt/atlas/connect.lua
+TimeoutStartSec=1200
 ExecStop=/bin/sh -c 'pkill -f atlas-cli; pkill -f mihomo'
 [Install]
 WantedBy=multi-user.target

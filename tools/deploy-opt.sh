@@ -165,6 +165,11 @@ desktop/sample/atlas.sh                         /opt/atlas/atlas.sh             
 # atlas.service 以前只在盒上手写，换机就凭记忆重来一遍，且**没有登录这一步**——
 # 只跑 connect.lua，靠 atlas-cli 在 /root/.atlas-cli 里的磁盘缓存会话冒充「已登录」
 # （12-13：.env 的 ATLAS_USER/ATLAS_PASS 清空后照样连上外网，就是它）。收编进库。
+# login/connect/probe 三个也收编：以前全是手工 scp，换机就得凭记忆重来一遍，
+# 而且 12-13 加「开机必登录」时改的是 /opt/atlas/login.lua 本体，库里没影子。
+tools/atlas-login.lua                           /opt/atlas/login.lua                              700
+tools/atlas-connect.lua                         /opt/atlas/connect.lua                            644
+tools/atlas-probe.lua                           /opt/atlas/probe.lua                              644
 desktop/deploy/atlas.service                    /etc/systemd/system/atlas.service                  644
 desktop/main.lua                                /opt/desktop/main.lua                             644
 desktop/bin/vmoused.lua                         /opt/desktop/bin/vmoused.lua                      755

@@ -5,6 +5,7 @@
 --   luajit /opt/atlas/login.lua                登录 → 连接代理（默认）
 --   luajit /opt/atlas/login.lua --dump=8       只看菜单，不喂输入
 --   luajit /opt/atlas/login.lua --login-only   只登录，不连代理
+--   luajit /opt/atlas/login.lua --force-login  忽略磁盘缓存会话，真走一次帐号密码
 --   luajit /opt/atlas/login.lua --show         把 TUI 原样打到屏幕
 --   ATLAS_DRY=1 ... --connect                 连代理时只探子菜单不选节点（排错）
 -- 退出码：0=已登录且（需要时）代理连上；1=TUI 超时；2=缺凭据；3=pty 失败
@@ -37,12 +38,14 @@ local O_RDWR, O_NOCTTY = 0x2, 0x100
 local TIOCSCTTY = 0x540E
 local POLLIN = 0x1
 
-local SHOW, DUMP, CONNECT = false, nil, true
+local SHOW, DUMP, CONNECT, FORCE = false, nil, true, false
 for _, a in ipairs(arg or {}) do
   if a == "--show" then
     SHOW = true
   elseif a == "--login-only" then
     CONNECT = false
+  elseif a == "--force-login" then
+    FORCE = true
   elseif a == "--connect" then
     CONNECT = true
   else
@@ -80,9 +83,43 @@ if not DUMP and (not user or user == "" or not pass or pass == "") then
   os.exit(2)
 end
 
+-- ── --force-login：把磁盘缓存会话挪开，逼 atlas-cli 真走一次帐号密码 ────
+-- 「已登录」来自 ~/.atlas-cli 下的会话文件（实测 a8f3d2c1，纯十六进制、无扩展名，
+-- 23KB/600）。节点缓存是 *.d290，删了不影响登录态，不动它。
+-- 挪开 → 菜单变「尚未登录」→ 喂邮箱/密码；登录失败再把原文件还原，
+-- 免得盒子被留在「未登录 + 服务失败」两不管的状态。
+local SESS_DIR = (os.getenv("ATLAS_HOME") or (os.getenv("HOME") or "/root")) .. "/.atlas-cli"
+local sess_path, sess_bak
+if FORCE and not DUMP then
+  local p = io.popen("ls -1 '" .. SESS_DIR .. "' 2>/dev/null")
+  if p then
+    for name in p:lines() do
+      if name:match("^[0-9a-f]+$") then sess_path = SESS_DIR .. "/" .. name break end
+    end
+    p:close()
+  end
+  if sess_path then
+    sess_bak = sess_path .. ".forcelogin.bak"
+    if os.rename(sess_path, sess_bak) then
+      print("[atlas] 强制登录：已移走缓存会话 " .. sess_path)
+    else
+      sess_bak = nil
+      io.stderr:write("[atlas] 强制登录：缓存会话移不动，按普通模式继续\n")
+    end
+  end
+end
+
+local function restore_session(why)
+  if sess_bak then
+    os.rename(sess_bak, sess_path)
+    io.stderr:write("[atlas] 强制登录失败（" .. (why or "?") .. "），已还原缓存会话\n")
+    sess_bak = nil
+  end
+end
+
 -- ── 开 pty，子进程变成会话首进程后 exec atlas-cli ─────────────────────
 local mfd = ffi.C.posix_openpt(O_RDWR + O_NOCTTY)
-if mfd < 0 then io.stderr:write("posix_openpt 失败\n"); os.exit(3) end
+if mfd < 0 then io.stderr:write("posix_openpt 失败\n"); restore_session("pty"); os.exit(3) end
 ffi.C.grantpt(mfd)
 ffi.C.unlockpt(mfd)
 local spath = ffi.string(ffi.C.ptsname(mfd))
@@ -216,7 +253,14 @@ end
 if not logged then
   print(plain():sub(-800))
   print(string.format("---- login stage=%d status=%s ----", stage, status))
+  restore_session(status)
   os.exit(1)
+end
+-- 真登录成功了：新会话已由 atlas-cli 落盘，旧的备份没用了，删掉免得越积越多
+if sess_bak then
+  os.remove(sess_bak)
+  sess_bak = nil
+  print("[atlas] 强制登录成功，缓存会话已刷新")
 end
 print("[atlas] 已是登录态")
 

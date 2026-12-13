@@ -112,7 +112,11 @@ local rbuf = ffi.new("char[65536]")
 local buf, T0 = {}, os.time()
 
 local function since() return strip(table.concat(buf)) end
-local function log(...) print(string.format("[+%2ds] ", os.time() - T0) .. string.format(...)) end
+-- 服务化后 stdout 是管道，luajit 默认 4KB 块缓冲 → journal 里一行进度都看不到（12-13 踩过，白等 7 分钟）
+local function log(...)
+  io.stdout:write(string.format("[+%2ds] ", os.time() - T0) .. string.format(...) .. "\n")
+  io.stdout:flush()
+end
 
 local function pump(ms)
   local got = 0
@@ -154,6 +158,23 @@ local function wait_for(pat, secs, literal)
   return false
 end
 
+-- 刷新订阅的结果文案有三种，别只认一种（12-13 实测）：
+--   源有更新 → `✅ 获取到 N 个节点`
+--   源没变   → `已缓存 N 个节点`
+--   旧版/其它→ `成功` / `已更新`
+local function wait_any(pats, secs)
+  local stop = os.time() + secs
+  local m = #since()
+  while os.time() < stop do
+    pump(250)
+    local s = since():sub(m + 1)
+    for _, p in ipairs(pats) do
+      if s:find(p, 1, true) then return p end
+    end
+  end
+  return false
+end
+
 local function tail(n) local s = since(); return s:sub(-(n or 900)) end
 local function highlight()
   local name
@@ -182,19 +203,32 @@ local function step(key, wait)
   return false
 end
 
+-- 按屏幕上菜单的**实际行序**比较方向：引擎在跑时主菜单会多一项「停止后台引擎」，
+-- 静态序号表（旧 MENU）当场错位 → MENU[cur] 为 nil → 导航卡死 20s 报「导航失败」（12-13 踩过）
+local function menu_pos(name)
+  if not name or name == "" then return nil end
+  local pos
+  for line in since():gmatch("[^\r\n]+") do
+    local t = line:gsub("^%s*>?%s*", ""):gsub("%s+$", "")
+    if t == name then pos = (pos or 0) + 1 end   -- 取最后一次出现（滚动历史里前面还有旧帧）
+  end
+  return pos
+end
+
 local function goto_item(target, secs)
   local stop, misses = os.time() + (secs or 30), 0
   while os.time() < stop do
     pump(200)
     if at_menu() then
       local cur = highlight() or ""
-      if MENU[cur] then
-        if cur == target then return true end
-        local key = MENU[cur] < MENU[target] and DOWN or UP
-        if step(key) then misses = 0 else
-          misses = misses + 1
-          if misses > 2 then log("菜单不动了（cur=%s）", cur); return false end
-        end
+      if cur == target then return true end
+      local ci, ti = menu_pos(cur), menu_pos(target)
+      local key
+      if ci and ti then key = (ti > ci) and DOWN or UP
+      else key = DOWN end                     -- 认不出就往下走，靠 misses 兜底
+      if step(key) then misses = 0 else
+        misses = misses + 1
+        if misses > 2 then log("菜单不动了（cur=%s）", cur); return false end
       end
     end
   end
@@ -203,24 +237,25 @@ end
 
 -- ── 0) 等主菜单 ──────────────────────────────────────────────────────
 if not wait_for("主菜单", 45, true) then
-  print(tail(1200)); log("---- 失败：没等到主菜单 ----"); os.exit(1)
+  dump(1200); log("---- 失败：没等到主菜单 ----"); os.exit(1)
 end
 if not since():find("已登录", 1, true) then
   log("---- 失败：未登录（先跑 login.lua） ----"); os.exit(2)
 end
 log("主菜单就绪")
 
--- ── 1) 刷新订阅 ──────────────────────────────────────────────────────
-if REFRESH then
-  if goto_item("刷新订阅", 20) then
-    log("刷新订阅：发 ENTER")
-    local ok = wait_for("成功", 60, true) or wait_for("已更新", 10, true)
-    log("刷新订阅 = %s", tostring(ok))
-    if not ok then print(tail(800)) end
-    if not wait_for("主菜单", 45, true) then log("刷新后没回到主菜单"); print(tail(800)) end
-  else
-    log("刷新订阅：导航失败"); print(tail(800))
-  end
+-- ── 1) 刷新订阅（登录后缓存必失配，所以这一轮是必须的；网络慢，给足 240s）──
+-- 结果文案有三种（12-13 实测）：源有更新 → `✅ 获取到 N 个节点`；源没变 → `已缓存 N 个节点`；
+-- 旧版 → `成功`/`已更新`。原来只认「成功」且只等 60s，必然 false。
+local function refresh_once()
+  if not REFRESH then return true end
+  if not goto_item("刷新订阅", 20) then log("刷新订阅：导航失败"); dump(800); return false end
+  log("刷新订阅：发 ENTER")
+  local ok = wait_any({"已缓存", "获取到", "成功", "已更新"}, 240)
+  log("刷新订阅 = %s", tostring(ok))
+  if not ok then dump(800) end
+  if not wait_for("主菜单", 90, true) then log("刷新后没回到主菜单"); dump(800); return false end
+  return ok
 end
 
 -- ── 2) 连接代理 → 对话框链条（只认「本次按键之后的新帧」） ───────────
@@ -263,8 +298,10 @@ local function dump_fresh(tag)
   end
 end
 
+-- ── 2) 连接代理（一次尝试，返回是否连上）────────────────────────────
+local function connect_once()
 mark2 = #since()
-if not goto_item("连接代理", 20) then log("导航失败"); print(tail(600)); os.exit(1) end
+if not goto_item("连接代理", 20) then log("导航失败（本轮跳过）"); dump(600); return false end
 bump()
 log("按下 连接代理")
 if not enter_ok() then log("连接代理 ENTER 完全没反应") end
@@ -334,14 +371,39 @@ while os.time() < stop do
   if tonumber(c0 or "") and tonumber(c0) > 0 then ok = true; break end
 end
 dump_fresh("最终")
+return ok
+end
+
+
+-- ── 2b) 串起来：刷新 → 连接；失败回主菜单再刷一次重试（刷新网络不稳，12-13 实测）──
+refresh_once()
+local ok = connect_once()
+for round = 2, 3 do
+  if ok then break end
+  -- 失败时可能停在子菜单/对话框里；wait_for 只认新增帧，靠它等「主菜单」会等不到 → 先 ESC
+  put(ESC); pump(1200)
+  if not wait_for("主菜单", 30, true) then put(ESC); pump(1200) end
+  log("第 %d 轮重试：重新刷新订阅后再连", round)
+  refresh_once()
+  ok = connect_once()
+end
 
 -- ── 3) 落状态文件（给 /usr/local/bin/atlas status 读，日志是加密的读不到）──
 local node, port, tun, mode = "", "", "", ""
 local f2 = fresh()
-node = f2:match("节点[:：]%s*([^\r\n]+)") or ""
-port = f2:match("端口[:：]%s*(%d+)") or ""
-tun  = f2:match("TUN[:：]%s*([^\r\n]+)") or ""
-mode = f2:match("模式[:：]%s*([^\r\n]+)") or ""
+local function field(pat)
+  for line in f2:gmatch("[^\r\n]+") do
+    if not line:find("没有缓存") and not line:find("请先登录") and not line:find("❌") then
+      local v = line:match(pat)
+      if v then return (v:gsub("%s+$", "")) end
+    end
+  end
+  return ""
+end
+node = field("节点[:：]%s*([^\r\n]+)")
+port = field("端口[:：]%s*(%d+)")
+tun  = field("TUN[:：]%s*([^\r\n]+)")
+mode = field("模式[:：]%s*([^\r\n]+)")
 local sf = io.open("/root/.atlas-cli/atlas-state", "w")
 if sf then
   sf:write(string.format("NODE=%s\nPORT=%s\nTUN=%s\nMODE=%s\nSTATE=%s\n",
