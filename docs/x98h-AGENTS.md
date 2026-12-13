@@ -9,12 +9,11 @@
 不写教程、不写流水账。**cwd = `/opt/lite`**，所以路径是 `/opt/lite/AGENTS.md`
 （软链 → `/root/.local/share/lite/ws/AGENTS.md`，改内容两边是同一份）。
 
-**写 app 是硬规矩：任务只要沾「新增/修改一个 app」，动手前必须 `read /root/AGENTS-newapp.md` 读全全文**
-（五层接入口 + 桌面格子注册表 `appreg` + 手柄两条路 + 可抄骨架 `desktop/sample/{hello,tetris,game}.lua`
-+ 黑屏判据；`read` 被 workspace 拒就 `cat`）。
-**grep 几个关键词不算读过**——不读必犯两类已踩过的错：把 `click "select.<名字>"` 当成「点开了」
-（它只移光标，真拉起是 `open.<名字>`），以及「五层登记全对、屏全黑」时当成层没接对去改正确的地方。
-（原件 §16，262 行 / 17.5KB，**故意拆出去**：放这里会被 `LITE_INSTRUCTIONS_CHARS` 截掉，等于没有）。
+**写 app 是硬规矩：只要沾「新增/修改一个 app」，动手前必须 `read /root/AGENTS-newapp.md` 读全全文**
+（五层接入口 + `appreg` + 手柄两条路 + 骨架 `desktop/sample/{hello,tetris,game}.lua` + 黑屏判据；
+`read` 被拒就 `cat`）。**grep 几个关键词不算读过**——不读必犯两类错：把 `click "select.<名字>"` 当
+「点开了」（它只移光标，真拉起是 `open.<名字>`）；「五层登记全对、屏全黑」时以为是层没接对。
+（原件 639 行 / 38KB，**故意拆出去**：放这里会被 `LITE_INSTRUCTIONS_CHARS` 截掉，等于没有）。
 
 ## 0 三条自检（动手前先跑，10 秒）
 
@@ -65,8 +64,8 @@ curl -s localhost:8765/health         # 我自己（serve）还活着吗 {queued
 | 硬解转码 | `/opt/ffmpeg-hw/ffmpeg`、`/opt/drm/v4l2hevc-aarch64` | 见 §6 |
 | 内核/系统 | 能编能装（`~/x88Prox3/install.sh`） | **先问用户**，这是不可回退动作 |
 
-给用户看的一屏：桌面书架 **9 格**（实测 `select.*`）= `lite` `音乐` `微信` `设置` `浏览器` `本机` `NAS`
-`俄罗斯方块` `更多`。顺序由 `config.lua` 每项的 `order` 决定，**不是注册先后**；`last=true` 钉整行最右。
+给用户看的一屏：桌面书架首格是**遥控**（二维码）。顺序只认 `config.lua` 每项的 `order`，**不是注册先后**：
+遥控 5 / lite 10 / 音乐 20 / 微信 30 / 设置 40 / 浏览器 50 / 本机 60 / NAS 70；`last=true` 钉整行最右（现无人用）。
 放不下时末位自动让给「更多」（`fs.lua`，`goto=apps:` 伪格子），**少一格不是被人改过**。
 注册表 11 项，`/root/.config/desktop/apps.hidden` 里 `- hello` `- 游戏`；该不该在查 `config.lua` 的 `exists()`。
 
@@ -107,7 +106,9 @@ curl -s -X POST localhost:8080/api/desktop/call -d '{"fn":"app.goto","args":{"di
 - `state` 里的关键字段：`dir`（当前目录，`home:`=书架）、`item`（选中项，含 `kind`）、`pos/total`、
   `screen.{app,busy}`（谁占屏）、`book.{book,page}`、`window.{w,h,driver}`（`driver=KMSDRM|wayland`）、`roots[]`。
 - 虚拟条目（`kind`）：`nas host term music ebook wechat qr qr_remote more`；`lite` 是 `kind=term` 的**虚拟条目**
-  （`cmd=/opt/desktop/deploy/lite.sh`，`keep_kbd=true`），不在 `/root` 里，只存在于 `home:` 层。
+  （`cmd=/opt/desktop/deploy/lite.sh`，`keep_kbd=true`），只在 `home:` 层。
+- 两个码格（`qr`=8080 设置 / `qr_remote`=8081 遥控）**不预生成、不入库**：图标与弹窗都用 `core/qr.lua`
+  现问本机 openresty（nginx `qr.lua` 用 getifaddrs+`ip_rank` 挑 IPv4，丢 fake-ip/CGNAT）→ `/tmp/desktop-qr*.png`。
 - 起停一律 `systemctl restart desktop`；改了 openresty/bridge 配置用 `reload openresty`（不是 restart）。
 
 ### 4-1 微信会话（sway 合成器，唯一常驻的第二屏栈）
@@ -156,7 +157,8 @@ P.state()  P.ctl("status")  P.stop()  P.wait(ms)  P.pos_ms()  P.au()
 - `music.sh` 起全屏 mpv，歌单 `/opt/player/music.m3u`（433 行 WebDAV 直链 FLAC，路径带 `%XX` 别解开）。
 - 控制走 `/tmp/m.sock`：`set_property pause/volume/playlist-pos`、`playlist-next/prev`、`script-message
   music-select/music-lyric`；keybd 的 `apps/music.lua` 是键位真相。
-- 曲库检索靠 `.env` 的 `WEBDAV_MUSIC`/`WEBDAV_SEARCH`；**凭据只从环境读**，不 print、不进 argv。
+- 曲库目录/检索靠 `.env` 的 `WEBDAV_MUSIC`/`WEBDAV_SEARCH`，设置页可改（表单留空=不改，要回默认就照灰字
+  填一遍；临时覆盖 `MUSIC_DIR` 最优先）。**凭据只从环境读**，不 print、不进 argv。
 
 ## 8 阅读器（懒起，进书架/开书都归它）
 
@@ -191,15 +193,15 @@ maximize/dual/eye/back/quit shelf.up/down/pageup/pagedown select.open app.ok`（
 | `EACCES` rc=4 | 有人在出图但 master 不在你手里 → 脚本列 holder pid，找它要图 |
 | `desktop 已交出显示器` | renderer 已 yield，按设计拒拍 → 看 holders 输出 |
 
-坑：`ffmpeg` 的 PNG 编码器**这台上没有**（只有 bmp/mjpeg/ppm）→ 别 `ffmpeg out.png`；grabplane 自带 zlib
-直出，`pitch` 用它打印的真值，**别硬编码 2560/1440/10240**；HPD 会**假报 disconnected**，别拿它判能不能截。
+坑：`ffmpeg` 的 PNG 编码器**没有**（只有 bmp/mjpeg/ppm）→ 别 `ffmpeg out.png`；grabplane 自带 zlib 直出，
+`pitch` 用它打印的真值，**别硬编码 2560/1440/10240**；HPD 会**假报 disconnected**，别拿它判能不能截。
 
 ## 11 存储：NAS 是 WebDAV，不是挂载点
 
 - 路径形如 `dav:sata11-18072858035/av/x.mkv` / `/sata11-18072858035/…`（WebDAV 上的绝对路径）。
 - 凭据 `/root/.env`（`WEBDAV_URL/USER/PASS/MOVIES/MUSIC/SEARCH`、`DEEPSEEK_API_KEY/MODEL`；桌面用
   `/opt/desktop/.env` 软链）。**缺变量就报变量名，别写进仓库/日志**。完整性只认 md5 清单+直接 GET：
-  NAS 的 `PROPFIND` 会**少报条目**（`Depth: infinity` 直接 403）。
+  NAS `PROPFIND` 会**少报条目**（`Depth: infinity` 403）。
 
 ## 12 lite 自己（我就是它）
 
@@ -213,14 +215,13 @@ maximize/dual/eye/back/quit shelf.up/down/pageup/pagedown select.open app.ok`（
   `tools/release.sh`（进安装树，直接改安装树会被覆盖）。
 - 自造插件放 `helper/<name>.lua`（按名即调）；`native` 可现场编 `.so`。改仓库文件用 `edit/write`，
   **不要 `sed -i`**。
-- **想知道「工具怎么用 / 能力到哪」→ 读 lite 自带手册**：`/root/.local/share/lite/AGENTS.md`（通用规则：
-  §2 代码地图、§3 命令、§5 扩展「`helper/` 插件 + `native` 现场编 `.so` + FFI 抄符号」）、`design.md`（设计取舍）、
-  `trace.md`（动态追踪）、`tools/run.sh plugins --json`（插件清单带加载错误）。**内置工具只是快捷键，缺能力先造。**
-  本文件先命中就**直接返回**，自带那份只是兜底（`prompt.lua:53/60`）；上限按字节算 20000，**别往上堆**。
-- **软链要自己验**：lite serve 的 cwd 是 `/opt/lite`、桌面 `lite` 图标起的 TUI cwd 是
-  `/root/.local/share/lite/ws`，两边都得有指向 `/root/AGENTS.md` 的软链（`deploy-opt.sh` 建）。
-  实测这两条**都不存在** → 盒上的 lite 只读兜底那份通用规则，等于不知道这台机器的任何事。
-  改完部署完 `ls -l /opt/lite/AGENTS.md /root/.local/share/lite/ws/AGENTS.md` 看一眼。
+- **工具怎么用/能力到哪 → 读 lite 自带手册** `/root/.local/share/lite/AGENTS.md`（通用规则：§2 代码地图、
+  §3 命令、§5 扩展「`helper/` 插件 + `native` 现场编 `.so` + FFI」）+ `design.md`/`trace.md`、
+  `tools/run.sh plugins --json`（插件清单带加载错误）。**内置工具只是快捷键，缺能力先造。**
+  本文件先命中就**直接返回**，那份只是兜底（`prompt.lua:53/60`）；上限 20000 字节，**别往上堆**。
+- **软链要自己验**：serve 的 cwd 是 `/opt/lite`、桌面 `lite` 图标起的 TUI cwd 是
+  `/root/.local/share/lite/ws`，两边都得有指向 `/root/AGENTS.md` 的软链（`deploy-opt.sh` 建）。缺了就等于
+  盒上只知道通用规则。部署完 `ls -l /opt/lite/AGENTS.md /root/.local/share/lite/ws/AGENTS.md` 看一眼。
 - **shell 坑（真踩过）**：`cat > file` 在 stdin=`/dev/null` 时把文件写**空**（写脚本后必 `wc -c` 验）；
   `pkill -f` 会杀掉自己的 ssh；盒上**没有** `/usr/bin/time`、`xxd`、`socat`、`nc`、`uhubctl`。
 

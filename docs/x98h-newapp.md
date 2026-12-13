@@ -120,9 +120,10 @@ appreg.register({
 - **字段整份流到条目上**（`core/fs.lua:app_items` 不再逐字段白名单）。以前加 `bg`/`keep_kbd`
   忘了在 fs 里搬一行就静默失效，现在新字段零改动生效。
 - 只切目录、不起进程的入口用 `goto = <路径>`（`本机`/`NAS` 就是），不要给 `cmd`。
-- **首页顺序只认 `order`**（`(order, seq)` 排序，小的在前）：lite 10 / 音乐 20 / 微信 30 / 设置 40 / 浏览器 50 /
-  本机 60 / NAS 70 / 游戏 80 / 俄罗斯方块 90 / hello 100 / 小白云 110 / 阅读器 120 / 遥控 130。
-  `last = true` 是**钉到整行最右**，只给「遥控」（二维码）用；想让「设置」排第 4 就得去掉它的 `last`。
+- **首页顺序只认 `order`**（`(order, seq)` 排序，小的在前）：遥控 5 / lite 10 / 音乐 20 / 微信 30 / 设置 40 /
+  浏览器 50 / 本机 60 / NAS 70 / 游戏 80 / 俄罗斯方块 90 / hello 100 / 小白云 110 / 阅读器 120。
+  `last = true` 是**钉到整行最右**（排在 U 盘之后），跟「排最前/第 4」互斥 —— 现在的遥控格走 `order = 5`
+  占首格，`last` **已无人使用**（2026-12-13 用户口径「遥控放第一个图标」）。
   一屏放不下时末位自动让给「更多」（`goto=apps:` 伪格子，`fs.lua`）。
 - **图标**：`icon` 可以是 `assets/icons/<键>.png` 的**键名**（`"game"`），也可以是**绝对路径**
   （`/opt/photo/icon.png`，`ui/icons.lua:path()` 认 `/` 和 `.png`）。都不给就退到 `kind` 同名键，
@@ -637,3 +638,42 @@ atlas-connect.lua (pty)  ──写──▶  /root/.atlas-cli/atlas-state  ─�
 - 一次按键走两三格是**多路重复**：wayland 下同一次按键会同时走 keybd 自动化口 / uinput→sway→SDL / SDL 自己。
   修法是「wayland 下不吃 SDL KEYDOWN」+ 入口同名键 `KEYDUP_MS=120` 去重，keybd 侧再压「按下→首个 repeating 帧」220ms。
   新 app 自己接键时**只选一条路**，别既 `app.key` 又 SDL。
+
+### 12 二维码与设置页：都「现取」，配置只写 `.env`
+
+两类东西看起来无关，踩的坑是同一条：**别预生成、别留第二份真相**。
+
+**二维码（书架「遥控」= `kind=qr_remote`、「设置」= `kind=qr`）**
+
+- 图标和点开的全屏码**都不在磁盘上常备**：`ui/icons.lua:path()` 看到键名在 `cfg.qr_urls` 里，就转去
+  `core/qr.lua:get()`；`main.lua` 弹窗走同一个函数。落盘路径只是给 SDL2_image 一个能读的文件
+  （`cfg.qr_paths`，默认 `/tmp/desktop-qr*.png`，tmpfs 重启即清）。
+- URL 固定指向**本机 openresty**：`qr` → `http://127.0.0.1:8080/qr_code`（`site-setup.conf` 的 `location = /qr_code`），
+  `qr_remote` → `http://127.0.0.1:8081/qr.png`。走 127.0.0.1 不解析域名、不吃 mihomo 代理。
+- **IP 是 nginx 侧现取的**（`remote/lua/qr.lua`）：请求那一刻用 `getifaddrs` 挑地址 + 当前站点端口拼 URL，
+  所以 DHCP 换段、改端口都不用重新生成任何文件。挑地址有打分（`ip_rank`）：`192.168/16` → `10/8` →
+  `172.16/12` → 其它公网；`127/8`、`169.254/16`、`198.18/15`（mihomo fake-ip）、`100.64/10`（CGNAT）**直接丢**。
+  盒上有 tun 时「第一张 up 的非回环卡」会挑到 fake-ip，手机永远连不上——桌面侧 `gen_qr.lua` 用的是同一套打分。
+- 两条已作废的路，别回去：①`run.sh` 起桌时 `gen_qr.lua` 预生成 `assets/icons/qr.png`（写死当时 IP，
+  且起桌早于 openresty 就是废纸）；②「遥控」格借设置页那张 `icon = "qr"`（扫首格会打开设置页）。
+  现在 `gen_qr.lua` 只留手工用：`gen_qr.lua --port 8081 --out x.png`。
+- 图标与弹窗必须**同一个 URL、同一份字节**（`fetch_qr()` 取完顺手清 `ico.cache[kind]`），否则出现
+  「图标是 8081、点开是 8080」这种一格指两处的错。
+
+**设置页写 `.env`（`remote/lua/setup.lua` + `remote/www/setup.html`）**
+
+`/root/.env` 是唯一真相（`/opt/desktop/.env` 是软链），页面只是它的编辑口。规矩：
+
+- **表单「有值才写，留空 = 不改」**：只点开没动输入框就保存，**绝不能**把 `.env` 里辛苦填的值覆盖成默认值。
+  清空必须显式 `clear:true`（界面上那个「清空账号」按钮）。想回默认就照 placeholder 灰字填一遍。
+  受影响：模型 key、NAS 地址/账号/密码、音乐目录、小白云账号密码（只填密码没账号 → `bad_user`）。
+- **写盘**：`write_kv()` 先写 `.tmp` 再 rename、权限 `0600`；值里含 `$`/空格/引号等不安全字符时**加单引号**
+  （`$$Wuyou…` 被 shell 展开一次，密码就废了）。
+- **曲库目录**（`/api/music`）：接受 `dav://host:port/path`、`http(s)://…`、`/顶层目录/…` 三种写法，
+  归一化 `dav://`→`http://` **必须在校验之前**（否则用户填的正是默认那个 dav 目录时被判「没填地址」）。
+  存前必做一次 PROPFIND 探活（401/403 → `bad_auth`，非 207/200/301/302 → `bad_status`；curl 配置走临时文件，
+  用完删，密码不进 argv）。播放侧优先级：`MUSIC_DIR` 环境变量（临时覆盖）→ `.env` 的 `WEBDAV_MUSIC` → 内置默认。
+- **每个 `/api/<名字>` 都得在 `remote/conf/site-setup.conf` 里写一条精确 `location = /api/xxx`**，
+  否则落到 `location /api/` 前缀 → `api.lua` 报 `unknown backend: xxx`。现在有
+  `state key models nas music atlas health`。改完 lua **必须 `reload openresty`**（`lua_code_cache on`）。
+- 探活/保存这类接口**不要 `curl -X POST -d ''`**：空 body 会被当成「留空不改」，看着像没生效。
