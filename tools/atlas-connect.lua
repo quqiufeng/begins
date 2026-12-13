@@ -144,6 +144,15 @@ local function pump(ms)
   return got
 end
 
+-- 失败现场打印（原先叫 dump，后来新增带 tag 的 dump_fresh 时把旧名删了，
+-- 但六处失败路径还在调 dump() → 全局 nil → 崩溃，现场一个字都看不到。12-13 踩过）
+local function dump(n)
+  for line in since():sub(-(n or 800)):gmatch("[^\r\n]+") do
+    local t = line:gsub("^%s+", ""):gsub("%s+$", "")
+    if t ~= "" then print("   | " .. t) end
+  end
+end
+
 -- 等新输出里出现 pat（literal=true 用纯文本查）
 local function wait_for(pat, secs, literal)
   local stop = os.time() + secs
@@ -232,6 +241,10 @@ local function goto_item(target, secs)
       end
     end
   end
+  -- 开机第一次跑到这里失败过（手动跑却 0s 就到位），所以把现场写清楚，别只留一句「导航失败」
+  log("导航超时：target=%s cur=%s cur_pos=%s target_pos=%s menu=%s",
+      target, highlight() or "?", tostring(menu_pos(highlight() or "")),
+      tostring(menu_pos(target)), tostring(at_menu()))
   return false
 end
 

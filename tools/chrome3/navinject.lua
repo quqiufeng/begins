@@ -51,8 +51,19 @@ local function read_src()
 	return s
 end
 
+-- cage 0.2 冷启动竞态自愈（2026-12-13 实机确认）
+-- 症状：浏览器冷启动后整页缩在左上角约 1/3，卡片和标题只有正常的一半、
+--   右侧大片空白；而 DOM 量出来全对（innerWidth=2560、卡片 585px），
+--   连 Page.captureScreenshot 也是完整 2560x1440，只有实际输出（grim 抓屏）是错的。
+-- 原因：cage 0.2 的 view 只能贴左上角（lx/ly 写死 0，无配置项、无 IPC），
+--   chromium 首个 xdg_toplevel 的 buffer 尺寸不等于输出尺寸时它不做拉伸，直接裁。
+-- 修法：对这个 target 做一次 normal→fullscreen 的窗口重配置，逼合成器按输出尺寸
+--   重新 configure surface；实测做完立刻整屏正确（grim md5 变化，DOM 不变）。
+-- 只在 kiosk 首页做，每个 chromium 生命周期一次（alive() 掉了就清 healed）。
+local healed = {}
+
 -- 一条连接 = 一个 target
-local function open_target(wsurl, src)
+local function open_target(wsurl, src, url)
 	local path = wsurl:match("^wss?://[^/]+(/.*)$")
 	if not path then return nil, "无法解析 ws url" end
 	local ws, err = lib.ws_open(path)
@@ -84,6 +95,23 @@ local function open_target(wsurl, src)
 	end
 	-- 当前页面（如果是老版本浏览器没有 runImmediately，靠这条补上）
 	rpc(4, "Runtime.evaluate", '{"expression":' .. escaped .. ',"returnByValue":true}')
+
+	-- 冷启动 surface 尺寸竞态自愈，见函数上方注释
+	if url and url:find("browser%-home%.html") and not healed[wsurl] then
+		healed[wsurl] = true
+		local gr = rpc(10, "Browser.getWindowForTarget", "{}")
+		local wid = gr and gr:match('"windowId"%s*:%s*(%d+)')
+		if wid then
+			rpc(11, "Browser.setWindowBounds",
+				'{"windowId":' .. wid .. ',"bounds":{"windowState":"normal"}}')
+			os.execute("sleep 0.4")
+			rpc(12, "Browser.setWindowBounds",
+				'{"windowId":' .. wid .. ',"bounds":{"windowState":"fullscreen"}}')
+			log("heal viewport ok windowId=%s", wid)
+		else
+			log("heal viewport skip: no windowId")
+		end
+	end
 	return ws
 end
 
@@ -109,7 +137,7 @@ local function sweep(src)
 			local u = t.webSocketDebuggerUrl
 			seen[u] = true
 			if not conns[u] then
-				local ws, err = open_target(u, src)
+				local ws, err = open_target(u, src, t.url)
 				if ws then
 					conns[u] = ws
 					log("inject ok %s (%s)", tostring(t.url), u:match("/devtools/page/(%w+)"))
@@ -137,6 +165,8 @@ local last_src = nil
 while true do
 	if not alive() then
 		for u, ws in pairs(conns) do pcall(ws.close) conns[u] = nil end
+		-- chromium 退出：下轮是新生命周期，自愈要重新允许一次
+		for k in pairs(healed) do healed[k] = nil end
 		os.execute("sleep 2")
 	else
 		local src = read_src()
