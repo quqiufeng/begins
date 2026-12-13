@@ -234,9 +234,22 @@ done
 # /run 是 tmpfs，重启自动清空，所以标记天然就是"本轮开机有效"。
 # 读它的是 audio-ensure.sh —— 起播前若标记缺失（开机复位没跑成/跑早了），
 # 由起播那一方补做一次，不再依赖开机时序。
-if [ "$_n" -gt 0 ] && [ -e /proc/asound/card0 ]; then
+#
+# 卡名必须跟 audio-ensure.sh 用同一口径（"第一张带 usbid 的卡"），不能再写
+# card0：H616 板载 codec 也占着 card0（id=Codec、没有 usbid），USB 小尾巴
+# 在 card2（id=LC2100）。两边口径不一致时 audio-ensure 每次都判"标记不匹配"
+# → 每部片子起播都白做一次 12s 放电复位（2026-12-13 实测 17.2s：23:12:44.776
+# 开始、23:13:01.950 完成），用户看到的就是「打开很慢」。
+if [ "$_n" -gt 0 ]; then
 	_bid=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
-	printf '%s:%s\n' "$_bid" "$(cat /proc/asound/card0/id 2>/dev/null)" >"${STAMP:-/run/usb-audio-reset.stamp}"
+	_ucard=""
+	for _c in /proc/asound/card[0-9]*; do
+		[ -e "$_c/usbid" ] || continue
+		_ucard=${_c##*/card}
+		break
+	done
+	[ -n "$_ucard" ] || _ucard=0	# 万一没枚举出 usbid，退回旧行为
+	printf '%s:%s\n' "$_bid" "$(cat "/proc/asound/card${_ucard}/id" 2>/dev/null)" >"${STAMP:-/run/usb-audio-reset.stamp}"
 	say "复位完成，标记已写（${POWEROFF_SECS}s 放电）"
 fi
 exit 0
