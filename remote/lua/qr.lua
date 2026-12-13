@@ -84,10 +84,26 @@ end
 
 --------------------------------------------------------------------------- 本机 IP
 
+-- 网卡打分：越小越优先；nil = 这张卡上的地址根本不能写进二维码。
+-- 「第一张 up 的非回环卡」不够用——盒子上还有 mihomo 的 tun（198.18.0.0/30
+-- fake-ip），按顺序它可能排在 eth0 前面，扫出来是个手机永远连不上的地址。
+--   1 = 192.168/16   2 = 10/8   3 = 172.16/12   4 = 其它公网地址
+--   nil = 127/8 回环、169.254/16 链路本地、198.18/15 fake-ip、100.64/10 CGNAT
+local function ip_rank(a, b)
+	if a == 192 and b == 168 then return 1 end
+	if a == 10 then return 2 end
+	if a == 172 and b >= 16 and b <= 31 then return 3 end
+	if a == 127 or a == 0 then return nil end
+	if a == 169 and b == 254 then return nil end
+	if a == 198 and (b == 18 or b == 19) then return nil end
+	if a == 100 and b >= 64 and b <= 127 then return nil end
+	return 4
+end
+
 local function first_ipv4()
 	local head = ffi.new("struct ifaddrs *[1]")
 	if ffi.C.getifaddrs(head) ~= 0 then return nil end
-	local out
+	local best, best_rank
 	local p = head[0]
 	while p ~= nil do
 		local addr = p.ifa_addr
@@ -99,15 +115,19 @@ local function first_ipv4()
 			local lo = bit.band(p.ifa_flags, 8) ~= 0  -- IFF_LOOPBACK
 			if fam == 2 and up and not lo then
 				local b = ffi.cast("uint8_t *", addr)
-				out = ("%d.%d.%d.%d"):format(tonumber(b[4]), tonumber(b[5]),
-					tonumber(b[6]), tonumber(b[7]))
-				break
+				local a1, a2, a3, a4 = tonumber(b[4]), tonumber(b[5]),
+					tonumber(b[6]), tonumber(b[7])
+				local r = ip_rank(a1, a2)
+				if r and (not best_rank or r < best_rank) then
+					best, best_rank = ("%d.%d.%d.%d"):format(a1, a2, a3, a4), r
+					if r == 1 then break end
+				end
 			end
 		end
 		p = p.ifa_next
 	end
 	ffi.C.freeifaddrs(head[0])
-	return out
+	return best
 end
 
 --------------------------------------------------------------------------- PNG
