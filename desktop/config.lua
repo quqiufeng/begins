@@ -438,6 +438,15 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 				.. "--lang=zh-CN --accept-lang=zh-CN,zh "
 				.. "--disable-features=Translate,TranslateUI "
 				.. "--disable-dev-shm-usage --ozone-platform=wayland "
+				-- 关掉启动期后台联网（组件 CRX 校验、Sync、崩溃上报、域名可靠性探测），
+				-- 这些在盒子上全走 mihomo 代理。**实测收益≈0**：同口径「点图标→
+				-- 首页 target 可读」4196ms（关前）/ 4047ms（关后），噪声内；慢的是
+				-- A55 上 chromium 自身初始化那 3.4s，不是网络。留着只为少几个后台请求，
+				-- 别指望它提速。--proxy-server 原样保留；也不加
+				-- --disable-component-update：Widevine 等 DRM 组件靠它装，Youtube 要用。
+				.. "--disable-background-networking --disable-sync "
+				.. "--disable-breakpad --disable-domain-reliability "
+				.. "--metrics-recording-only --no-first-run --no-default-browser-check "
 				-- 代理：盒上 mihomo 的混合口在跑，走它才能开 youtube/github；
 				-- 端口别写死 7890：digilink 的 mihomo 实际听 2080（ss -ltnp 实测），
 				-- 写错的后果是 chromium 往一个没人的端口发 CONNECT，页面卡死白屏。
