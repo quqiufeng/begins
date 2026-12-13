@@ -28,6 +28,17 @@ end
 function M:path(key)
 	if not key or key == "" then return nil end
 	if key:find("/", 1, true) or key:match("%.png$") then return key end
+	-- 二维码格子（cfg.qr_urls 里登记的 kind）磁盘上没有常备文件：第一次画到它
+	-- 时现问本机 openresty 要一张落 /tmp 当纹理源。取不到就返回 nil 退回文字
+	-- 徽章，RETRY_MS 之后再试（openresty 起来晚一点也能自己补上）。
+	local urls = self.cfg.qr_urls
+
+	if urls and urls[key] then
+		local ok, qr = pcall(require, "core.qr")
+
+		return ok and (qr.get(self.cfg, key, false)) or nil
+	end
+
 	local dir = self.cfg.icons_dir or (self.cfg.assets_dir and (self.cfg.assets_dir .. "/icons"))
 
 	return dir and (dir .. "/" .. key .. ".png") or nil

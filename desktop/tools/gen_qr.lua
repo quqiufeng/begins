@@ -81,10 +81,23 @@ local function is_black(m, x, y) return bit.band(m.data[y * m.width + x], 1) == 
 
 --------------------------------------------------------------------------- 本机 IP
 
+-- 网卡打分，跟 remote/lua/qr.lua 同一套：LAN 私有地址优先，fake-ip / 链路本地
+-- / CGNAT 一律不用（否则 mihomo 的 198.18.0.0/30 tun 抢在 eth0 前面，码就废了）。
+local function ip_rank(a, b)
+	if a == 192 and b == 168 then return 1 end
+	if a == 10 then return 2 end
+	if a == 172 and b >= 16 and b <= 31 then return 3 end
+	if a == 127 or a == 0 then return nil end
+	if a == 169 and b == 254 then return nil end
+	if a == 198 and (b == 18 or b == 19) then return nil end
+	if a == 100 and b >= 64 and b <= 127 then return nil end
+	return 4
+end
+
 local function first_ipv4()
 	local head = ffi.new("struct ifaddrs *[1]")
 	if ffi.C.getifaddrs(head) ~= 0 then return nil end
-	local out
+	local best, best_rank
 	local p = head[0]
 	while p ~= nil do
 		local fam = p.ifa_addr ~= nil and p.ifa_addr.sa_family or 0
@@ -94,14 +107,19 @@ local function first_ipv4()
 		if fam == 2 and up and not lo then
 			local sin = ffi.cast("struct sockaddr_in *", p.ifa_addr)
 			local a = sin.sin_addr -- 网络字节序，按字节取
-			out = ("%d.%d.%d.%d"):format(bit.band(a, 255), bit.band(bit.rshift(a, 8), 255),
-				bit.band(bit.rshift(a, 16), 255), bit.rshift(a, 24))
-			break
+			local o1, o2 = bit.band(a, 255), bit.band(bit.rshift(a, 8), 255)
+			local r = ip_rank(o1, o2)
+			if r and (not best_rank or r < best_rank) then
+				best = ("%d.%d.%d.%d"):format(o1, o2,
+					bit.band(bit.rshift(a, 16), 255), bit.rshift(a, 24))
+				best_rank = r
+				if r == 1 then break end
+			end
 		end
 		p = p.ifa_next
 	end
 	ffi.C.freeifaddrs(head[0])
-	return out
+	return best
 end
 
 --------------------------------------------------------------------------- PNG
@@ -175,6 +193,8 @@ do
 			opt.ascii = true
 		elseif a == "--out" then
 			i = i + 1; opt.out = arg[i]
+		elseif a == "--port" then
+			i = i + 1; opt.port = tonumber(arg[i]) or opt.port
 		elseif a == "--scale" then
 			i = i + 1; opt.scale = tonumber(arg[i]) or opt.scale
 		elseif a == "--margin" then
@@ -191,13 +211,15 @@ do
 end
 
 if opt.help then
-	print("用法: gen_qr.lua [--out PNG] [--scale N] [--margin N] [--level L|M|Q|H] [--ascii] [URL]")
+	print("用法: gen_qr.lua [--out PNG] [--port N] [--scale N] [--margin N] [--level L|M|Q|H] [--ascii] [URL]")
 	return
 end
 
 local url = opt.url or os.getenv("DESKTOP_QR_URL")
 if not url or url == "" then
-	url = ("http://%s:8080/"):format(first_ipv4() or "127.0.0.1")
+	-- 默认 8080（设置页）；--port 8081 出的是遥控页那张码 —— 跟桌面点开
+	-- 「遥控」时 core/httpget.lua 现取的 8081/qr.png 装的是同一个地址。
+	url = ("http://%s:%d/"):format(first_ipv4() or "127.0.0.1", opt.port or 8080)
 end
 
 local m = encode(url, opt.level)

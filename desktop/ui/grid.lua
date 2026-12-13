@@ -302,8 +302,29 @@ function M:draw(ren, fs, W, H)
 			local sel = (i == fs.sel)
 			-- 内边距跟着字号走：大屏字号大时留白太窄会显得局促
 			local pad = floor(self.theme.font_small * 0.75)
-			local ix, iy = x + pad, y + pad
+			local ix = x + pad
 			local iw, ih = self.cell_w - pad * 2, floor(self.cell_h * 0.48)
+			local bottom = y + self.cell_h - pad
+			local gap = 10
+
+			-- 文件名（最多两行）先量出来再摆图标：图标要按卡片竖直居中，
+			-- 就得先知道它下面这块文字占多高。
+			local name_w = self.cell_w - pad * 2
+			local lines = self.txt.wrap(self.ttf, self.font_path, item.name,
+				t.font_name, name_w, 2)
+			local line_h = t.font_name + 4
+			local name_h = #lines * line_h
+
+			-- 图标在卡片里竖直居中（横向本来就是居中的）。以前是从 pad 开始
+			-- 一路往下排，图标贴着卡顶、底下空 60 多像素，看着像整体偏上。
+			-- 名字两行时居中会把名字顶出卡底，那就把图标往上抬到刚好容得下，
+			-- 抬到 pad 为止——宁可名字贴底，也不许溢出到下一张卡。
+			local iy = y + floor((self.cell_h - ih) / 2)
+			local max_iy = bottom - name_h - gap - ih
+
+			if iy > max_iy then iy = max_iy end
+			if iy < y + pad then iy = y + pad end
+			local ly = iy + ih + gap
 
 			-- 卡底
 			sdl.fill(ren, x, y, self.cell_w, self.cell_h, sel and t.card_sel or t.card, 255)
@@ -345,14 +366,6 @@ function M:draw(ren, fs, W, H)
 					item.kind, label, sel)
 			end
 
-			-- 文件名（最多两行）
-			local name_w = self.cell_w - pad * 2
-			local lines = self.txt.wrap(self.ttf, self.font_path, item.name,
-				t.font_name, name_w, 2)
-			local line_h = t.font_name + 4
-			local name_h = #lines * line_h
-			local ly = iy + ih + 10
-			local bottom = y + self.cell_h - pad
 			-- 右下角小字：只给文件/文件夹（"文件夹"/大小）。首页的 app 格子
 			-- （item.app）一律不画——图标 + 下面居中名字就够了，右下角再挤一行
 			-- "应用/聊天/扫码改 Key" 纯噪声。

@@ -72,9 +72,11 @@ meson-vdec/logs/
 *.bak-*
 .tmp-*
 
-# 桌面「更新Key」二维码：tools/gen-qr.sh 按本机 IP 生成，两台盒子各不相同，
-# 入库就等于把某一台的 IP 当成真相（部署到另一台会扫到别人的 8080）。
+# 桌面两张二维码（8080 设置页 / 8081 遥控页）：已改成用到那一刻现问本机 openresty
+# （desktop/core/qr.lua，落 /tmp），assets/icons 下不再生成。留着这两条只是防止旧版
+# run.sh 留下的残留文件被带进仓库 —— 里面的 IP 属于某一台盒子，扫过去必然打不开。
 desktop/assets/icons/qr.png
+desktop/assets/icons/qr_remote.png
 
 # ctags 生成的索引（vim 里 <C-f> taglist 用）；每个目录各生成一份，绝不入库
 tags

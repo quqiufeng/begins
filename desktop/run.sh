@@ -143,11 +143,8 @@ if [ -z "${DESKTOP_START}" ] && [ -r /run/desktop-start ]; then
 	[ -n "$DESKTOP_START" ] && export DESKTOP_START
 fi
 export LUAJIT=${LUAJIT:-/usr/local/bin/luajit}
-# 「更新Key」二维码里装的是 http://<本机IP>:8080/ —— IP 是 DHCP 分的，换网、
-# 续租换段就变，而 assets/icons/qr.png 是预生成文件，写死了当时的地址。每次起
-# 桌面按当前地址重出一遍（gen_qr.lua FFI 直调 libqrencode + zlib，528² 几毫秒），
-# 失败只吞掉不阻塞桌面 —— 顶多二维码停在旧地址，扫出来打不开而已。
-if [ -x "$LUAJIT" ] && [ -f tools/gen_qr.lua ]; then
-	"$LUAJIT" tools/gen_qr.lua --scale 16 --margin 4 --level M >/dev/null 2>&1 || true
-fi
+# 二维码（设置 8080 /qr_code、遥控 8081 /qr.png）**不在这里预生成**：
+# 起桌时编出来的那张会写死当时的 IP，DHCP 换段/起桌早于 openresty 都成废纸。
+# 现在图标与弹窗都在用到的那一刻现问本机 openresty 要（core/qr.lua），
+# nginx 侧 qr.lua 用 getifaddrs 取本机 IPv4 + 当前端口，永远指得到当下这台盒子。
 exec "$LUAJIT" main.lua "$@"

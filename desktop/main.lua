@@ -33,7 +33,7 @@ local powerdlg = require("ui.powerdlg")
 local window = require("ui.window")
 local FS = require("core.fs")
 local launcher = require("core.launcher")
-local httpget = require("core.httpget")
+local QR = require("core.qr")
 local hotplug = require("core.hotplug")
 local automation = require("core.automation")
 local png = require("util.png")
@@ -209,16 +209,17 @@ end
 -- 最近一次交出去的外部 app（reader/player）：前台语义靠它 + launcher_:busy()
 local last_open = nil
 
--- 「遥控」格子的二维码：现问本机 openresty 要图（8081 /qr.png），落到 tmp 再交给
--- SDL2_image。返回图片路径；失败返回 nil, 错误（分开报：curl 连不上 ≠ HTTP 500）。
-local function fetch_remote_qr()
-	local ok, err = httpget.get_to_file(cfg.remote_qr_url, cfg.remote_qr_path,
-		{ timeout = 4, connect_timeout = 2 })
+-- 二维码（设置 8080 /qr_code、遥控 8081 /qr.png）**全是现取的**：桌面不再
+-- 预生成任何 qr.png，也不在起桌时批量拉——点开哪格就问哪格，图标第一次画到时
+-- 也现取一次（ui/icons.lua::path 走同一个 core/qr.lua）。
+-- 关键：图标与弹窗用**同一个 URL、同一份字节**，取完顺手把图标纹理作废，
+-- 下一帧重画就是同一张码（扫图标 = 扫弹窗，不会一格指 8080 一格指 8081）。
+local function fetch_qr(kind)
+	local src, err = QR.get(cfg, kind, true)
 
-	if not ok then
-		return nil, ("取遥控二维码失败：%s（%s）"):format(err, cfg.remote_qr_url)
-	end
-	return cfg.remote_qr_path
+	if not src then return nil, err end
+	ico.cache[kind], ico.fail[kind] = nil, nil
+	return src
 end
 
 -- ---------- 显示器轮转：桌面也是一个 app（2026-12-12 用户口径） ----------
@@ -349,16 +350,16 @@ local function open_current()
 	-- 在「小白云」tab 里把那套账号密码填完保存。小白云是第三方应用，账号
 	-- 得先去它自己的 App 注册，盒子上没有注册入口、也不再假装能扫码注册。
 	-- 桌面这边 atlas_creds() 是现读 .env 的，存完不用重启桌面，再点一次就起。
-	-- 二维码用 assets/icons/qr.png（run.sh 每次启动按当前 IP 重出，DHCP 换段
-	-- 也不会指到废地址），内容就是 http://<本机IP>:8080/。
+	-- 二维码现问本机 openresty 要（8080 /qr_code），内容就是
+	-- http://<本机IP>:8080/ —— IP 由 nginx 侧 qr.lua 用 getifaddrs 现取，
+	-- DHCP 换段也指得到这台盒子，不用重新生成文件。
 	if item.kind == "atlas" and not cfg.atlas_ready() then
 		local c = cfg.atlas_creds()
 		local miss = {}
 
 		if c.user == "" then miss[#miss + 1] = "账号" end
 		if c.pass == "" then miss[#miss + 1] = "密码" end
-		local dir = cfg.icons_dir or (cfg.assets_dir and (cfg.assets_dir .. "/icons"))
-		local src = dir and (dir .. "/qr.png")
+		local src = fetch_qr("qr")
 
 		if src then
 			qr_on, qr_tex, qr_src = true, nil, src
@@ -384,15 +385,10 @@ local function open_current()
 
 	if res == "qr" or res == "qr_remote" then
 		-- 二维码：全屏大字才扫得动（launcher 只说"这是二维码"，怎么画归 main）。
-		-- qr = 本地 assets/icons/qr.png（8080 配置页）；qr_remote = 现取 8081 的
-		-- /qr.png（遥控页），取不到就只弹错误，别把上一次的旧图当新的给人扫。
-		local src, err
-		if res == "qr" then
-			local dir = cfg.icons_dir or (cfg.assets_dir and (cfg.assets_dir .. "/icons"))
-			src = dir and (dir .. "/qr.png")
-		else
-			src, err = fetch_remote_qr()
-		end
+		-- 两格都现取：qr → 8080 /qr_code（设置页）、qr_remote → 8081 /qr.png
+		-- （遥控页）。取不到就只弹错误，别把上一次的旧图当新的给人扫。
+		local src, err = fetch_qr(res)
+
 		if src then
 			qr_on, qr_tex, qr_src = true, nil, src
 			dirty = true

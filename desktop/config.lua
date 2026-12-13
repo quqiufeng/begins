@@ -34,11 +34,23 @@ local self_dir = (debug.getinfo(1, "S").source:match("^@(.*)/") or ".")
 M.assets_dir = env("DESKTOP_ASSETS", self_dir .. "/assets")
 M.icons_dir = env("DESKTOP_ICONS", M.assets_dir .. "/icons")
 
--- 「遥控」格子的二维码：现取自本机 openresty（8081 的 /qr.png），
--- 缓存文件只是给 SDL2_image 一个能读的路径，每次点开都重新取。
+-- 两个二维码格子（设置 / 遥控）**都不预生成文件**：点开那一刻桌面用 libcurl
+-- 现问本机 openresty 要图，nginx 的 qr.lua 在请求时用 getifaddrs 取本机 IPv4 +
+-- 当前站点端口拼 URL，所以 DHCP 换段 / 改端口都不用重新生成，扫出来永远是盒子
+-- 当下的地址。图标与弹窗走同一个 URL、拿到同一份字节 → 两处一致。
+--   设置格 → 8080 /qr_code → http://<本机IP>:8080/
+--   遥控格 → 8081 /qr.png  → http://<本机IP>:8081/
 -- 走 127.0.0.1 而不是盒子自己的 LAN IP：不依赖域名解析，也不受 mihomo 代理影响。
-M.remote_qr_url = env("DESKTOP_REMOTE_QR_URL", "http://127.0.0.1:8081/qr.png")
-M.remote_qr_path = env("DESKTOP_REMOTE_QR_PATH", "/tmp/desktop-qr-remote.png")
+M.qr_urls = {
+	qr = env("DESKTOP_QR_URL", "http://127.0.0.1:8080/qr_code"),
+	qr_remote = env("DESKTOP_REMOTE_QR_URL", "http://127.0.0.1:8081/qr.png"),
+}
+-- 落盘路径只是给 SDL2_image 一个能读的文件（/tmp 是 tmpfs，重启即清，
+-- 不会像 assets/icons/qr.png 那样把旧 IP 的码一直留着）。
+M.qr_paths = {
+	qr = env("DESKTOP_QR_PATH", "/tmp/desktop-qr.png"),
+	qr_remote = env("DESKTOP_REMOTE_QR_PATH", "/tmp/desktop-qr-remote.png"),
+}
 
 -- 本机代理口（chromium 的 --proxy-server 用）。
 -- 不是 7890：盒上的 mihomo 是 digilink 装的 Mihomo Meta，混合口听 2080
@@ -496,19 +508,23 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 		})
 	end
 	-- 手机遥控（H5）：扫一下就是 8081 那个遥控页。
-	-- 二维码**不在本地预生成**：点开时桌面用 libcurl 现取
-	-- http://127.0.0.1:8081/qr.png（见 core/httpget.lua），nginx 那边的 qr.lua
-	-- 按本机 IP + 当前端口出图，DHCP 换 IP / 改端口都不用重新生成文件。
-	-- 图标借「Deepseek」那张 qr.png：两个格子都是扫码，靠下面的名字区分。
-	add_app({ name = "遥控", kind = "qr_remote", icon = "qr", last = true, order = 130 })
+	-- 二维码**不在本地预生成**：图标与弹窗都在用到那一刻现取
+	-- http://127.0.0.1:8081/qr.png（core/qr.lua → nginx qr.lua 现场出图，
+	-- IP 由 getifaddrs 现取），DHCP 换 IP / 改端口都不用重新生成文件。
+	-- 图标必须用它**自己**那张码（M.qr_urls.qr_remote，跟点开这格弹出来的
+	-- 是同一个 URL、同一份字节，装的是 http://<IP>:8081/）。
+	-- 别再写成 "qr" —— 那是设置页 8080 的码，扫首页第一格会打开设置页。
+	-- 位置：用户 2026-12-13 要求「遥控放第一个图标」→ order = 5，比 lite(10) 还前。
+	-- 不能再用 last = true：那是「钉到整行最右、排在 U 盘之后」，跟第一个互斥。
+	add_app({ name = "遥控", kind = "qr_remote", icon = "qr_remote", order = 5 })
 	-- 设置（第 4 格）：扫一下就是 8080 那把「设置」页
 	-- （openresty site-setup.conf，页面 remote/www/setup.html：模型 / NAS 两个 tab）。
-	-- 图标是 assets/icons/qr.png，由 tools/gen-qr.sh 按本机 IP 生成：
-	-- 换 IP/端口就重跑那个脚本，桌面重开即生效（这里不写死 URL，免得两份真相）。
+	-- 图标与弹窗都现取 M.qr_urls.qr（8080 /qr_code，IP 由 qr.lua 现取），
+	-- 没有本地预生成文件，换 IP/端口也不用重跑任何脚本。
 	-- 首页顺序由 order 决定（core/appreg.lua 按 (order, seq) 排），不是注册先后：
-	-- lite 10 / 音乐 20 / 微信 30 / 设置 40 / 浏览器 50 / 本机 60 / NAS 70，
+	-- 遥控 5 / lite 10 / 音乐 20 / 微信 30 / 设置 40 / 浏览器 50 / 本机 60 / NAS 70，
 	-- 其余 app 排在后面（游戏 80、俄罗斯方块 90、hello 100、小白云 110、
-	-- 阅读器 120、遥控 130）。这里**不能**再用 last = true：那是「钉到整行最右、
+	-- 阅读器 120）。这里**不能**再用 last = true：那是「钉到整行最右、
 	-- 排在 U 盘之后」，设置要排第 4 就必须走 order。
 	add_app({ name = "设置", kind = "qr", order = 40 })
 end

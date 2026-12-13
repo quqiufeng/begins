@@ -87,8 +87,8 @@ desktop/deploy/usb-audio-reset.sh                /opt/player/usb-audio-reset.sh 
 desktop/deploy/pl-osd.lua                       /opt/player/pl-osd.lua                            644
 desktop/tools/gen-music-playlist.lua            /opt/player/gen-music-playlist.lua                644
 desktop/tools/lite-send                         /usr/local/bin/lite-send                          755
-# 桌面「更新 Key」二维码：本地那份 PNG 由 gen-qr.sh 在盒上现场出（libqrencode+libz FFI），
-# 换网/IP 变了就重跑一次；不推这两个文件，L4 那步在盒上根本无脚本可跑。
+# 桌面二维码（8080 设置页 / 8081 遥控页）现在由桌面现问本机 openresty 取（core/qr.lua），
+# 不再预生成文件；这两个脚本留着只为手工出图排错（gen_qr.lua --port 8081 --out x.png）。
 desktop/tools/gen-qr.sh                         /opt/desktop/tools/gen-qr.sh                      755
 desktop/tools/gen_qr.lua                        /opt/desktop/tools/gen_qr.lua                     644
 desktop/deploy/ffprobe                          /usr/local/bin/ffprobe                            755
@@ -136,8 +136,8 @@ desktop/deploy/lite-serve-instructions.conf     /etc/systemd/system/lite-serve.s
 
 # 桌面类别图标 + 微信合成器配置 + CMA 排碎片。三个都是「缺了不会报错、只是
 # 悄悄降级」的东西：图标缺 → 书架全是文字徽章；wechat.conf 缺 → sway 起不来；
-# cma-guard 缺 → 2560x1440 全屏偶尔 ENOMEM 直接退出。二维码 qr.png 不在本地
-# （盒上由 gen-qr.sh 现场生成），所以目录项只带 *.png 里仓库真有的那些。
+# cma-guard 缺 → 2560x1440 全屏偶尔 ENOMEM 直接退出。二维码 qr.png 两张都已不入库
+# （现取，见 core/qr.lua），所以目录项只带 *.png 里仓库真有的那些。
 desktop/assets/icons/                           /opt/desktop/assets/icons/                        644 *.png
 desktop/deploy/cma-guard.sh                     /opt/desktop/cma-guard.sh                         755
 desktop/wechat.conf                             /opt/desktop/wechat.conf                          644
