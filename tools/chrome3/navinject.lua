@@ -57,8 +57,11 @@ end
 --   连 Page.captureScreenshot 也是完整 2560x1440，只有实际输出（grim 抓屏）是错的。
 -- 原因：cage 0.2 的 view 只能贴左上角（lx/ly 写死 0，无配置项、无 IPC），
 --   chromium 首个 xdg_toplevel 的 buffer 尺寸不等于输出尺寸时它不做拉伸，直接裁。
--- 修法：对这个 target 做一次 normal→fullscreen 的窗口重配置，逼合成器按输出尺寸
---   重新 configure surface；实测做完立刻整屏正确（grim md5 变化，DOM 不变）。
+-- 修法：逼一次 surface 重配置。**只能用 Emulation 改渲染视口，绝不能碰 windowState。**
+--   在 --kiosk 窗口上 setWindowBounds normal 会留下一个带标签栏的残留缓冲区，
+--   cage 之后在该帧与 fullscreen 帧之间交替扫描输出，屏幕上就是「两个橙框同时亮、
+--   页面上下抖 44px」——看着像双焦点，其实是两个窗口形态两张 buffer 在轮播。
+--   改 windowState 这一步已实测有害，删掉；Emulation override→clear 只动渲染视口。
 -- 只在 kiosk 首页做，每个 chromium 生命周期一次（alive() 掉了就清 healed）。
 local healed = {}
 
@@ -84,32 +87,45 @@ local function open_target(wsurl, src, url)
 		return nil
 	end
 
+	-- 首页是我们自己的静态文件，导航 JS 就写在 browser-home.html 里（自带 keydown：
+	-- e.repeat 丢弃 / 150ms 去重 / 几何最近 / 行尾换行 / Enter 点击）。
+	-- 再注入一份 browser-nav.js 只会多出第二个 document.keydown：同一个键两个处理器
+	-- 各 step() 一次（A→B 再 B→C），一次按键跳两格。所以首页一律不注入。
+	-- 注入只服务于外网站点。
+	local self_page = url and url:find("browser%-home%.html") ~= nil
+
 	local ok_body = rpc(1, "Page.enable")
 	if not ok_body then ws.close() return nil, "Page.enable 无响应" end
-	local escaped = lib.jenc(src)
-	local r = rpc(2, "Page.addScriptToEvaluateOnNewDocument",
-		'{"source":' .. escaped .. ',"runImmediately":true}')
-	-- 老版本 chromium 不认 runImmediately，参数报错就用不带它的再来一次
-	if r and r:find('"error"', 1, true) then
-		r = rpc(3, "Page.addScriptToEvaluateOnNewDocument", '{"source":' .. escaped .. '}')
+	if not self_page then
+		local escaped = lib.jenc(src)
+		local r = rpc(2, "Page.addScriptToEvaluateOnNewDocument",
+			'{"source":' .. escaped .. ',"runImmediately":true}')
+		-- 老版本 chromium 不认 runImmediately，参数报错就用不带它的再来一次
+		if r and r:find('"error"', 1, true) then
+			r = rpc(3, "Page.addScriptToEvaluateOnNewDocument", '{"source":' .. escaped .. '}')
+		end
+		-- 当前页面（如果是老版本浏览器没有 runImmediately，靠这条补上）
+		rpc(4, "Runtime.evaluate", '{"expression":' .. escaped .. ',"returnByValue":true}')
 	end
-	-- 当前页面（如果是老版本浏览器没有 runImmediately，靠这条补上）
-	rpc(4, "Runtime.evaluate", '{"expression":' .. escaped .. ',"returnByValue":true}')
 
-	-- 冷启动 surface 尺寸竞态自愈，见函数上方注释
-	if url and url:find("browser%-home%.html") and not healed[wsurl] then
+	-- 冷启动 surface 尺寸竞态自愈，见函数上方注释。
+	-- 只用 Emulation 逼一次 surface 重配置，绝不碰 windowState（理由见上）。
+	if self_page and not healed[wsurl] then
 		healed[wsurl] = true
-		local gr = rpc(10, "Browser.getWindowForTarget", "{}")
-		local wid = gr and gr:match('"windowId"%s*:%s*(%d+)')
-		if wid then
-			rpc(11, "Browser.setWindowBounds",
-				'{"windowId":' .. wid .. ',"bounds":{"windowState":"normal"}}')
-			os.execute("sleep 0.4")
-			rpc(12, "Browser.setWindowBounds",
-				'{"windowId":' .. wid .. ',"bounds":{"windowState":"fullscreen"}}')
-			log("heal viewport ok windowId=%s", wid)
+		local ir = rpc(10, "Runtime.evaluate",
+			'{"expression":"innerWidth+\'x\'+innerHeight","returnByValue":true}')
+		local a, b = nil, nil
+		if ir then a, b = ir:match('"value"%s*:%s*"(%d+)x(%d+)"') end
+		local w, h = tonumber(a), tonumber(b)
+		if w and h and w > 100 then
+			rpc(11, "Emulation.setDeviceMetricsOverride",
+				'{"width":' .. (w - 1) .. ',"height":' .. (h - 1)
+				.. ',"deviceScaleFactor":1,"mobile":false}')
+			os.execute("sleep 0.3")
+			rpc(12, "Emulation.clearDeviceMetricsOverride")
+			log("heal viewport ok %sx%s (emulation, no windowState)", tostring(w), tostring(h))
 		else
-			log("heal viewport skip: no windowId")
+			log("heal viewport skip: innerWidth=%s", tostring(a))
 		end
 	end
 	return ws

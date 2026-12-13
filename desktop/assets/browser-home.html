@@ -181,10 +181,27 @@
     return true;
   }
 
+  /* 整屏重绘开关（这两行是拿血换的）：
+     焦点从第 A 张挪到第 B 张时，chromium 只把 B 的矩形标脏，A 的矩形不报。
+     cage 手里只有两块 buffer 轮着用，A 的橙框就永久留在那块 buffer 里，
+     屏幕上于是同时亮着「A + B」两个选中框——DOM 里却始终只有一个 :focus
+     （查 DOM、查 CSS、用 grim 截图都看不出来：grim 是整屏重绘，残影当场消失）。
+     做法：每次焦点变化把 html/body 背景差 1 个色阶（肉眼无差），逼 chromium
+     把整屏都标脏，旧框必被擦掉。别改成"只改一个元素的透明度"之类的花活，
+     那仍然可能被算成小脏区。 */
+  var dmgPhase = 0;
+  function fullDamage() {
+    dmgPhase ^= 1;
+    var c = dmgPhase ? '#fbfaf7' : '#fafaf6';
+    document.documentElement.style.background = c;
+    document.body.style.background = c;
+  }
+
   function focusCard(i, scroll) {
     var cs = cards();
     if (!cs.length) return;
     idx = Math.max(0, Math.min(cs.length - 1, i));
+    fullDamage();
     try { cs[idx].focus({ preventScroll: true }); } catch (e) { cs[idx].focus(); }
     try { localStorage.setItem('home.idx', String(idx)); } catch (e) {}
     if (scroll !== false && cs[idx].scrollIntoView) {
