@@ -19,11 +19,18 @@
     display: block; padding: 26px 24px; border-radius: 14px;
     background: #fff; border: 2px solid #e6e1d8;
     text-decoration: none; color: inherit; outline: none;
-    transition: transform .12s ease, box-shadow .12s ease, border-color .12s ease;
+    /* 焦点切换必须是"瞬时"的：原来这里留着 .12s 过渡，过渡中途抓到的
+       一帧里旧卡还在褪橙、新卡已经在进橙，屏幕上就是"两个都选中"。
+       遥控连按时这个中间态会被看得很清楚，直接去掉过渡。 */
+    transition: none;
   }
-  a.card:hover, a.card:focus { transform: translateY(-3px); box-shadow: 0 8px 24px rgba(0,0,0,.08); border-color: #c9c0b2; }
+  /* 焦点不许带 transform / 外发光：盒子上 chromium 是 wayland 客户端，
+     带 transform 的元素会提成独立合成层，焦点一挪，旧层的图块不会被擦掉，
+     屏幕上就留着一个"前面那张卡"的框（看着像同时选中两个）。这里改成
+     只在卡片自身矩形内画：边框换色 + 内侧描边，不动位置、不溢出边界。 */
+  a.card:hover, a.card:focus { box-shadow: 0 8px 24px rgba(0,0,0,.08); border-color: #c9c0b2; }
   /* 遥控焦点：比 hover 更硬，隔两米也要一眼看见 */
-  a.card:focus { border-color: #c2410c; box-shadow: 0 0 0 4px rgba(194,65,12,.18), 0 10px 28px rgba(0,0,0,.10); }
+  a.card:focus { border-color: #c2410c; box-shadow: inset 0 0 0 3px #c2410c; }
   .t { font-size: 26px; font-weight: 600; margin-bottom: 6px; }
   .d { font-size: 16px; color: #8a8279; }
   a.card:focus .t { color: #c2410c; }
@@ -72,13 +79,92 @@
     toastTimer = setTimeout(function () { toastEl.classList.remove('on'); }, ms || 2200);
   }
 
-  // 列数按实际排版算：第一行有几张卡就是几列（窗口/缩放变化都不用改代码）
-  function columns() {
+  /* 行数/列数按实际排版算出来的，别用写死的 4 —— 窗口或缩放一变就错 */
+  function rows() {
+    var cs = cards(), out = [], last = null;
+    for (var i = 0; i < cs.length; i++) {
+      var t = cs[i].offsetTop;
+      if (!out.length || Math.abs(t - last) > 2) { out.push([]); last = t; }
+      out[out.length - 1].push(i);
+    }
+    return out;
+  }
+
+  function center(el) {
+    var r = el.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2, r: r };
+  }
+
+  /* 按几何位置找「那个方向上最近的卡」，不再用 idx±1 / idx±cols 的算术：
+     7 张卡排 4 列，第二行只有 3 张，索引算术在行尾、在短行上会指错卡甚至顶死。
+     主方向距离为主、垂直偏移重罚，所以不会斜着跳过一行。 */
+  function nearest(dir) {
     var cs = cards();
-    if (!cs.length) return 4;
-    var top = cs[0].offsetTop, n = 0;
-    for (var i = 0; i < cs.length; i++) if (cs[i].offsetTop === top) n++;
-    return n > 0 ? n : 4;
+    if (!cs.length) return -1;
+    var c0 = center(cs[idx] || cs[0]), best = -1, bestScore = Infinity;
+    for (var i = 0; i < cs.length; i++) {
+      if (i === idx) continue;
+      var p = center(cs[i]), dx = p.x - c0.x, dy = p.y - c0.y;
+      /* 上下/左右必须基本在同一行/同一列：容差取卡片的 0.6 倍。
+         不加这个，从最后一张按 RIGHT 会斜着跳到上一行最右那张（实测
+         Jable x=1291 → 微博 x=1901 y 差 145，dx 610 照样压过 6 倍罚分），
+         看起来就是"按右跑到上面去了"。超容差就当那个方向没有卡，
+         交给下面的 wrapRow 走正规换行。 */
+      var tolX = c0.r.width * 0.6, tolY = c0.r.height * 0.6;
+      var primary, secondary;
+      if (dir === 'right') {
+        if (dx < 4 || Math.abs(dy) > tolY) continue; primary = dx; secondary = Math.abs(dy);
+      } else if (dir === 'left') {
+        if (dx > -4 || Math.abs(dy) > tolY) continue; primary = -dx; secondary = Math.abs(dy);
+      } else if (dir === 'down') {
+        if (dy < 4 || Math.abs(dx) > tolX) continue; primary = dy; secondary = Math.abs(dx);
+      } else {
+        if (dy > -4 || Math.abs(dx) > tolX) continue; primary = -dy; secondary = Math.abs(dx);
+      }
+      var score = primary + 6 * secondary;
+      if (score < bestScore) { bestScore = score; best = i; }
+    }
+    return best;
+  }
+
+  /* 行尾/行首绕到相邻行：遥控按到边上一格还有反应，不会出现「按了没动静」 */
+  function wrapRow(dir) {
+    var rs = rows(), ri = -1, pos = 0, i, j;
+    for (i = 0; i < rs.length; i++) {
+      j = rs[i].indexOf(idx);
+      if (j >= 0) { ri = i; pos = j; break; }
+    }
+    if (ri < 0) return -1;
+    if (dir === 'right') {
+      if (pos < rs[ri].length - 1) return rs[ri][pos + 1];
+      if (ri + 1 < rs.length) return rs[ri + 1][0];           /* 换到下一行行首 */
+      return rs[ri][0];                                       /* 最后一个：回到本行行首 */
+    }
+    if (dir === 'left') {
+      if (pos > 0) return rs[ri][pos - 1];
+      if (ri > 0) return rs[ri - 1][rs[ri - 1].length - 1];    /* 换到上一行行尾 */
+      return rs[ri][rs[ri].length - 1];
+    }
+    if (dir === 'down') {
+      if (ri + 1 < rs.length) {                                /* 下一行同列，短行就取最近的 */
+        var nxt = rs[ri + 1];
+        return nxt[Math.min(pos, nxt.length - 1)];
+      }
+      return -1;                                               /* 已在最后一行：停住 */
+    }
+    if (ri > 0) {
+      var up = rs[ri - 1];
+      return up[Math.min(pos, up.length - 1)];
+    }
+    return -1;
+  }
+
+  function step(dir) {
+    var i = nearest(dir);
+    if (i < 0) i = wrapRow(dir);        /* 正前方没卡（行尾/行首/短行）才绕 */
+    if (i < 0 || i === idx) return false;
+    focusCard(i);
+    return true;
   }
 
   function focusCard(i, scroll) {
@@ -107,7 +193,7 @@
   // （keybd 直通 + 原设备）都会被这里挡掉，保证"按一下移动一格"。
   // 窗口必须大于 keybd 的 REPEAT_MS(220)：直通进来的重复事件不带 repeat 标志，
   // 60ms 的窗口挡不住，一次按键会连跳两格。
-  var lastKeyCode = 0, lastKeyAt = 0, DEDUP_MS = 260;
+  var lastKeyCode = 0, lastKeyAt = 0, DEDUP_MS = 150;
   document.addEventListener('keydown', function (e) {
     var now = Date.now();
     if (e.repeat) return;
@@ -117,17 +203,15 @@
     var cs = cards();
     if (!cs.length) return;
     var k = e.key, handled = true;
-    var cols = columns();
 
     if (k === 'ArrowRight' || k === 'Right' || e.keyCode === 39) {
-      focusCard(idx + 1);
+      step('right');
     } else if (k === 'ArrowLeft' || k === 'Left' || e.keyCode === 37) {
-      focusCard(idx - 1);
+      step('left');
     } else if (k === 'ArrowDown' || k === 'Down' || e.keyCode === 40) {
-      // 已经在最后一行就待在原地，别让焦点跑掉
-      focusCard(Math.min(idx + cols, cs.length - 1));
+      step('down');
     } else if (k === 'ArrowUp' || k === 'Up' || e.keyCode === 38) {
-      focusCard(idx - cols >= 0 ? idx - cols : idx);
+      step('up');
     } else if (k === 'Enter' || k === 'OK' || e.keyCode === 13) {
       var cur = cs[idx] || cs[0];
       cur.click();

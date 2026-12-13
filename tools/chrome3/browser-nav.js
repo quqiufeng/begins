@@ -95,6 +95,19 @@
   function center(r) { return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; }
 
   function pick(dir, list) {
+    return pick_one(dir, list, true) || pick_one(dir, list, false);
+  }
+
+  /* 视口内优先：只在「现在看得见的那一片」里挑，够不着才退到全场。
+     以前不分远近，一次 ArrowDown 可以跳到屏外 3000px 的元素上，
+     观感就是光标"飞过去了"。 */
+  function in_view(r) {
+    var h = window.innerHeight, w = window.innerWidth;
+    var cy = r.top + r.height / 2, cx = r.left + r.width / 2;
+    return cy > -8 && cy < h + 8 && cx > -8 && cx < w + 8;
+  }
+
+  function pick_one(dir, list, onlyNear) {
     var ref = null;
     if (cur && cur.el && document.contains(cur.el) && visible(cur.el)) {
       ref = { el: cur.el, r: cur.el.getBoundingClientRect() };
@@ -109,13 +122,14 @@
         if (k < bestKey) { bestKey = k; first = list[i]; }
         if (list[i].big && k < bigKey) { bigKey = k; bigFirst = list[i]; }
       }
-      return bigFirst || first || (list.length ? list[0] : null);
+      return bigFirst || first || (onlyNear ? null : (list.length ? list[0] : null));
     }
     var c = center(ref.r), best = null, bestScore = Infinity;
     for (var i = 0; i < list.length; i++) {
       var it = list[i];
       if (it.el === ref.el) continue;
       if (it.el.contains(ref.el) || (ref.el.contains && ref.el.contains(it.el))) continue;
+      if (onlyNear && !in_view(it.r)) continue;
       var p = center(it.r), dx = p.x - c.x, dy = p.y - c.y;
       var primary, secondary;
       if (dir === 'right') { if (dx < 8) continue; primary = dx; secondary = Math.abs(dy); }
@@ -135,10 +149,13 @@
     for (var i = 0; i < prev.length; i++) prev[i].classList.remove(CLS);
     cur = it;
     it.el.classList.add(CLS);
-    var r = it.r;
+    var r = it.el.getBoundingClientRect();      /* scroll 之后重新量，别用旧 rect */
     if (r.top < 60 || r.bottom > window.innerHeight - 40) {
+      /* 一定要瞬间滚（不要 behavior:'smooth'）：滚动动画期间 getBoundingClientRect
+         一直在变，下一次按键按"半路的位置"算最近的元素，光标就满页乱飞 ——
+         遥控连按时看着就是"跟个疯子一样"。 */
       try {
-        it.el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'smooth' });
+        it.el.scrollIntoView({ block: 'center', inline: 'nearest' });
       } catch (e) { try { it.el.scrollIntoView(); } catch (e2) {} }
     }
   }
@@ -177,8 +194,21 @@
     Left: 'left', Right: 'right', Up: 'up', Down: 'down'
   };
 
+  /* 一次按键只算一次移动。遥控/虚拟键盘这条路一次按下会连发好几帧
+     （实测：按一下 RIGHT，页面里 250ms 内收到 6~7 个 keydown，全是 repeat），
+     以前这里不看 repeat 也不节流，页面上一按就跳六七格 —— "跟个疯子一样"。
+     keybd 的 REPEAT_MS(220ms) 只压它自己派发的连发帧，uinput 虚拟键盘的
+     内核自动重复是直接进合成器的，压不住，只能在这一层挡。 */
+  var lastCode = 0, lastAt = 0, DEDUP_MS = 150;
   function on_key(e) {
     if (e.defaultPrevented || e.ctrlKey || e.altKey || e.metaKey) return;
+    /* e.repeat=true 的是内核自动重复（uinput 虚拟键盘按着不放），一律不算；
+       同一个键 150ms 内重复到达（遥控被两个接口各报一遍）也只算一次。
+       这样「点一下=走一格、快按几下=走几格」都成立。 */
+    if (e.repeat) return;
+    var now = Date.now(), code = e.keyCode || 0;
+    if (code === lastCode && now - lastAt < DEDUP_MS) return;
+    lastCode = code; lastAt = now;
     var t = e.target;
     var editing = !!(t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName || '')));
     var d = DIRS[e.key] || DIRS[e.keyCode === 37 ? 'Left' : e.keyCode === 39 ? 'Right'
