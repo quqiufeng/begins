@@ -64,6 +64,7 @@ end
 --   改 windowState 这一步已实测有害，删掉；Emulation override→clear 只动渲染视口。
 -- 只在 kiosk 首页做，每个 chromium 生命周期一次（alive() 掉了就清 healed）。
 local healed = {}
+local heal_wait = {}   -- wsurl -> 已等待的轮数（窗口还没 configure 时重连重试）
 
 -- 一条连接 = 一个 target
 local function open_target(wsurl, src, url)
@@ -110,22 +111,43 @@ local function open_target(wsurl, src, url)
 
 	-- 冷启动 surface 尺寸竞态自愈，见函数上方注释。
 	-- 只用 Emulation 逼一次 surface 重配置，绝不碰 windowState（理由见上）。
+	--
+	-- **必须先等窗口被 cage configure 成满屏再动手**（2026-12-13 踩过，别删这个门限）：
+	-- 本进程在 chromium 刚起、wayland 窗口还没 configure 时就会连上 CDP，那时
+	-- innerWidth 是 chromium 自己的初始最小窗口（实测 532x163）。拿这个值去
+	-- override→clear，等于把 532x163 钉成 surface 尺寸：页面在 532x163 里重排，
+	-- 只排得下前两张卡、右边和下面全空、还带横竖滚动条，clear 之后**再也回不到
+	-- 2560x1440**（DOM 之后报 2560 也没用，那尺寸没提交到 surface）。
+	-- 判据：窗口 configure 好后 innerWidth 与 screen.width 一致，拿它对齐。
 	if self_page and not healed[wsurl] then
-		healed[wsurl] = true
 		local ir = rpc(10, "Runtime.evaluate",
-			'{"expression":"innerWidth+\'x\'+innerHeight","returnByValue":true}')
-		local a, b = nil, nil
-		if ir then a, b = ir:match('"value"%s*:%s*"(%d+)x(%d+)"') end
-		local w, h = tonumber(a), tonumber(b)
-		if w and h and w > 100 then
+			'{"expression":"innerWidth+\'x\'+innerHeight+\'/\'+screen.width","returnByValue":true}')
+		local a, b, c = nil, nil, nil
+		if ir then a, b, c = ir:match('"value"%s*:%s*"(%d+)x(%d+)/(%d+)"') end
+		local w, h, SW = tonumber(a), tonumber(b), tonumber(c)
+		local ready = w and h and SW and w >= 640 and SW >= 640 and w >= SW - 32
+		if ready then
 			rpc(11, "Emulation.setDeviceMetricsOverride",
 				'{"width":' .. (w - 1) .. ',"height":' .. (h - 1)
 				.. ',"deviceScaleFactor":1,"mobile":false}')
 			os.execute("sleep 0.3")
 			rpc(12, "Emulation.clearDeviceMetricsOverride")
+			healed[wsurl] = true
 			log("heal viewport ok %sx%s (emulation, no windowState)", tostring(w), tostring(h))
 		else
-			log("heal viewport skip: innerWidth=%s", tostring(a))
+			heal_wait[wsurl] = (heal_wait[wsurl] or 0) + 1
+			if heal_wait[wsurl] >= 8 then
+				healed[wsurl] = true
+				log("heal viewport give up after %d tries: innerWidth=%sx%s screen=%s",
+					heal_wait[wsurl], tostring(a) or "?", tostring(b) or "?", tostring(c) or "?")
+				return ws
+			end
+			log("heal viewport wait #%d: innerWidth=%sx%s screen=%s (窗口还没 configure)",
+				heal_wait[wsurl], tostring(a) or "?", tostring(b) or "?", tostring(c) or "?")
+			-- 关掉连接交给 sweep 下一轮重连重试：heal 只在 open_target 里做，
+			-- 连接一旦留下就再也不会进来了（这就是之前错误尺寸被钉死的原因）。
+			pcall(ws.close)
+			return nil, "wait-window"
 		end
 	end
 	return ws
@@ -157,7 +179,7 @@ local function sweep(src)
 				if ws then
 					conns[u] = ws
 					log("inject ok %s (%s)", tostring(t.url), u:match("/devtools/page/(%w+)"))
-				else
+				elseif err ~= "wait-window" then
 					log("inject fail %s: %s", tostring(t.url), tostring(err))
 				end
 			end
@@ -183,6 +205,7 @@ while true do
 		for u, ws in pairs(conns) do pcall(ws.close) conns[u] = nil end
 		-- chromium 退出：下轮是新生命周期，自愈要重新允许一次
 		for k in pairs(healed) do healed[k] = nil end
+		for k in pairs(heal_wait) do heal_wait[k] = nil end
 		os.execute("sleep 2")
 	else
 		local src = read_src()
