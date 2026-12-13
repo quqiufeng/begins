@@ -1212,6 +1212,23 @@ static void err_ratelimit(const char *what, int e)
 	       n > 3 ? "（同错持续，之后每 60 次喊一次）" : "");
 }
 
+/* 抢回 DRM master。桌面 display-adapt.timer 每 2 分钟 modeset 一下就把
+ * master 抢走，之后每帧 EACCES。退出后 master 空出来，这里抢回来立刻
+ * 能接着交 —— 前提是**每条提交路径都调它**。之前只有非首帧 atomic
+ * 分支调过，首帧分支（atomic ALLOW_MODESET / legacy SetCrtc）漏了，
+ * 结果首帧一失主 `g.first` 就永远清不掉，之后每帧都走同一条死路，
+ * 即使桌面已经停了、内核允许 SetMaster（实测 SETMASTER-OK）也抢不回。
+ */
+static int master_reclaim(void)
+{
+	if (drmSetMaster(g.dfd) != 0)
+		return -1;
+	if (!g.master)
+		printf("GLOUT: 重新拿回 DRM master\n");
+	g.master = 1;
+	return 0;
+}
+
 static int present_atomic(uint32_t fbr, int fence_fd, int slot)
 {
 	drmModeAtomicReq *req = drmModeAtomicAlloc();
@@ -1244,16 +1261,36 @@ static int present_atomic(uint32_t fbr, int fence_fd, int slot)
 		drmModeAtomicAddProperty(req, g.conn_id, g.n_crtc, g.crtc_id);
 		drmModeAtomicAddProperty(req, g.crtc_id, g.c_act, 1);
 		drmModeAtomicAddProperty(req, g.crtc_id, g.c_mode, g.mode_blob);
-		ret = drmModeAtomicCommit(g.dfd, req,
-					  DRM_MODE_ATOMIC_ALLOW_MODESET,
-					  &g.flip_done);
-		if (ret && errno == EBUSY) {
-			wait_flip_to(20);
+		int ftry = 0;
+
+		/* 首帧也会失主（起播那一刻桌面还没让出 card0，或恰好撞上
+		 * display-adapt.timer）。这里以前只重试 EBUSY，EACCES 直接
+		 * 掉出去 → g.first 停在 1 → 后面每帧都走这条分支、每帧都被
+		 * 拒、永远清不掉，桌面停了也救不回来。所以 EBUSY 和
+		 * EACCES/EPERM 都要能重试。 */
+		while (ftry++ < 60) {
 			ret = drmModeAtomicCommit(g.dfd, req,
 						  DRM_MODE_ATOMIC_ALLOW_MODESET,
 						  &g.flip_done);
+			if (!ret) break;
+			if (errno == EACCES || errno == EPERM) {
+				if (master_reclaim() == 0) {
+					usleep(1000);
+					continue;
+				}
+				break;
+			}
+			if (errno != EBUSY) break;
+			wait_flip_to(20);
+			usleep(1000);
 		}
-		if (!ret) g.first = 0;
+		if (!ret) {
+			g.first = 0;
+		} else if (errno == EACCES || errno == EPERM) {
+			/* 抢不回来：把它当「首帧还没成立」继续，下一帧
+			 * 再试；别让 g.first 卡在 1 上又把错误吞掉。 */
+			g.commit_errno = errno;
+		}
 	} else {
 		/* EBUSY = 上一次提交还挂在 CRTC 上（内核同一时刻只允许一个
 		 * pending flip）。收掉挂起事件再重试，和 legacy 路径同策略。
@@ -3335,8 +3372,20 @@ swap:
 	if (g.first) {
 		int tries = 0;
 
+		/* 首帧也会失主（起播那刻桌面还没让出 card0）。这里以前只认
+		 * EBUSY，EACCES 直接掉出去 → g.first 永不归零 → 之后每帧都
+		 * 卡在首帧分支、每帧被拒，桌面停了也救不回。 */
 		while (drmModeSetCrtc(g.dfd, g.crtc_id, fbr, 0, 0, &g.conn_id, 1,
 				      &g.mode)) {
+			if (errno == EACCES || errno == EPERM) {
+				if (master_reclaim() == 0) {
+					usleep(1000);
+					if (++tries > 60) break;
+					continue;
+				}
+				err_ratelimit("SetCrtc", errno);
+				return -1;
+			}
 			if (errno != EBUSY || ++tries > 20) {
 				err_ratelimit("SetCrtc", errno);
 				return -1;
@@ -3372,6 +3421,15 @@ swap:
 					ok = 1;
 					break;
 				}
+				/* 失主和 EBUSY 是两回事：失主要先抢回来，
+				 * 否则下面兜底 SetCrtc 也一样被拒。 */
+				if (errno == EACCES || errno == EPERM) {
+					if (master_reclaim() == 0) {
+						usleep(1000);
+						continue;
+					}
+					break;
+				}
 				if (errno != EBUSY) break;
 				wait_flip_to(20);	/* 收掉旧的 flip 完成事件 */
 				usleep(1000);
@@ -3393,11 +3451,19 @@ swap:
 			dead = 1;
 			if (drmModeSetCrtc(g.dfd, g.crtc_id, fbr, 0, 0,
 					   &g.conn_id, 1, &g.mode)) {
+				/* 兜底也被拒：最常见就是失主。抢回来再切
+				 * 一次，别让「桌面抢 master」直接判死整条链。 */
+				if ((errno == EACCES || errno == EPERM) &&
+				    master_reclaim() == 0 &&
+				    drmModeSetCrtc(g.dfd, g.crtc_id, fbr, 0, 0,
+						   &g.conn_id, 1, &g.mode) == 0)
+					goto setcrtc_ok;
 				printf("GLOUT: SetCrtc 兜底也失败: %s\n",
 				       strerror(errno));
 				g.drops++;
 				return -1;
 			}
+setcrtc_ok:
 			record_flip(t_req);	/* 直切也算一次上屏，别漏样本 */
 		}
 	}

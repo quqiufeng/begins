@@ -5620,7 +5620,23 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 		t_rend += now_s() - t_b;
 		if (n == 1) {
 			audio_gate(0);	/* 首帧上屏才开闸，声音不抢在画面之前 */
-			printf("RAWIN: 首帧上屏\n");
+			/* 配速锚点必须钉在**首帧上屏这一刻**，不能钉在读第一个包
+			 * 之前（5495 行那个 t0）。首帧要连 NAS、建 V4L2 会话、
+			 * 做全量 modeset，实测吃掉 ~320ms，全变成负偏差；之后
+			 * 每帧靠"落后丢帧"硬追（late 321ms 起、每帧追回 11ms），
+			 * 追平要 ~29 帧 = 屏幕连丢 1.2 秒，用户看到的就是"起播/
+			 * 快进后卡一下"。音频闸门也是这一刻才开，所以钉在这里
+			 * 两条时间轴仍然对齐（sync_ms0 一并重锚，否则 RAWSYNC
+			 * 的 d 会带着这 320ms 假偏差，以后调优会被误导）。
+			 */
+			{
+				long _ams = aout_played_ms();
+
+				t0 = now_s() - n / g_raw_fps;
+				if (_ams >= 0)
+					sync_ms0 = _ams;
+			}
+			printf("RAWIN: 首帧上屏（配速锚点钉在此刻）\n");
 		}
 		/* 同步观测（SYNC=1）：画面位置 = n/fps，音频位置 = aout 已播，
 		 * d = 音频 - 画面。自解码路径是 AVSYNC2，这里是 RAWSYNC。 */

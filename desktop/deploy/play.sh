@@ -758,6 +758,13 @@ drm_yield() {
 drm_restore() {
 	[ -e "$DRM_YIELD_STAMP" ] || return 0
 	rm -f "$DRM_YIELD_STAMP"
+	# 播放器还活着（典型：seek 整链重开的空窗，老链收尾、新链已起播）
+	# 就别把桌面拉回来：桌面一起来就抢 DRM master，新播放器此后每帧 EACCES，
+	# 屏上冻在最后一帧，用户看到的就是「快进一下就死了」。
+	# 进程名被内核截到 15 字符；[a] 防 pgrep 匹配到自己。
+	if pgrep -f 'v4l2hevc-[a]arch6' >/dev/null 2>&1; then
+		return 0
+	fi
 	command -v systemctl >/dev/null 2>&1 || return 0
 	systemctl is-active --quiet desktop 2>/dev/null && return 0
 	# CMA 碎片：播放器的 dma_heap 缓冲释放后 CMA 只剩小洞，桌面 2560x1440
