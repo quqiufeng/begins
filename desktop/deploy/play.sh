@@ -194,6 +194,41 @@ audio_prep() {
 		if [ -n "${AUDIO_DEV:-}" ] && [ ! -e "$AUDIO_DEV" ]; then
 			AUDIO_DEV=""; AUDIO_DEV_ID=""
 		fi
+		# seek/换片是整链重开：上一条链的 aout 还握着 USB DAC 的 pcm 节点。
+		# audio-dev.sh 的 is_busy() 用 fuser 判「空闲」，此刻 USB = 占用中
+		# → 它跳过 USB 落到 HDMI/板载 codec，新链于是「声卡在、却没声音」。
+		# 123 实测（1080p，seek 3 次后）：aout 打开 /dev/snd/pcmC0D0p（板载
+		# h616 codec），stream0 Status: Stop，画面对、声音没了 —— 就是用户报的
+		# 「快进后无声」，跟 USB DAC 掉线无关（card2 一直在、也没报 disconnect）。
+		# 老链「退出」不是几百毫秒：123 实测（1080p AVDEC，seek 300）老链释放
+		# pcmC2D0p 要 ~5s（drm 交接 + ffmpeg 收尾），3s 等不到就是
+		# 「still busy → 选择器退回板载」。而新链播放器要到 seek 后 ~6s 才
+		# spawn，那时 USB 早就空了 —— 所以这里等满 8s 几乎不额外拖慢画面
+		# （等待与后面等老链收尾的那段重叠），等不到也**继续拿 USB 节点**，
+		# 绝不退回板载/HDMI：那才是「快进后无声」（见上）。
+		# 这里**只探一次，不等**。曾经是 40×0.2s 的轮询等 USB 空出来，
+		# 实测把 seek 拖慢 11.2s（每次 fuser 本身 ~80ms，40 轮就是十几秒）：
+		# 新链的时间轴是 20ms → 11228ms「声卡/混音完」，全卡在这段空转上，
+		# 而它要等的事根本不会在这段时间发生（播放器到 ~2.5s 才 open 声卡）。
+		# 老链握着 pcm 也没关系：aout 用 O_NONBLOCK 打开，EBUSY 就进离线态，
+		# 每 0.5s dev_reopen 重试（hevcdec/aout.c:376），自己会把声卡接回来。
+		# 所以「看到 USB 节点被占」只用来决定**别退回板载**，不花时间等。
+		if [ -z "${AUDIO_DEV:-}" ]; then
+			for _wf in /proc/asound/card*/usbid; do
+				[ -e "$_wf" ] || continue
+				_wn=$(printf '%s' "$_wf" | sed 's#.*/card##; s#/usbid##')
+				[ -e "/dev/snd/pcmC${_wn}D0p" ] || continue
+				if fuser "/dev/snd/pcmC${_wn}D0p" >/dev/null 2>&1; then
+					# 老链还没撒手（seek 重开必然如此）：仍然是这张 USB 卡，
+					# 只是晚一点开 —— 交给 aout 的 dev_reopen，这里立即继续。
+					AUDIO_DEV="/dev/snd/pcmC${_wn}D0p"
+					AUDIO_DEV_ID="$(cat "/proc/asound/card${_wn}/id" 2>/dev/null) USB"
+					_mixer_open "$_wn"
+					say "USB 声卡仍被老链占用 → 仍选 $_wn 卡，aout 自己等释放"
+				fi
+				break
+			done
+		fi
 		# 1) 统一的选择器（/opt/player/audio-dev.sh）：用户可以用
 		#    `audio-dev.sh set HDMI` 把声音切到别的卡，也可以 list 看有哪些卡，
 		#    指定哪张就哪张，没指定它自己挑（空闲 USB → 接通了的 HDMI → 板载）。
@@ -756,7 +791,14 @@ drm_yield() {
 }
 
 drm_restore() {
+	# 已被更新的链取代：戳是它立的、桌面也归它拉，这里连戳都不能删
+	# （删了它到自己收尾时 `[ -e $STAMP ]` 不成立 → 桌面永远回不来 = 黑屏）。
+	if have_successor; then
+		say "drm_restore: 链 $$ 已被更新的链接管，不拉桌面"
+		return 0
+	fi
 	[ -e "$DRM_YIELD_STAMP" ] || return 0
+	say "drm_restore: 链 $$ 正在拉桌面（stamp 在、无后继）"
 	rm -f "$DRM_YIELD_STAMP"
 	# 播放器还活着（典型：seek 整链重开的空窗，老链收尾、新链已起播）
 	# 就别把桌面拉回来：桌面一起来就抢 DRM master，新播放器此后每帧 EACCES，
@@ -815,7 +857,7 @@ drm_restore() {
 		fi
 		say "桌面第 ${_i} 次没起来（DRM 可能还被占），清一遍再试"
 		kill_players
-		pkill -9 -f 'ffmpeg .*-f s16le' 2>/dev/null
+		kill_ffmpeg
 		sleep 0.5
 	done
 	say "桌面连续 3 次没起来，看 journalctl -u desktop"
@@ -865,89 +907,86 @@ stopped() {     # 进程组是否被 SIGSTOP 冻住：看组长的 State 字段
 	[ "$_st" = "T" ]
 }
 
-# 按 comm 收所有播放器进程。comm 在核心里只有 15 字节，pkill -x 用全名
-# 永远匹配不上（"v4l2hevc-aarch6"），所以直接扫 /proc 自己比前缀。
+# ── 世代边界（连按快进必须靠它，否则链与链互杀）────────────────
+# 每次 seek 重开都是 `setsid sh "$0" -d ...` 起**一条新链**，而旧链还在收尾
+# （它要放 DRM、等桌面回来，几百毫秒到几秒）。于是新旧两条链是并行的。
+# 旧链原来用「按名字全局收」的兜底清理：
+#     kill_players()      → 扫 comm 收掉**任何**活着的 v4l2hevc
+#     pkill -f s16le      → 收掉**任何**音频 ffmpeg
+# 新链刚起的播放器/音频 ffmpeg 正好在这时落地 → 被旧链一刀砍死。
+# 实测（2026-12-14，1080p 连按 3 次 seek）：第 3 次整条链消失、/tmp/play.sock
+# 没了、日志只剩一行 "Killed"，之后控制口全打不通；同一刀也砍掉音频 ffmpeg，
+# 所以还伴随「快进后没声音」（aout 干等 fifo 到 EOF）。
+# 判据：本链所有子进程都带 PLAY_GEN=$$（exec 继承）；比自己早起来的是
+# 前任/野进程（崩溃遗留，该收）；比自己晚起来、又带**别人的** PLAY_GEN 的
+# 是更新的链 —— 一律不碰。
+PLAY_GEN=$$
+export PLAY_GEN
+
+pid_starttime() {   # /proc/PID/stat 第 22 字段（去掉 "pid (comm) " 后是第 20 个）
+	awk '{ sub(/^.*\) /, ""); print $20 }' "/proc/$1/stat" 2>/dev/null
+}
+
+self_starttime() { pid_starttime $$; }
+
+# 该不该收这个 pid：**本链的**（environ 带 PLAY_GEN=$$），或**早于本链的**
+# 野进程（崩溃遗留）。更新的那条链一律放过 —— 它就是不能被杀的那一个。
+should_kill() {
+	if tr '\0' '\n' < "/proc/$1/environ" 2>/dev/null | grep -qxF "PLAY_GEN=$$"; then
+		return 0
+	fi
+	_st=$(pid_starttime "$1"); _gen=$(self_starttime)
+	if [ -n "$_st" ] && [ -n "$_gen" ] && [ "$_st" -lt "$_gen" ] 2>/dev/null; then
+		return 0
+	fi
+	return 1
+}
+
+# 按 comm 收进程。**别改成 pgrep -f 'v4l2hevc'**：-f 匹配整条 argv，谁的
+# 命令行里带了这几个字（`grep v4l2hevc`、ssh 远端 sh -c 整串）都会被算成
+# 播放器 —— 实测把跑测试的 shell 一起杀了，ssh 直接 255 断连。
 kill_players() {
-	# 别写成 for /proc/[0-9]* + cat comm：那是 863 次 fork，实测 985ms，
-	# 每次起播都白等一秒（2026-12-04 查"打开视频要 2s 多"）。grep -l 一次
-	# 扫完全部 comm 只要 14ms。comm 只有 15 字节，所以必须带 *（见下）。
-	# 用 -x 整行匹配，语义与原来的 case v4l2hevc*|hevcplay* 一致。
 	for _c in $(grep -l -x -E 'v4l2hevc.*|hevcplay.*' /proc/[0-9]*/comm 2>/dev/null); do
 		_p=${_c#/proc/}; _p=${_p%%/*}
 		[ "$_p" = "$$" ] && continue
-		kill -9 "$_p" 2>/dev/null
+		should_kill "$_p" && kill -9 "$_p" 2>/dev/null
 	done
 	return 0
 }
 
-# 谁握着 /dev/dri/card0（pid 列表，去重）。一次 ls -l 扫完所有 fd 的软链目标：
-# 815 个 fd 逐个 readlink 要 3.7s，一次 ls 只要 60ms（同一台 123 实测）。
-card0_holders() {
-	ls -l /proc/[0-9]*/fd/* 2>/dev/null |
-	sed -n 's#^.* /proc/\([0-9][0-9]*\)/fd/[0-9][0-9]* -> /dev/dri/card0$#\1#p' |
-	sort -un
-}
-# 扫 /proc/*/fd 找**真的握着 /dev/dri/card0** 的进程，认识的（桌面/播放器/
-# 浏览器 KMS 壳）收掉，不认识的只报一声不动。kill_players 只看 comm，管不到
-# 「main.lua 挂了但还握着 master」「weston/cage 残留」这类 —— 那个状态就是
-# 一帧不上屏、日志里一个错都没有。DRM_SWEEP=0 可关。
-drm_sweep() {
-	[ "${DRM_SWEEP:-1}" = 0 ] && return 0
-	_mine=$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ')
-	_killed=""
-	# 别按 fd 逐个 readlink：815 个 fd 就是 815 次 fork，实测 3711ms ——
-	# 比它要清的那个播放器起得还慢。一次 ls -l 全列出来（60ms）再筛。
-	for _p in $(card0_holders); do
+# ffmpeg 只能用 -f：comm 一律叫 "ffmpeg"，分不出视频那条和音频那条。
+# 这条正则不会踩到自己（shell 的 argv 里没有 "ffmpeg ... -f s16le" 这种形状）。
+kill_ffmpeg() {
+	for _p in $(pgrep -f 'ffmpeg .*-f (hevc|h264|s16le)' 2>/dev/null); do
 		[ "$_p" = "$$" ] && continue
-		_c=$(tr -d '\000' < "/proc/$_p/cmdline" 2>/dev/null | tr '\000' ' ')
-		_pg=$(ps -o pgid= -p "$_p" 2>/dev/null | tr -d ' ')
-		[ -n "$_mine" ] && [ "$_pg" = "$_mine" ] && continue   # 自己这条管道
-		case "$_c" in
-		*main.lua*|*desktop*|*luajit*|*v4l2hevc*|*mpv*|*SDL*|*weston*|*cage*|*Xorg*)
-			say "回收占着 card0 的野进程 $_p（${_c% }）"
-			kill -TERM "$_p" 2>/dev/null
-			_killed="$_killed $_p"
-			;;
-		*)
-			say "注意：$_p（${_c% }）握着 card0，不是认识的桌面/播放器，不动"
-			;;
-		esac
-	done
-	# 一个没杀就别睡：绝大多数起播是这种情况，不该为它等 0.6s
-	[ -n "$_killed" ] || return 0
-	_i=0
-	while [ "$_i" -lt 20 ]; do
-		_alive=""
-		for _p in $_killed; do
-			kill -0 "$_p" 2>/dev/null && _alive="$_alive $_p"
-		done
-		[ -n "$_alive" ] || return 0
-		_i=$((_i + 1)); sleep 0.05
-	done
-	for _p in $_killed; do
-		kill -0 "$_p" 2>/dev/null || continue
-		say "  还在，kill -KILL $_p"
-		kill -KILL "$_p" 2>/dev/null
+		should_kill "$_p" && kill -9 "$_p" 2>/dev/null
 	done
 	return 0
 }
 
-# 字幕抽后台那条 ffmpeg 的进程号。它必须跟着播放器一起死：按 http 顺序流
-# 拉整片（4K 一集 5G+）会吃满百兆口，残留一条就够把正在播的那条拖卡。
-SUBPIDF=/tmp/play.sub.pid
-subkill() {
-	if [ -s "$SUBPIDF" ]; then
-		_p=$(tr -cd '0-9' < "$SUBPIDF")
-		if [ -n "$_p" ]; then
-			pkill -9 -P "$_p" 2>/dev/null
-			kill -9 "$_p" 2>/dev/null
-		fi
-		rm -f "$SUBPIDF"
-	fi
+# 有没有**比我新**的链活着。每次 seek 重开都是 `setsid sh $0 -d ...` 起一条
+# 新链，于是老链的播放器会被新链的 cleanup_old 收掉 → 老链 `while alive $VPID`
+# 跳出 → 走自己的 do_stop。那个 do_stop 删的 /tmp/play.sock、/tmp/play.state
+# 和拉的桌面，**已经全是新链的了**：socket 一删，后续 `-c seek` 全部
+# 「连不上 /tmp/play.sock」；桌面一拉，新播放器每帧 EACCES。
+# 所以老链必须先问一句「我还是最新的吗」，不是就只收自己人，全局资源一个不碰。
+have_successor() {
+	_me=$(self_starttime)
+	[ -n "$_me" ] || return 1
+	# 判据不能用 comm：脚本是 `sh /opt/player/play.sh` 起的，comm 一律是 "sh"，
+	# 照 comm 找 play.sh 永远找不到（第一版就是这么写废的，守卫等于死代码）。
+	# 改看 argv[1] 是不是本脚本：cmdline 是 NUL 分隔，grep -a 当一整行匹配即可。
+	for _c in $(grep -l -a 'play\.sh' /proc/[0-9]*/cmdline 2>/dev/null); do
+		_p=${_c#/proc/}; _p=${_p%%/*}
+		[ "$_p" = "$$" ] && continue
+		_a1=$(tr '\0' '\n' < "/proc/$_p/cmdline" 2>/dev/null | sed -n 2p)
+		case "$_a1" in *play.sh) ;; *) continue ;; esac
+		_st=$(pid_starttime "$_p")
+		[ -n "$_st" ] && [ "$_st" -gt "$_me" ] 2>/dev/null && return 0
+	done
+	return 1
 }
 
-# ── 清场 ─────────────────────────────────────────────────────
-# 旧实例不杀干净会两个进程抢同一个 DRM master，后起的那条永远不上屏。
 cleanup_old() {
 	# 必须放在子 shell 里：load_state 是 . 号引入，会把调用者的 SRC/SS/DUR
 	# 覆盖成旧 state 的值 —— 那样 seek 重开永远从"上次的起播秒"开始，
@@ -970,13 +1009,22 @@ cleanup_old() {
 	mark "清场：card0 野进程扫完"
 	# 三条并成一条：pkill -f 每跑一次都要自己走一遍全部 /proc/*/cmdline，
 	# 实测 48ms/次，三条就是 145ms。ERE 一次扫完。
-	pkill -9 -f 'ffmpeg .*-f (hevc|h264|s16le)' 2>/dev/null
+	kill_ffmpeg
 	# 音频那条独立 ffmpeg（-vn -f s16le）：它是 setsid 起来的一级孤儿，
 	# 不跟着播放器组走。漏了它，下次起播就有两路 PCM 抢同一个 fifo ——
 	# 听感就是「快进之后声音一顿一顿」（码流按 FIFO 页交错，等于混音）。
 	# 并进上面那条 ERE 一次扫完（见上）。
 	# 上次异常退出会把 fifo 留在原地，ffmpeg 见到就 "File already exists" 收工
-	rm -f "$AFIFO" "$AFIFO".[0-9]*
+	# 只删本链的 + 主人已经死了的。原来 `rm -f $AFIFO.[0-9]*` 会把**更新的
+	# 那条链**刚建好的 fifo 一起删掉 —— 对方 ffmpeg 于是写不进去，aout 空转，
+	# 听感同样是「快进后没声音」。
+	for _f in "$AFIFO" "$AFIFO".[0-9]*; do
+		[ -p "$_f" ] || continue
+		_owner=${_f##*.}
+		[ "$_f" = "$AFIFO" ] || [ "$_owner" = "$$" ] && { rm -f "$_f"; continue; }
+		case "$_owner" in ''|*[!0-9]*) rm -f "$_f" ;; esac
+		[ -d "/proc/$_owner" ] || rm -f "$_f"
+	done
 	# 老链路把声音交给游离的 mpv/mpvctl：不清掉就是两路抢同一个 PCM
 	pkill -9 -x mpv 2>/dev/null
 	mark "清场：ffmpeg/mpv/fifo 清完"
@@ -1432,24 +1480,34 @@ do_play() {
 		# 解出的 dmabuf 不落地，直接 import_tex 零拷贝上屏，GPU 缩到屏上。
 		# 实测 3840x2160@23.976 满帧（25s 582 帧、丢 5 帧）。
 		# 判据是**字节率**不是像素数：NV12 过管道要 VW*VH*1.5*fps 字节/秒，
-		# 实测这条「hwdownload 回 CPU → 管道」的天花板就是 ~87MB/s。1080p
-		# @59.94 要 177MB/s（=2×天花板），于是每 50 帧就落后 0.5s、配速锚点
-		# 反复重设，观感就是"一直卡/追不上"（不是解不动，是搬不动）。
-		# 所以：像素 ≥6M 或 需要带宽 >100MB/s 都走进程内零拷贝 AVDEC。
+		# 实测这条「hwdownload 回 CPU → 管道」的天花板 ~87MB/s。2026-12-14
+		# 在 123（H618/cedrus）上量过：同片 10s 段只拉流 2.35s、硬解+null
+		# 12.52s、硬解+rawvideo 13.30s —— 卡在「搬不回 CPU」，不是解不动。
+		# 于是 1080p@29.97 要 93MB/s 正好越线：出帧 ~24fps < 29.97，RAWIN
+		# 每帧 late>阈值全丢，观感就是「画面冻住、声音正常」（音频走独立
+		# fifo，不受影响）。1080p@59.94 要 177MB/s（=2×天花板）同理。
+		# 所以：像素 ≥6M 或 需要带宽 >80MB/s（天花板留 8% 余量）都走进程内
+		# 零拷贝 AVDEC —— 解出的 dmabuf 不落地，直接 import_tex 上屏。
 		_NBYTES=$(( VW * VH * 3 / 2 ))
 		_NFPS=${FPS%%.*}
 		case "$_NFPS" in ''|*[!0-9]*) _NFPS=30 ;; esac
 		[ "$_NFPS" -lt 1 ] && _NFPS=30
 		_NMB=$(( _NBYTES * _NFPS / 1048576 ))
-		if [ "$((VW * VH))" -ge 6000000 ] || [ "$_NMB" -gt 100 ]; then
+		if [ "$((VW * VH))" -ge 6000000 ] || [ "$_NMB" -gt 80 ]; then
 			AVMODE=1; export AVMODE
-			# preferred 上屏会让 Mesa 去给 4K 目标分 scanout 资源（33MB
-			# 连续 CMA，实测 ENOMEM → eglSwapBuffers BAD_ALLOC，第 2 帧
-			# 就断）。gl 路径只按屏尺寸分 back buffer，跑得通。
-			VOUT_MODE=gl; export VOUT_MODE
+			if [ "$((VW * VH))" -ge 6000000 ]; then
+				# preferred 上屏会让 Mesa 去给 4K 目标分 scanout 资源（33MB
+				# 连续 CMA，实测 ENOMEM → eglSwapBuffers BAD_ALLOC，第 2 帧
+				# 就断）。gl 路径只按屏尺寸分 back buffer，跑得通。
+				VOUT_MODE=gl; export VOUT_MODE
+			fi
+			# 1080p 这档**不强制** gl：留给下面「输出模式跟着片源走」把屏
+			# 切到 1920x1080、plane 走 1:1。实测（123 H618，1080p@29.97，
+			# 85s）0 丢帧、0 次锚点重设、播放器 11% CPU（管道那条是 140%）。
+			# 反过来在 2560x1440 上整屏 GL 只有 15fps，是另一个坑。
 			# OPIPE 必须是 1：它选的这条链（pipe/spawn）才是下面那个
 			# sh -c 里 AVMODE 分支生效的地方；spawn 链没有 stdin。
-			say "4K 源：进程内硬解零拷贝上屏（AVDEC，不走 ffmpeg 管道）"
+			say "高码率源（${VW}x${VH}@${FPS:-?} 需 ${_NMB}MB/s）：进程内硬解零拷贝上屏（AVDEC，不走 ffmpeg 管道）"
 		fi
 	fi
 	export RAWMODE VSCALE
@@ -1673,7 +1731,10 @@ do_play() {
 	mark "清完场（旧实例/card0 野进程）"
 	drm_yield           # 桌面握着 DRM master 时先让它撒手，否则一帧不上屏
 	mark "桌面已让出 master"
-	: > "$LOG"
+	# 排查用：改成追加 + 每链横幅。原来 `: > "$LOG"` 每链截断，连按 seek 时
+	# 老链收尾的日志被新链一上来就抹掉，只剩最后一条链的 20 行 —— 「谁杀的」
+	# 永远查不到。横幅里带 pid/启动时间，能把链和世代对上。
+	printf '\n===== 链 %s 起 %s 世代 %s =====\n' "$$" "$(date +%T.%N | cut -c1-12)" "$(pid_starttime $$)" >> "$LOG"
 	# 每一次起播都是新的一场：上一场残留的排队量（/tmp/play.seek.pend）必须
 	# 清掉。实测残留 240s 被并进来 → 目标 277s 超过片长 → ffmpeg "Output file
 	# is empty" → 快进=直接黑屏停机，看着像"快进不管用"。
@@ -2041,6 +2102,18 @@ do_resume() {
 }
 
 do_stop() {
+	# 已经被 seek 重开的新链取代：socket/state/桌面/戳全归它。
+	# 这里只收自己这一代的进程，全局资源一个不碰 —— 否则就是
+	# 「连按快进 → 老链把新链的 socket 删了 → 后续快进全失效」。
+	if have_successor; then
+		say "do_stop: 链 $$ 已被更新的链接管，只收本链进程"
+		kill_players
+		kill_ffmpeg
+		subkill 2>/dev/null || true
+		rm -f "$AFIFO.$$"
+		unset VPID APID
+		return 0
+	fi
 	# 别把整块挂在 load_state 上：state 会被 seek 重开的 cleanup_old 删掉、
 	# 老版本脚本退出时也删。没 state 就一个进程都不杀却照样打「已停止」，
 	# 用户看到的就是「按返回键不退出、画面接着放」。
@@ -2063,9 +2136,7 @@ do_stop() {
 		PCTL_NODELEGATE=1 PCTL_ECHO=1 PLAY_SOCK="$SOCK" "$BIN" -c quit >/dev/null 2>&1
 	fi
 	kill_players
-	pkill -9 -f 'ffmpeg .*-f s16le' 2>/dev/null
-	pkill -9 -f 'ffmpeg .*-f hevc' 2>/dev/null
-	pkill -9 -f 'ffmpeg .*-f h264' 2>/dev/null
+	kill_ffmpeg
 	rm -f "$AFIFO" "$AFIFO".[0-9]* "$SOCK"
 	rm -f "$STATE"
 	unset VPID APID
@@ -2418,6 +2489,18 @@ if [ "$BACKGROUND" = 1 ]; then
 	if [ -e "$DRM_YIELD_STAMP" ]; then
 		setsid sh -c '
 			while [ -r "/proc/$1/stat" ]; do sleep 1; done
+			# 本链播放器没了，但场上还有别的播放器 = 这是一次 seek 重开
+			# （新链已经把这条链的播放器换成了新 pid）。这时哪怕只做一件
+			# 收尾的事都是灾祸：rm 戳 + 起桌面 → 桌面立刻抢走 DRM master，
+			# 正在起播的新链播放器帧全 EACCES，起来就死。实测连按到第 3 次
+			# 必现「Killed」，而 play.log 里找不到任何 drm_restore/do_stop
+			# 痕迹 —— 因为凶手脚下的这条看门狗是 ppid=1 的独立 sh。
+			for d in /proc/[0-9]*; do
+				[ "${d#/proc/}" = "$1" ] && continue
+				case "$(tr "\0" " " < "$d/cmdline" 2>/dev/null)" in
+				*v4l2hevc*) exit 0 ;;
+				esac
+			done
 			rm -f "$2"
 			systemctl is-active --quiet desktop || systemctl start desktop
 		' _ "$VPID" "$DRM_YIELD_STAMP" </dev/null >/dev/null 2>&1 &
