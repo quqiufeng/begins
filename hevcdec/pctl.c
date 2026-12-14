@@ -238,6 +238,79 @@ int pctl_want_exit(void)
 	return g_want_exit;
 }
 
+/* ---------- 快进/后退档位菜单 ----------
+ * 遥控按左右不再直接 ±10s：先弹四档（2/4/8/10 分钟），上下选、OK 确认、
+ * 12 秒不动自己消失。菜单本体和到期时间都在 osd.c（它管可见性），这里只
+ * 记「这次是快进还是后退」——方向是按键那一刻定的，选档时不能再问。
+ *
+ * 上下键报的动作是 fwdmore/backmore：菜单开着时它们是「选档」，关着时仍是
+ * 老的 ±60s 快跳。这个分支只能在菜单层做，play.sh 看不到菜单状态。
+ */
+static int menu_dir;		/* +1 快进 / -1 后退 / 0 菜单没开 */
+static const int MENU_MIN[] = { 2, 4, 8, 10 };
+static const char *const MENU_TXT[] = { "2 分钟", "4 分钟", "8 分钟", "10 分钟" };
+#define MENU_N ((int)(sizeof MENU_MIN / sizeof MENU_MIN[0]))
+
+static void menu_open(int dir)
+{
+	menu_dir = dir > 0 ? 1 : -1;
+	osd_menu_show(dir > 0 ? "快进" : "后退", MENU_TXT, MENU_N, 0);
+}
+
+/* 确认跳：就地跳优先（spawn 模式不黑屏），做不到才交给 play.sh 整链重开 */
+static void menu_commit(int sel)
+{
+	char act[32];
+	int d = menu_dir;
+
+	if (sel < 0 || sel >= MENU_N) sel = 0;
+	{
+		int secs = MENU_MIN[sel] * 60 * (d < 0 ? -1 : 1);
+
+		osd_menu_close();
+		menu_dir = 0;
+		if (g_seek && g_seek(secs)) {
+			osd_show(2.0, "%s %d 分钟", d < 0 ? "后退" : "快进",
+				 MENU_MIN[sel]);
+			return;
+		}
+		snprintf(act, sizeof act, "%s:%d", d < 0 ? "back" : "fwd",
+			 MENU_MIN[sel] * 60);
+	}
+	run_play_sh(act);
+}
+
+/* 返回 1 = 这个动作被菜单吃掉了，调用方不要再当普通 seek/暂停处理。
+ * 关着菜单时只截「左右」（开菜单），上下/OK 放行给原来的逻辑。 */
+static int menu_key(const char *act)
+{
+	int sel = osd_menu_sel_now();
+
+	if (sel < 0) {			/* 没开，或已经超时消失 */
+		menu_dir = 0;
+		if (!strcmp(act, "fwd"))  { menu_open(+1); return 1; }
+		if (!strcmp(act, "back")) { menu_open(-1); return 1; }
+		return 0;
+	}
+	/* 菜单开着。上下选档：到头就停住，不绕回去（四档循环按起来像失灵） */
+	if (!strcmp(act, "fwdmore")) {
+		if (sel > 0) osd_menu_sel(sel - 1);
+		return 1;
+	}
+	if (!strcmp(act, "backmore")) {
+		if (sel < MENU_N - 1) osd_menu_sel(sel + 1);
+		return 1;
+	}
+	if (!strcmp(act, "toggle")) { menu_commit(sel); return 1; }
+	if (!strcmp(act, "fwd"))  { menu_open(+1); return 1; }
+	if (!strcmp(act, "back")) { menu_open(-1); return 1; }
+	if (!strcmp(act, "menu")) { osd_menu_close(); menu_dir = 0; return 1; }
+	/* 音量/退出之类：关掉菜单让它们照常走，不然按键像是丢了 */
+	osd_menu_close();
+	menu_dir = 0;
+	return 0;
+}
+
 /* ---------- 控制口协议 ---------- */
 
 static void reply(int fd, const char *s)
@@ -286,6 +359,30 @@ static int handle_line(int fd, char *line)
 	b = strtok(NULL, " \t\r\n");
 
 	if (!a) return 0;
+
+	/* 遥控语义动作先给菜单判一次：左右弹档位单、上下在单里选档、OK 确认。
+	 * 菜单关着时 menu_key() 只截左右，剩下的动作照旧往下走。 */
+	if (!nodelegate &&
+	    (!strcmp(a, "toggle") || !strcmp(a, "fwd") || !strcmp(a, "back") ||
+	     !strcmp(a, "fwdmore") || !strcmp(a, "backmore") ||
+	     !strcmp(a, "menu"))) {
+		if (menu_key(a)) {
+			reply(fd, "{\"ok\":1}\n");
+			return 0;
+		}
+		if (!strcmp(a, "fwdmore") || !strcmp(a, "backmore")) {
+			/* 菜单没开：老行为，上下就是 ±60s */
+			int secs = !strcmp(a, "fwdmore") ? 60 : -60;
+
+			if (g_seek && g_seek(secs)) {
+				reply(fd, "{\"ok\":1,\"seek\":\"inplace\"}\n");
+				return 0;
+			}
+			run_play_sh(secs > 0 ? "fwd:60" : "back:60");
+			reply(fd, "{\"ok\":1}\n");
+			return 0;
+		}
+	}
 	if (!strcmp(a, "status")) { cmd_status(fd); return 0; }
 	if (!strcmp(a, "pos")) {
 		char buf[64];
@@ -655,6 +752,11 @@ static void *rc_thread(void *arg)
 				rc_log(act, ev[k].code, ev[k].value);
 				g_last_act = act;
 				g_last_t = time(NULL);
+
+				/* 档位菜单和 socket 入口共用同一份状态机：
+				 * 自己抓 evdev 时（keybd 没跑）也要能弹菜单 */
+				if (menu_key(act))
+					continue;
 
 				if (!strcmp(act, "toggle")) {
 					set_paused(!g_paused);

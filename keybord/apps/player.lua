@@ -49,10 +49,16 @@ local PCTL = {
 	mute = "mute",
 	volup = "vol +10",
 	voldn = "vol -10",
-	fwd = "seek 30",
-	back = "seek -30",
-	fwdmore = "seek 300",
-	backmore = "seek -300",
+	-- 发语义动作而不是 seek 秒数：档位菜单在 pctl.c 里（menu_key），
+	-- 它靠 fwd/back/fwdmore/backmore 这几个名字分辨「开菜单」和「选档」。
+	-- 这里若还发 "seek 30"，菜单永远弹不出来。
+	fwd = "fwd",
+	back = "back",
+	fwdmore = "fwdmore",
+	backmore = "backmore",
+	-- menu 也走 pctl：菜单开着时它用来取消，关着时什么都没发生。
+	-- 以前 fork play.sh，那边是「没有 UI，忽略」——等于白按。
+	menu = "menu",
 }
 
 function M.repeatable(action)  -- home 不连发：一次按到底就够了

@@ -122,7 +122,6 @@ static size_t rbsp_un(unsigned char *dst, size_t cap,
  */
 static int g_mp;
 static unsigned g_cap_planes = 1;	/* CAPTURE 的平面数（G_FMT 回填） */
-static unsigned g_out_planes = 1;	/* OUTPUT  的平面数（S_FMT 回填） */
 #define CAP_T (g_mp ? V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE \
 		    : V4L2_BUF_TYPE_VIDEO_CAPTURE)
 #define OUT_T (g_mp ? V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE \
@@ -391,10 +390,6 @@ static unsigned long long vb_off(const struct vbuf *v, int p)
 {
 	return g_mp ? v->pl[p].m.mem_offset : v->b.m.offset;
 }
-static int vb_fd(const struct vbuf *v, int p)
-{
-	return g_mp ? v->pl[p].m.fd : v->b.m.fd;
-}
 static void vb_set_fd(struct vbuf *v, int p, int f)
 {
 	if (g_mp) v->pl[p].m.fd = f;
@@ -410,15 +405,6 @@ static void vb_set_used(struct vbuf *v, int p, unsigned n)
 	if (g_mp) v->pl[p].bytesused = n;
 	else v->b.bytesused = n;
 }
-static unsigned vb_used(const struct vbuf *v, int p)
-{
-	return g_mp ? v->pl[p].bytesused : (p ? 0 : v->b.bytesused);
-}
-static unsigned vb_data_off(const struct vbuf *v, int p)
-{
-	return g_mp ? v->pl[p].data_offset : 0;
-}
-
 static int fd = -1;
 
 /* ---- 解码协议适配：问驱动，不猜 ------------------------------------
@@ -2166,7 +2152,7 @@ static void *pf_thread(void *arg)
 {
 	(void)arg;
 	for (;;) {
-		size_t room, off, nb;
+		size_t room, off;
 		ssize_t r;
 		struct pollfd sp;
 		int pn;
@@ -4347,7 +4333,6 @@ static void cap_recycle(int idx)
  * 2026-12-08 追加（125，4K H.264 3840x2160 11Mbps，mida-040-4k.mp4）：
  *   HOLDREC=8 **不能**用于 4K：压 8 张后 capbusy 卡在 9/20、画面彻底冻结
  *   （解码 au 一直涨、屏幕帧间 diff=0），比 3 更糟。保持 3。 */
-static int g_hold_rec;
 static int rec_q[8];
 
 /* 自动档：回收延迟要跟着「GL 采样一张 dmabuf 要多久」走，那是像素数的

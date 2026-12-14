@@ -2743,8 +2743,15 @@ static void osd_draw(void)
 	qw = (unsigned)(g.osd_w * k + 0.5);
 	qh = (unsigned)(g.osd_h * k + 0.5);
 	m = (int)(40.0 * k);
-	qx = (unsigned)m;
-	qy = (unsigned)m;
+	if (osd_menu_active()) {
+		/* 菜单是「弹窗」，居中：贴底的提示条位置只适合一行事件提示，
+		 * 四档菜单贴左下角会被过扫描吃掉一半，也不像个可选项。 */
+		qx = (g.vw > qw) ? (g.vw - qw) / 2 : 0;
+		qy = (g.vh > qh) ? (g.vh - qh) / 2 : 0;
+	} else {
+		qx = (unsigned)m;
+		qy = (unsigned)m;
+	}
 	/* qy 是「离屏幕底边多少」：底条贴底，跟字幕同一套换算 */
 	glViewport((int)qx, fb_y((int)g.vh - (int)qy - (int)qh, (int)qh), qw, qh);
 	glUseProgram(g.prog_osd);
