@@ -512,6 +512,14 @@ local function desk_yielded()
 	end
 	if proc.cmdline("play.sh") then return "play.sh 在跑" end
 	if proc.cmdline("music.sh") then return "music.sh 在跑" end
+	-- 上面四条都可能同时落空：play.sh 用 -d 起完整链后就退出（daemonize），
+	-- /tmp/play.state 与新戳由新链在重开瞬间重写，seek 连按时老链还会先删戳。
+	-- 那一刻唯一还在场、并且真握着 DRM 的是播放器进程本身。漏了它，keybd 在
+	-- seek 重开的空窗里会判成"黑屏没人管"，把桌面拉回来抢 master ——
+	-- 新链播放器拿不到 master，帧全 EACCES，起来就死（连按第 3 次必现）。
+	if proc.cmdline("v4l2hevc") then return "播放器在跑" end
+	if proc.cmdline("hevcplay") then return "hevcplay 在跑" end
+	if proc.cmdline("ffmpeg-hw/ffmpeg") then return "播放链 ffmpeg 在跑" end
 	return nil
 end
 
