@@ -32,6 +32,7 @@ static AVPacket *pkt;
 static AVFrame *frame, *sw_frame;
 static int draining;
 static int eof;
+static int bad_pkt;	/* 驱动 request 被内核判废而丢掉的包数 */
 static double start_off;	/* seek 起点（秒），pts 减掉 */
 static double cur_pts, vfps;
 static unsigned vw, vh;
@@ -130,6 +131,44 @@ int avdec_open(const char *path, double ss)
 	return 0;
 }
 
+/* 就地跳：只在新位置重开 avformat + flush 解码器，别的什么都不动。
+ * 以前快进是 play.sh 把整条链（含持 DRM master 的播放器）杀掉重开，
+ * 中间 2~3 s 屏上没人画 —— scanout 上残留的是桌面那一帧，用户看到的
+ * 就是「快进一下，画面先回到桌面再出现」。这条路 DRM/GL 一直活着，
+ * 屏上停在旧帧，新位置第一帧到了直接盖上去。
+ */
+int avdec_seek(double ss)
+{
+	int64_t ts;
+	int r;
+
+	if (!fctx || !cctx)
+		return -1;
+	if (ss < 0)
+		ss = 0;
+	ts = (int64_t)(ss / tb_sec());
+	/* 上一次读到片尾时 draining/eof 还立着：不清掉的话新位置一帧
+	 * 都拿不到，直接当 EOF 退出（=用户一按快进就"播完了"）。 */
+	draining = 0;
+	eof = 0;
+	bad_pkt = 0;	/* 换位置了，旧位置那次驱动失效不再代表现状 */
+	if (pkt)
+		av_packet_unref(pkt);
+	r = avformat_seek_file(fctx, vstream, INT64_MIN, ts, INT64_MAX, 0);
+	if (r < 0) {
+		fprintf(stderr, "AVDEC: 就地 seek %.2fs 失败: %s\n",
+			ss, av_err2str(r));
+		return -1;
+	}
+	/* keep[] 里那两帧不 free：它们正挂着上屏的 dmabuf，free 等于把
+	 * 还在扫的 buffer 还回解码器。留着，下一轮 keep_frame 轮转时自然收。 */
+	avcodec_flush_buffers(cctx);
+	start_off = ss;
+	cur_pts = ss;
+	fprintf(stderr, "AVDEC: 就地 seek=%.2fs（DRM/GL 未动）\n", ss);
+	return 0;
+}
+
 static void keep_frame(AVFrame *f)
 {
 	AVFrame *cp = av_frame_alloc();
@@ -168,8 +207,19 @@ static int take(void)
 		}
 		r = avcodec_send_packet(cctx, pkt);
 		av_packet_unref(pkt);
-		if (r < 0 && r != AVERROR(EAGAIN))
+		if (r == AVERROR(EINVAL)) {
+			/* 前面那条 "[V4L2RequestContext] Failed waiting on
+			 * CAPTURE buffer" 就是前兆：驱动那一 request 被内核
+			 * 判废，解码器开始拒收。这一包确实解不出来，但下一包
+			 * 能接上（接力帧不丢）——真按错误处理退出，就等于播
+			 * 到一半自己停了。只首次报一句，别每包刷屏。
+			 */
+			if (!bad_pkt++)
+				fprintf(stderr, "AVDEC: 丢一包（驱动 request "
+					"失效，已跳过，继续播）\n");
+		} else if (r < 0 && r != AVERROR(EAGAIN)) {
 			fprintf(stderr, "AVDEC: send_packet: %s\n", av_err2str(r));
+		}
 	}
 	if (r == AVERROR_EOF) { eof = 1; return 0; }
 	if (r < 0) {

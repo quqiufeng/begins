@@ -1953,13 +1953,14 @@ fi >>"$LOG" 2>&1'
 	# 声音不再单起进程：播放器内建 aout 直接从 $AFIFO 读 PCM，
 	# 遥控器控制也走它自己的 $SOCK（play.sh 用 `$BIN -c ...` 说话）。
 	APID=""
-	# RAW 链路（RAWMODE=1）：视频解码在脚本这条 ffmpeg 里，播放器没有 SPAWN
-	# 模板、也就不 fork 音频那条（AUDIO_SPAWN 只在 g_spawn_mode 分支里读）。
-	# 结果就是 aout 起来了却没人写 fifo → 全程无声。所以这里脚本自己起。
-	# AVMODE（4K 进程内解）同样走这条 pipe 链：播放器只上屏、不 fork 音频
-	# （没有 SPAWN 环境变量 → g_spawn_mode=0），音频只能由脚本起。漏了它
-	# 就是 aout 空空等 fifo —— 4K 全程无声。
-	if { [ "${RAWMODE:-0}" = 1 ] || [ "${AVMODE:-0}" = 1 ]; } && [ -n "${AUDIO_SPAWN:-}" ]; then
+	# RAW 链路（RAWMODE=1）：视频解码在脚本这条 ffmpeg 里，没有 SPAWN 模板，
+	# 播放器就不 fork 音频那条 → aout 起来了却没人写 fifo，全程无声。
+	# 所以这条路由脚本自己起音频。
+	# AVMODE（4K 进程内解）**不在这里起**：音频改成播放器自己 fork
+	# （v4l2hevc.c spawn_audio_start，AVMODE 也读 AUDIO_SPAWN）。原因是快进
+	# 现在走播放器就地 seek，只有音频在自己手里，才能按新位置重开一条
+	# （spawn_audio_restart）；脚本起的子进程播放器管不到，一跳就音画分家。
+	if [ "${RAWMODE:-0}" = 1 ] && [ "${AVMODE:-0}" != 1 ] && [ -n "${AUDIO_SPAWN:-}" ]; then
 		# URL 里有 `$$`（WebDAV 密码），绝不能让 URL 文本参与 sh -c 的
 		# 二次解析：实测被展开成 PID → 401 Unauthorized。所以把命令拆成
 		# 「-i 之前」「URL」「URL 之后」三段，URL 只经 $ASRC 变量传进去。

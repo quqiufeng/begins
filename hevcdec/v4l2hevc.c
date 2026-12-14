@@ -3778,7 +3778,18 @@ static char   g_atpl[1024];	/* 音频专用模板：独立 ffmpeg，只喂 $AFIF
 static pid_t  g_achild = -1;
 static int    g_spawn_mode;
 static pid_t  g_child = -1;
+/* AVMODE（进程内 avdec 硬解）正在跑：这条路没有 SPAWN 模板，但同样能
+ * 就地跳（avdec_seek），所以 seek 不该被打回 play.sh 去整链重开。 */
+static int    g_av_live;
+/* AVMODE 字幕时间轴偏移（秒）。就地 seek 会改它 —— 原来是一进循环就钉死
+ * 的 static，快进之后字幕还停在片头那几句。 */
+static double g_sub_off = -1.0;
 static double g_seek_to = -1.0;
+/* 当前位置从哪儿读：AVMODE 用 raw_pos_ms()（raw 链自己的时钟），
+ * V4L2 路径用 pl_pos_ms()。相对 seek 和"从当前位置起算"的绝对 seek
+ * 都走这里，否则 AVMODE 下基准是 -1/0，快进会从片头重算。 */
+static long (*g_pos_fn)(void);
+static long cur_pos_ms(void) { return g_pos_fn ? g_pos_fn() : -1L; }
 static double g_ss0;
 /* 片源总长（DUR 环境变量，play.sh 会导出；裸跑没给就是 -1 = 不知道）。
  * 知道长度就能把 seek 钳在片尾之前，不至于跳到 EOF 一帧不出。
@@ -3890,6 +3901,56 @@ static int spawn_argv(const char *tpl, double ss, char *argv[], int max)
 	return n;
 }
 
+/* 起音频子进程（独立 ffmpeg，只往 $AUDIO_FIFO 写 PCM）。
+ * 单独一个函数是为了 AVMODE 就地 seek：视频不用重开，只把这个子进程按
+ * 新位置重起一条，声音才跟得上画面。
+ */
+static int spawn_audio_start(double ss)
+{
+	char *aargv[SPAWN_MAX];
+	pid_t ap;
+	int j;
+
+	if (!g_atpl[0])
+		return -1;
+	if (spawn_argv(g_atpl, ss, aargv, SPAWN_MAX) < 1)
+		return -1;
+	ap = fork();
+	if (ap < 0)
+		return -1;
+	if (ap == 0) {
+		int dn;
+
+		/* 不 setsid：留在播放器的进程组里，
+		 * play.sh 停链时整组 kill 才收得掉，不会漏一个孤儿 ffmpeg。 */
+		dn = open("/dev/null", O_RDWR);
+		if (dn >= 0) {
+			dup2(dn, STDIN_FILENO);
+			dup2(dn, STDOUT_FILENO);
+			if (dn > 2) close(dn);
+		}
+		for (j = 3; j < 256; j++)
+			close(j);
+		execvp(aargv[0], aargv);
+		_exit(127);
+	}
+	g_achild = ap;
+	printf("SPAWN: audio pid=%d -ss %.3f\n", (int)ap, ss);
+	return 0;
+}
+
+/* 就地 seek 只重开音频这一条：先排空 fifo 里的旧片尾巴（管道 + ALSA
+ * 缓冲 <0.7s），再按新位置起一条。视频那边 avdec_seek 已经跳好了。 */
+static void spawn_audio_restart(double ss)
+{
+	if (!g_atpl[0])
+		return;
+	audio_reseek();
+	kill_child(&g_achild, 1);
+	audio_reseek();
+	spawn_audio_start(ss);
+}
+
 /* 起一个供流子进程，返回它的 stdout 管道读端（-1 = 失败） */
 static int spawn_start(double ss)
 {
@@ -3931,32 +3992,8 @@ static int spawn_start(double ss)
 	 * 实测就是"xrun 每秒一次、ring 水位只有十几毫秒"。音频单开一条 ffmpeg
 	 * 后，画面怎么抖都跟声音无关。
 	 */
-	if (g_atpl[0]) {
-		char *aargv[SPAWN_MAX];
-		pid_t ap;
-
-		if (spawn_argv(g_atpl, ss, aargv, SPAWN_MAX) >= 1 &&
-		    (ap = fork()) >= 0) {
-			if (ap == 0) {
-				int dn;
-
-				/* 不 setsid：留在播放器的进程组里，
-				 * play.sh 停链时整组 kill 才收得掉，不会漏一个孤儿 ffmpeg。 */
-				dn = open("/dev/null", O_RDWR);
-				if (dn >= 0) {
-					dup2(dn, STDIN_FILENO);
-					dup2(dn, STDOUT_FILENO);
-					if (dn > 2) close(dn);
-				}
-				for (j = 3; j < 256; j++)
-					close(j);
-				execvp(aargv[0], aargv);
-				_exit(127);
-			}
-			g_achild = ap;
-			printf("SPAWN: audio pid=%d -ss %.3f\n", (int)ap, ss);
-		}
-	}
+	if (g_atpl[0])
+		spawn_audio_start(ss);
 	fflush(stdout);
 	return pf[0];
 }
@@ -4120,9 +4157,11 @@ static double seek_clamp(double t)
 /* 绝对跳（-c "seekto 120"、以及 seek 0 回片头）。返回 1 = 已接管 */
 static int player_seek_abs(double t)
 {
-	if (!g_spawn_mode)
+	/* AVMODE 走 avdec 就地跳：这条路没有 SPAWN 模板，但播放器自己就是
+	 * 解码端，avdec_seek 只换流不换屏，同样不该打回 play.sh 整链重开。 */
+	if (!g_spawn_mode && !g_av_live)
 		return 0;
-	g_seek_base = g_seek_to >= 0 ? g_seek_to : (double)pl_pos_ms() / 1000.0;
+	g_seek_base = g_seek_to >= 0 ? g_seek_to : (double)cur_pos_ms() / 1000.0;
 	g_seek_to = seek_clamp(t);
 	g_seek_last = g_seek_to;
 	g_seek_ts = now_s();
@@ -4156,7 +4195,7 @@ static int player_starve_recover(void)
 	printf("STARVE: %.1fs 无新字节，供流疑似挂死 → 就地重连当前位\n", quiet);
 	fflush(stdout);
 	g_seek_auto = 1;
-	if (!player_seek_abs((double)pl_pos_ms() / 1000.0)) {
+	if (!player_seek_abs((double)cur_pos_ms() / 1000.0)) {
 		g_seek_auto = 0;
 		return 0;
 	}
@@ -4168,13 +4207,13 @@ static int player_seek(int rel)
 {
 	double base, t;
 
-	if (!g_spawn_mode)
+	if (!g_spawn_mode && !g_av_live)
 		return 0;
 	/* 上一次 seek 还没落定时 pl_pos_ms() 还在旧位置：连按 ▶▶ 会从旧位置
 	 * 起算（3400 → -600 → +1200 跳到 4688 而不是 4086）。有未完成的
 	 * seek 就以它为目标基准。
 	 */
-	base = g_seek_to >= 0 ? g_seek_to : (double)pl_pos_ms() / 1000.0;
+	base = g_seek_to >= 0 ? g_seek_to : (double)cur_pos_ms() / 1000.0;
 	t = base + rel;
 	g_seek_base = base;
 	g_seek_to = seek_clamp(t);
@@ -5230,7 +5269,13 @@ static void raw_sig(int s)
 
 static long raw_pos_ms(void)
 {
-	return g_raw_fps > 0 ? (long)(g_raw_frames * 1000.0 / g_raw_fps) : -1;
+	/* 段内帧数要加回段起点：就地 seek 后 g_raw_frames 归零，不加这一项
+	 * 位置就从 0 重新数（连按两次"快进 2 分钟"都落在同一处，因为第二次
+	 * 的基准被读成 0）。
+	 */
+	if (g_raw_fps <= 0)
+		return -1;
+	return (long)(g_seg_ss * 1000.0) + (long)(g_raw_frames * 1000.0 / g_raw_fps);
 }
 
 static int raw_au(void)
@@ -5274,8 +5319,30 @@ static void raw_copy_plane(unsigned char *dst, const unsigned char *src,
 		memcpy(dst + (size_t)i * pitch, src + (size_t)i * w, w);
 }
 
+/* AVMODE 的 seek 打断信号：只要让阻塞的 read/poll 返回 EINTR 就够，
+ * 目标位置另走 g_seek_to。**必须自己装**——不装的话 SIGUSR1 走默认处置
+ * 直接杀进程（实测按一下快进，整个播放器没了）。
+ */
+static void raw_usr1(int sig) { (void)sig; }
+
 static int run_raw_sink(unsigned w, unsigned h, double fps)
 {
+	{	/* 装在最前面：控制口一起来就可能有 seek 进来 */
+		struct sigaction sa1;
+
+		memset(&sa1, 0, sizeof(sa1));
+		sa1.sa_handler = raw_usr1;
+		sigemptyset(&sa1.sa_mask);
+		sa1.sa_flags = 0;	/* 关 SA_RESTART，否则 poll 被续上 */
+		sigaction(SIGUSR1, &sa1, NULL);
+	}
+	/* RAWIN 这条分支在主流程给 g_ss0/g_dur_total 赋值之前就返回了，所以
+	 * 这里自己取一遍：不起播位置轴就是 0（快进从第 4 秒算起、片尾不钳）。
+	 */
+	g_ss0 = getenv("SS") ? atof(getenv("SS")) : 0.0;
+	if (getenv("DUR") && atof(getenv("DUR")) > 0)
+		g_dur_total = atof(getenv("DUR"));
+	g_seg_ss = g_ss0;
 	/* AVDEC=<片子>：进程内 stateless 硬解（avdec.c → libavcodec v4l2request
 	 * → cedrus）。解码器直接吐 dma-buf，这里把它当纹理交给 glout，GPU 负责
 	 * 缩放到屏 —— 中间**一次 memcpy 都没有**。
@@ -5311,6 +5378,9 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 
 		if (avdec_open(avsrc, ss) < 0)
 			return 1;
+		/* 从这里开始播放器就是解码端：seek 由本进程就地做（avdec_seek），
+		 * 不再让 play.sh 把整条链杀掉重来。 */
+		g_av_live = 1;
 		if (avdec_width()) w = avdec_width();
 		if (avdec_height()) h = avdec_height();
 		if (avdec_fps() > 0) fps = avdec_fps();
@@ -5445,8 +5515,21 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 		printf("RAWIN: stride %u → %u（64 对齐，GPU 直读）\n", w, yp);
 	}
 	audio_boot();		/* 音频照旧：ffmpeg 写 $AUDIO_FIFO，aout 读 */
+	/* AVMODE：音频子进程由播放器自己起（play.sh 已经不管这条路），
+	 * 这样就地 seek 时能把它按新位置重开一条，声音不会留在旧位置。 */
+	if (use_av && !g_spawn_mode)
+		spawn_audio_start(getenv("SS") ? atof(getenv("SS")) : 0.0);
 	pctl_start();
 	pctl_set_sources(raw_pos_ms, raw_au);
+	g_pos_fn = raw_pos_ms;		/* 相对 seek 的起算点看 raw 链的时钟 */
+	/* 控制口的 seek 也得接上：不接的话 pctl 只能把 seekto 转回
+	 * play.sh，play.sh 再整链重开 → 一快进就露桌面（AVMODE 唯一要
+	 * 避开的正是这个）。只有进程内解码才有就地跳的能力。
+	 */
+	if (use_av) {
+		pctl_set_seek(player_seek);
+		pctl_set_seek_abs(player_seek_abs);
+	}
 
 	/* 起播锚点：视频时间轴 t0 必须对齐音频"真正出声"的那一刻。
 	 * USB 声卡（LC2100/DUNU）的 start_threshold 要垫满（buf-period）才
@@ -5483,6 +5566,46 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 	for (;;) {
 		double due, now;
 
+		/* 就地 seek（AVMODE）。以前 seek 一律打回 play.sh 整链重开：老进程
+		 * 放掉 DRM master、新进程还没接管的那 2~3 s 里，屏上扫的就是最后
+		 * 一次画上去的桌面残留帧 —— 用户看到的就是「一快进就回到桌面」。
+		 * 这里只换码流位置：DRM/GL 一直活着，屏上停在旧帧，新位置第一帧
+		 * 到了直接盖上去，中间不露桌面。
+		 */
+		if (use_av && g_seek_to >= 0) {
+			double ss = g_seek_to;
+
+			g_seek_to = -1;
+			g_seek_base = -1.0;
+			g_seek_last = ss;
+			g_seek_pending = 0;
+			if (avdec_seek(ss) < 0) {
+				printf("RAWIN: 就地 seek %.1fs 失败，位置不动\n", ss);
+				fflush(stdout);
+			} else {
+				/* 声音跟着换位置：fd 打开时那份 -ss 已经用掉了，
+				 * 不重开的话画面跳到新位置、音频还在旧位置往下念。 */
+				spawn_audio_restart(ss);
+				g_sub_off = ss;		/* 字幕时间轴换到新起点 */
+				g_seg_ss = ss;		/* 位置轴：段起点换成新位置 */
+				n = 0;
+				g_raw_frames = 0;
+				dropped = 0;
+				sync_ms0 = -1;		/* 声卡零点重取 */
+				t0 = now_s();
+				if (g_seek_auto) {
+					g_seek_auto = 0;
+				} else if (g_seek_clamped) {
+					osd_show(2.0, "已到片尾 %ld:%02ld",
+						 (long)ss / 60, (long)ss % 60);
+				} else {
+					osd_show(2.0, "跳到 %ld:%02ld",
+						 (long)ss / 60, (long)ss % 60);
+				}
+				fflush(stdout);
+				continue;
+			}
+		}
 		/* 暂停：遥控 OK / `-c pause` 都落在这里。
 		 * 以前这条 RAW 循环根本没有暂停分支 —— aout 被 pctl 停了，可
 		 * read + glout_frame 照旧跑，画面继续走、pos 继续涨，遥控器按
@@ -5577,16 +5700,14 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 			/* 字幕跟画面同一个 pts。play.sh 抽出来的 .ass 是整片时间轴，
 			 * 而 seek 后帧号从 0 重新数 —— 所以要把 -ss 的起点加回来，
 			 * 否则快进之后字幕永远停在开头那几句。 */
-			static double ssub_off = -1.0;
-
-			if (ssub_off < 0.0) {
+			if (g_sub_off < 0.0) {
 				const char *e = getenv("SS");
 
-				ssub_off = (e && *e) ? atof(e) : 0.0;
+				g_sub_off = (e && *e) ? atof(e) : 0.0;
 			}
 			/* AVDEC 路：解码器给的 pts 已经是"相对 seek 起点"的秒数，
 			 * 比帧号/fps 准（片源可变帧率也不漂）。 */
-			sub_update(use_av ? avdec_pts() : ssub_off + n / g_raw_fps);
+			sub_update(use_av ? avdec_pts() : g_sub_off + n / g_raw_fps);
 		}
 		if (vo) {
 			/* 帧时间轴就是 t0+n/fps，直接当 pts 交给 plane 的
@@ -5724,6 +5845,19 @@ int player_engine_main(int argc, char **argv)
 		return r == 0 ? 0 : 1;
 	}
 
+	/* 音频模板必须在这里就读：RAWIN 那条分支下面直接 return，
+	 * 走不到后面 V4L2 路径的 AUDIO_SPAWN 解析（AVMODE 没 g_atpl 就
+	 * 静默不起音频，现场症状是「有画无声」）。
+	 */
+	{
+		const char *ap0 = getenv("AUDIO_SPAWN");
+
+		if (ap0 && *ap0) {
+			snprintf(g_atpl, sizeof g_atpl, "%s", ap0);
+			PL_ATEXIT(spawn_kill);
+		}
+	}
+
 	/* RAWIN=WxH + RAWFPS：ffmpeg 硬解出 NV12 从 stdin 灌进来，只上屏。
 	 * 放在 -c/-K/-M 之后：控制口和模式查询仍旧先走。
 	 */
@@ -5768,24 +5902,29 @@ int player_engine_main(int argc, char **argv)
 	 * 这里只管把码流接上。 */
 	{
 		const char *sp = getenv("SPAWN");
+		const char *ap = getenv("AUDIO_SPAWN");
 
+		/* 音频模板与视频模板分开读。AVMODE（4K 进程内解）没有 SPAWN
+		 * —— 视频由 avdec 自己开，但音频照样得 fork 一条：play.sh 现在
+		 * 只在 RAWMODE（脚本 ffmpeg 解码）时起音频，AVMODE 归播放器管，
+		 * 这样就地 seek 才能把声音一起按新位置重开。
+		 */
+		if (ap && *ap)
+			snprintf(g_atpl, sizeof g_atpl, "%s", ap);
+		if (ap && *ap)
+			PL_ATEXIT(spawn_kill);
+		/* SS/DUR 两个模板参数与走哪条解码路无关：seek 钳片尾要用 DUR */
+		g_ss0 = getenv("SS") ? atof(getenv("SS")) : 0.0;
+		if (getenv("DUR"))
+			g_dur_total = atof(getenv("DUR"));
+		if (g_dur_total > 0) {
+			printf("SEEK: 片长 %.1fs，seek 会钳在片尾前\n",
+			       g_dur_total);
+		}
 		if (sp && *sp) {
-			const char *ap = getenv("AUDIO_SPAWN");
-
 			snprintf(g_spawn_tpl, sizeof g_spawn_tpl, "%s", sp);
-			if (ap && *ap)
-				snprintf(g_atpl, sizeof g_atpl, "%s", ap);
 			g_spawn_mode = 1;
-			g_ss0 = getenv("SS") ? atof(getenv("SS")) : 0.0;
-			/* play.sh 会导出 DUR（片源总长）；裸跑没有就是未知，
-			 * 那就只靠"越界被弹回"来探片尾。
-			 */
-			if (getenv("DUR"))
-				g_dur_total = atof(getenv("DUR"));
-			if (g_dur_total > 0) {
-				printf("SEEK: 片长 %.1fs，seek 会钳在片尾前\n",
-				       g_dur_total);
-			} else {
+			if (g_dur_total <= 0) {
 				/* 没有 DUR：后台 ffprobe 量一次，量到了
 				 * 后面所有 seek 都能钳住。
 				 */
@@ -5795,7 +5934,8 @@ int player_engine_main(int argc, char **argv)
 						   NULL) == 0)
 					pthread_detach(th);
 			}
-			PL_ATEXIT(spawn_kill);
+			if (!(ap && *ap))
+				PL_ATEXIT(spawn_kill);
 		}
 	}
 	if (g_spawn_mode) {
@@ -5997,6 +6137,7 @@ int player_engine_main(int argc, char **argv)
 		 * + evdev 遥控。盒上不再有 mpvctl / rcinputd 两个常驻件。
 		 */
 		pctl_set_sources(pl_pos_ms, pl_au);
+		g_pos_fn = pl_pos_ms;
 		pctl_set_seek(player_seek);
 		pctl_set_seek_abs(player_seek_abs);
 		pctl_start();
@@ -6971,7 +7112,7 @@ no_stall:;
 
 			g_child = -1;	/* 已收割：atexit 的 spawn_kill 别再打一遍 */
 			if (code != 0) {
-				double at = (double)pl_pos_ms() / 1000.0;
+				double at = (double)cur_pos_ms() / 1000.0;
 				const char *pf = getenv("POSFILE");
 
 				printf("UPSTREAM: ffmpeg 退出码 %d，停在 %.1fs —— 不是片尾\n",
