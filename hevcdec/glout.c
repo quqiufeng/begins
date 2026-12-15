@@ -97,7 +97,7 @@ static struct hdrcolor tp_hc(void)
 /* 着色器要的是 0..1 的 code，bt709_encode 在 glout 里一直无 16/219 偏移 */
 #define bt709_encode hc_bt709_oetf
 
-#define PDEG 7
+#define PDEG 11
 #define MAXD 16
 static float poly_c[MAXD + 1], poly_g[MAXD + 1];
 static int poly_deg = PDEG;
@@ -379,7 +379,7 @@ static void gm_upload(GLuint prog)
 	glUniformMatrix3fv(glGetUniformLocation(prog, "uGm"), 1, GL_FALSE, c);
 }
 
-static const char *FSV[12] = {NULL};
+static const char *FSV[17] = {NULL};
 static void build_fsv(void)
 {
 	FSV[0] = FS;			/* 全功能 */
@@ -491,6 +491,92 @@ static void build_fsv(void)
 		" oCol = vec4(clamp(o,0.0,1.0),1.0); }\n";
 
 	FSV[11] = FS_SIN;		/* 旧的两次 sin 抖动，留着 A/B */
+	/* GLFS=16：14 + 噪声贴图抖动（防止 8bit 渐变出现色带） */
+	FSV[16] = "#version 300 es\nprecision highp float;\n"
+		"uniform sampler2D uY, uC, uNoise;\n"
+		"in vec2 vUV;\nout vec4 oCol;\n"
+		"void main(){"
+		" float y = texture(uY,vUV).r*255.0;"
+		" vec2 c = texture(uC,vUV).rg*255.0;"
+		" float Y1=(y-16.0)/219.0;"
+		" float cb=(c.x-128.0)/224.0, cr=(c.y-128.0)/224.0;"
+		" vec3 o = vec3(Y1+1.4746*cr,"
+		" Y1-0.1646*cb-0.5714*cr, Y1+1.8814*cb);"
+		" o += (texture(uNoise, gl_FragCoord.xy*0.0078125).r-0.5)/255.0;"
+		" oCol = vec4(clamp(o, 0.0, 1.0), 1.0); }\n";
+
+	/* GLFS=14：SDR 透传专用。tm off 时 LUT 恒等（lut[v]=v, gain=1024），
+	 * 709 源 uGm 也是单位阵，所以 Y1=(y8-16)/219、gain=1 直接算，不要
+	 * uLut 也不要多项式、不要噪声贴图。 */
+	FSV[14] = "#version 300 es\nprecision highp float;\n"
+		"uniform sampler2D uY, uC;\n"
+		"in vec2 vUV;\nout vec4 oCol;\n"
+		"void main(){"
+		" float y = texture(uY,vUV).r*255.0;"
+		" vec2 c = texture(uC,vUV).rg*255.0;"
+		" float Y1=(y-16.0)/219.0;"
+		" float cb=(c.x-128.0)/224.0, cr=(c.y-128.0)/224.0;"
+		" oCol = vec4(clamp(vec3(Y1+1.4746*cr,"
+		" Y1-0.1646*cb-0.5714*cr, Y1+1.8814*cb), 0.0, 1.0), 1.0); }\n";
+	/* GLFS=15：同 14 但保留 uGm 矩阵（看矩阵乘多少钱） */
+	FSV[15] = "#version 300 es\nprecision highp float;\n"
+		"uniform sampler2D uY, uC;\nuniform mat3 uGm;\n"
+		"in vec2 vUV;\nout vec4 oCol;\n"
+		"void main(){"
+		" float y = texture(uY,vUV).r*255.0;"
+		" vec2 c = texture(uC,vUV).rg*255.0;"
+		" float Y1=(y-16.0)/219.0;"
+		" float cb=(c.x-128.0)/224.0, cr=(c.y-128.0)/224.0;"
+		" oCol = vec4(clamp(uGm*vec3(Y1+1.4746*cr,"
+		" Y1-0.1646*cb-0.5714*cr, Y1+1.8814*cb), 0.0, 1.0), 1.0); }\n";
+
+	/* GLFS=12：默认 FS 的同类，只把 LUT 采样换成 texelFetch（RGBA32F 的
+	 * LINEAR 过滤在 Mali 上是软件模拟，一次采样 18ms/1080p），抖动仍走
+	 * uNoise 贴图，不含 sin。 */
+	FSV[12] = "#version 300 es\nprecision highp float;\n"
+		"uniform sampler2D uY, uC, uLut, uNoise;\nuniform float uSat;\nuniform mat3 uGm;\n"
+		"in vec2 vUV;\nout vec4 oCol;\n"
+		"void main(){"
+		" float y8 = texture(uY,vUV).r*255.0;"
+		" vec2 c8 = texture(uC,vUV).rg*255.0;"
+		" vec4 l = texelFetch(uLut, ivec2(int(y8+0.5),0), 0);"
+		" float yo = l.r*255.0, gain = l.g;"
+		" float Y1=(yo-16.0)/219.0;"
+		" float cb=(c8.x-128.0)/224.0*gain, cr=(c8.y-128.0)/224.0*gain;"
+		" vec3 rgb = vec3(Y1+1.4746*cr, Y1-0.1646*cb-0.5714*cr, Y1+1.8814*cb);"
+		" vec3 o = clamp(uGm*rgb, 0.0, 1.0);"
+		" float lum = dot(o, vec3(0.2126,0.7152,0.0722));"
+		" o = mix(vec3(lum), o, uSat);"
+		" o += (texture(uNoise, gl_FragCoord.xy*0.0078125).r-0.5)/255.0;"
+		" oCol = vec4(clamp(o,0.0,1.0),1.0); }\n";
+
+	/* GLFS=13：完全不要 uLut。code 用 11 次多项式 uPc 展开，gain 用
+	 * min(3.9, Y1/max(n,0.004)) 现算（等价 CODE 增益模式，避免给 gain
+	 * 单独拟合的那 0.77 误差），抖动查 uNoise。 */
+	FSV[13] = "#version 300 es\nprecision highp float;\n"
+		"uniform sampler2D uY, uC, uNoise;\n"
+		"uniform float uPc[12], uSat;\nuniform mat3 uGm;\n"
+		"in vec2 vUV;\nout vec4 oCol;\n"
+		"void main(){"
+		" float n = clamp((texture(uY,vUV).r*255.0-16.0)/219.0, 0.0, 1.0);"
+		" vec2 c8 = texture(uC,vUV).rg*255.0;"
+		" float code = uPc[11];"
+		" code = code*n + uPc[10]; code = code*n + uPc[9];"
+		" code = code*n + uPc[8]; code = code*n + uPc[7];"
+		" code = code*n + uPc[6]; code = code*n + uPc[5];"
+		" code = code*n + uPc[4]; code = code*n + uPc[3];"
+		" code = code*n + uPc[2]; code = code*n + uPc[1];"
+		" code = code*n + uPc[0];"
+		" float Y1 = (code*255.0-16.0)/219.0;"
+		" float gain = min(3.9, Y1/max(n, 0.004));"
+		" float cb=(c8.x-128.0)/224.0*gain, cr=(c8.y-128.0)/224.0*gain;"
+		" vec3 rgb = vec3(Y1+1.4746*cr, Y1-0.1646*cb-0.5714*cr, Y1+1.8814*cb);"
+		" vec3 o = clamp(uGm*rgb, 0.0, 1.0);"
+		" float lum = dot(o, vec3(0.2126,0.7152,0.0722));"
+		" o = mix(vec3(lum), o, uSat);"
+		" o += (texture(uNoise, gl_FragCoord.xy*0.0078125).r-0.5)/255.0;"
+		" oCol = vec4(clamp(o,0.0,1.0),1.0); }\n";
+
 
 	FSV[10] = "#version 300 es\nprecision highp float;\n"
 		"uniform sampler2D uY, uC;\n"
@@ -598,7 +684,8 @@ static struct {
 	EGLContext ctx;
 	EGLSurface surf;
 	EGLConfig cfg;
-	GLuint prog, tex_y, tex_c, tex_lut, tex_noise, vao, vbo;
+	GLuint prog, prog_lean, tex_y, tex_c, tex_lut, tex_noise, vao, vbo;
+	int glfs_set;		/* GLFS 显式指定时不做 SDR 透传自动切换（留作 A/B） */
 	unsigned sw, sh;		/* 源尺寸 */
 	double par;		/* 像素宽高比 SAR（默认 1.0）；显示宽高比 =
 				 * sw*par/sh，老片源的 720x576/16:15 就靠它 */
@@ -1996,9 +2083,14 @@ static int glout_gl_init(void)
 		const char *v = getenv("GLFS");
 		int k = v ? atoi(v) : 0;
 
-		if (k < 0 || k > 11) k = 0;
+		if (k < 0 || k > 16) k = 0;
 		g.prog = mk_prog(VS, FSV[k]);
+		g.glfs_set = v != NULL;
 		if (k) printf("GLOUT: FS 变体 %d\n", k);
+		/* SDR 透传快路径：tm off 时 LUT 恒等、uGm 单位阵、sat=1，
+		 * FSV[14] 逐像素等价，省掉 uLut 采样（RGBA32F 线性过滤在
+		 * Mali-G31 上软件模拟，一帧要 18ms，1080p60 只能丢帧）。 */
+		g.prog_lean = mk_prog(VS, FSV[14]);
 	}
 	glGenVertexArrays(1, &g.vao);
 	glBindVertexArray(g.vao);
@@ -2877,6 +2969,13 @@ int glout_repaint(void)
 	return rc;
 }
 
+
+/* SDR 透传（tp.on==0）走 FS 变体 14 的极简程序；GLFS 显式给了就按它来。 */
+static GLuint cur_prog(void)
+{
+	return (tp.on || g.glfs_set || !g.prog_lean) ? g.prog : g.prog_lean;
+}
+
 static int twopass_frame(unsigned w, unsigned h)
 {
 	unsigned dW, dH, pw, ph;
@@ -2956,8 +3055,10 @@ static int twopass_frame(unsigned w, unsigned h)
 				       GL_TEXTURE_2D, g.tex_rgb, 0);
 		glViewport(0, 0, pw, ph);
 	}
-	glUseProgram(g.prog);
-	flip_apply(g.prog);
+	GLuint pr = cur_prog();
+
+	glUseProgram(pr);
+	flip_apply(pr);
 	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, g.tex_y);
 	glActiveTexture(GL_TEXTURE1);
@@ -2967,15 +3068,15 @@ static int twopass_frame(unsigned w, unsigned h)
 	glActiveTexture(GL_TEXTURE3);
 	glBindTexture(GL_TEXTURE_2D, g.tex_noise);
 	glActiveTexture(GL_TEXTURE0);
-	glUniform1i(glGetUniformLocation(g.prog, "uY"), 0);
-	glUniform1i(glGetUniformLocation(g.prog, "uC"), 1);
-	glUniform1i(glGetUniformLocation(g.prog, "uLut"), 2);
-	glUniform1i(glGetUniformLocation(g.prog, "uNoise"), 3);
+	glUniform1i(glGetUniformLocation(pr, "uY"), 0);
+	glUniform1i(glGetUniformLocation(pr, "uC"), 1);
+	glUniform1i(glGetUniformLocation(pr, "uLut"), 2);
+	glUniform1i(glGetUniformLocation(pr, "uNoise"), 3);
 	/* sat 已在 LUT 的色度增益里，片元里那次 mix 保持恒等，避免算两遍。 */
-	glUniform1f(glGetUniformLocation(g.prog, "uSat"), 1.0f);
-	gm_upload(g.prog);
-	glUniform1fv(glGetUniformLocation(g.prog, "uPc"), 12, poly_c);
-	glUniform1fv(glGetUniformLocation(g.prog, "uPg"), 12, poly_g);
+	glUniform1f(glGetUniformLocation(pr, "uSat"), 1.0f);
+	gm_upload(pr);
+	glUniform1fv(glGetUniformLocation(pr, "uPc"), 12, poly_c);
+	glUniform1fv(glGetUniformLocation(pr, "uPg"), 12, poly_g);
 	glBindVertexArray(g.vao);
 	tB = now_s();
 	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
@@ -3197,8 +3298,10 @@ static int glout_frame_impl(int fd_y, unsigned off_y, int fd_c,
 	glClearColor(0, 0, 0, 1);
 	glClear(GL_COLOR_BUFFER_BIT);
 	glViewport(dx, g.vh - dy - dH, dW, dH);
-	glUseProgram(g.prog);
-	flip_apply(g.prog);
+	GLuint pr = cur_prog();
+
+	glUseProgram(pr);
+	flip_apply(pr);
 	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, g.tex_y);
 	glActiveTexture(GL_TEXTURE1);
@@ -3208,15 +3311,15 @@ static int glout_frame_impl(int fd_y, unsigned off_y, int fd_c,
 	glActiveTexture(GL_TEXTURE3);
 	glBindTexture(GL_TEXTURE_2D, g.tex_noise);
 	glActiveTexture(GL_TEXTURE0);
-	glUniform1i(glGetUniformLocation(g.prog, "uY"), 0);
-	glUniform1i(glGetUniformLocation(g.prog, "uC"), 1);
-	glUniform1i(glGetUniformLocation(g.prog, "uLut"), 2);
-	glUniform1i(glGetUniformLocation(g.prog, "uNoise"), 3);
+	glUniform1i(glGetUniformLocation(pr, "uY"), 0);
+	glUniform1i(glGetUniformLocation(pr, "uC"), 1);
+	glUniform1i(glGetUniformLocation(pr, "uLut"), 2);
+	glUniform1i(glGetUniformLocation(pr, "uNoise"), 3);
 	/* sat 已在 LUT 的色度增益里，片元里那次 mix 保持恒等，避免算两遍。 */
-	glUniform1f(glGetUniformLocation(g.prog, "uSat"), 1.0f);
-	gm_upload(g.prog);
-	glUniform1fv(glGetUniformLocation(g.prog, "uPc"), 12, poly_c);
-	glUniform1fv(glGetUniformLocation(g.prog, "uPg"), 12, poly_g);
+	glUniform1f(glGetUniformLocation(pr, "uSat"), 1.0f);
+	gm_upload(pr);
+	glUniform1fv(glGetUniformLocation(pr, "uPc"), 12, poly_c);
+	glUniform1fv(glGetUniformLocation(pr, "uPg"), 12, poly_g);
 	glBindVertexArray(g.vao);
 	{
 		double t0 = now_s(), t1, t2;
@@ -3314,6 +3417,7 @@ swap:
 			present_fail("dma_heap 环");
 		g.s_flip += now_s() - tf;
 		g.sbi = (g.sbi + 1) % g.nsb;
+		glsplit_note(tg0, tg1, tg2);	/* 非流水 atomic 也要拆账 */
 		return 0;
 	}
 	{

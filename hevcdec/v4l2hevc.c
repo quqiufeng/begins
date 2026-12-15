@@ -5724,6 +5724,12 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 			break;
 		}
 		t_rend += now_s() - t_b;
+		if (n % 200 == 0) {
+			printf("RAWIN: 耗时 取帧=%.1fms 上屏=%.1fms 丢=%ld n=%lu\n",
+			       t_read * 1000.0 / n, t_rend * 1000.0 / n,
+			       dropped, n);
+			fflush(stdout);
+		}
 		if (n == 1) {
 			audio_gate(0);	/* 首帧上屏才开闸，声音不抢在画面之前 */
 			/* 配速锚点必须钉在**首帧上屏这一刻**，不能钉在读第一个包
