@@ -638,7 +638,16 @@ note_start_dir() {
 		;;
 	/*)
 		_d=${_p%/*}
-		printf '%s\n' "${_d:-/}" > /run/desktop-start 2>/dev/null || return 0
+		_d=${_d:-/}
+		# NAS 远端路径（/sata11-... 这种）在盒子上没有本地目录：桌面拿它当本地
+		# 目录会 opendir failed（屏上报「无法读取目录」）。按 NAS 根前缀认回来，
+		# 写成 desktop 的虚拟路径 dav:/<远端>。
+		if [ ! -d "$_d" ] && nas_setup 2>/dev/null; then
+			case "$_d" in
+			"${NAS_ROOT}"|"${NAS_ROOT}"/*) _d="dav:$_d" ;;
+			esac
+		fi
+		printf '%s\n' "$_d" > /run/desktop-start 2>/dev/null || return 0
 		;;
 	*)
 		return 0
@@ -1493,7 +1502,16 @@ do_play() {
 		case "$_NFPS" in ''|*[!0-9]*) _NFPS=30 ;; esac
 		[ "$_NFPS" -lt 1 ] && _NFPS=30
 		_NMB=$(( _NBYTES * _NFPS / 1048576 ))
-		if [ "$((VW * VH))" -ge 6000000 ] || [ "$_NMB" -gt 80 ]; then
+		# 2026-12-15：**一律 AVMODE**（以前只在 ≥6M px 或 >80MB/s 才切），
+		# 因为管道那条路（ffmpeg 解码 → NV12 → 播放器 stdin）没有就地
+		# seek：快进只能 play.sh 整链重开，DRM 放手、桌面闪一下、屏还
+		# 可能被重协商回 2560x1440 —— 用户看到的就是「mp4 快进屏幕都换
+		# 了，跟 mkv 逻辑不一样」。其实不是容器（mp4/mkv）的差别，是
+		# 720p mp4 落在管道、4K mkv 落进 AVMODE 的差别。小源走 AVDEC
+		# 只会更省（解出的 dmabuf 零拷贝，不经 CPU 拷贝/管道）。
+		# 唯一例外：奇数宽高要 ffmpeg -vf scale 砍成偶数（VSCALE），
+		# AVDEC 那条不解这个 filter，仍旧留在管道。
+		if [ -z "${VSCALE:-}" ]; then
 			AVMODE=1; export AVMODE
 			if [ "$((VW * VH))" -ge 6000000 ]; then
 				# preferred 上屏会让 Mesa 去给 4K 目标分 scanout 资源（33MB
@@ -1507,7 +1525,7 @@ do_play() {
 			# 反过来在 2560x1440 上整屏 GL 只有 15fps，是另一个坑。
 			# OPIPE 必须是 1：它选的这条链（pipe/spawn）才是下面那个
 			# sh -c 里 AVMODE 分支生效的地方；spawn 链没有 stdin。
-			say "高码率源（${VW}x${VH}@${FPS:-?} 需 ${_NMB}MB/s）：进程内硬解零拷贝上屏（AVDEC，不走 ffmpeg 管道）"
+			say "片源（${VW}x${VH}@${FPS:-?} 需 ${_NMB}MB/s）：进程内硬解零拷贝上屏（AVDEC，快进就地 seek）"
 		fi
 	fi
 	export RAWMODE VSCALE

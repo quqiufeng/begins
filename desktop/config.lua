@@ -153,6 +153,18 @@ M.more_label = env("DESKTOP_MORE_LABEL", "更多")
 M.home_cols = tonumber(env("DESKTOP_HOME_COLS", "") or "") or 9
 
 M.start_dir = env("DESKTOP_START", M.home_dir)
+-- 兜底：DESKTOP_START 可能被写成 NAS 远端裸路径（/sata11-...，play.sh 老写法
+-- 或手写 env）。盒上没这个本地目录，直接 scan 会 opendir failed，屏上报
+-- 「无法读取目录」。按 nas.base 前缀认回 desktop 的虚拟路径 dav:/<远端>。
+do
+	local s = M.start_dir
+	if s:sub(1, 1) == "/" and s ~= M.home and not exists(s) then
+		local base = (M.nas.base or ""):gsub("/+$", "")
+		if M.nas.enabled and base ~= "" and (s == base or s:sub(1, #base + 1) == base .. "/") then
+			M.start_dir = "dav:" .. s
+		end
+	end
+end
 
 -- 侧栏/根：NAS 永远排第一，本地只留 home 和真正的外接点
 M.roots = {}
