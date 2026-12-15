@@ -279,9 +279,10 @@ static const char *VS =
 	"#version 300 es\n"
 	"layout(location=0) in vec2 aPos;\n"
 	"uniform float uFlip;\n"
+	"uniform float uTexU;\n"
 	"out vec2 vUV;\n"
 	"void main(){\n"
-	"  vUV = vec2(aPos.x*0.5+0.5, 0.5-aPos.y*0.5);\n"
+	"  vUV = vec2((aPos.x*0.5+0.5)*uTexU, 0.5-aPos.y*0.5);\n"
 	"  gl_Position = vec4(aPos.x, aPos.y*uFlip, 0.0, 1.0);\n"
 	"}\n";
 
@@ -685,6 +686,7 @@ static struct {
 	EGLSurface surf;
 	EGLConfig cfg;
 	GLuint prog, prog_lean, tex_y, tex_c, tex_lut, tex_noise, vao, vbo;
+	float tex_u;		/* CPU 纹理横向按 128 补齐后的采样缩放 w/padw */
 	int glfs_set;		/* GLFS 显式指定时不做 SDR 透传自动切换（留作 A/B） */
 	unsigned sw, sh;		/* 源尺寸 */
 	double par;		/* 像素宽高比 SAR（默认 1.0）；显示宽高比 =
@@ -2119,6 +2121,14 @@ static int g_dbg = -1;
 #define DBG(...) do { if (g_dbg < 0) g_dbg = getenv("GLOUTDBG") ? 1 : 0; \
 	if (g_dbg) { printf(__VA_ARGS__); fflush(stdout); } } while (0)
 
+/* CPU 纹理宽度按 128 对齐（色度自然 64 对齐）。
+ * 实测（722a7091.mp4 720x960 R8 pitch=720）：panfrost 对线宽不是 64 倍数的
+ * R8/RG8 纹理，glTexSubImage2D/glTexImage2D 往纹理 BO 里搬时会按更大的
+ * 步长写，写到 BO 尾直接 SIGSEGV（BO 0xaf000=700*1024，第 700 行越界）。
+ * 1920x1080（&63==0）同一条 CPU 上传路径完全正常。补齐到 128 后色度宽度
+ * 也是 64 的倍数，采样时用 uniform uTexU=w/padw 把 UV 缩回来。 */
+#define CPU_WPAD(w) (((w) + 127u) & ~127u)
+
 static GLuint tex_cpu_make(unsigned w, unsigned h, int chroma)
 {
 	GLuint t;
@@ -2140,24 +2150,48 @@ static GLuint tex_cpu_make(unsigned w, unsigned h, int chroma)
 	return t;
 }
 
-/* chroma=1 时 w/h 是色度的（w/2, h/2），pitch 仍是字节/行（GR88 = 2 字节） */
+/* chroma=1 时 w/h 是色度的（w/2, h/2），pitch 仍是字节/行（GR88 = 2 字节）
+ * off 是平面在 dmabuf 里的字节偏移（NV12 单 fd：Y 在 0，UV 在 ysize）。
+ *
+ * 不要用 GL_UNPACK_ROW_LENGTH 直接传非紧凑的 pitch：panfrost 那条
+ * 非紧凑上传路径会按错的步长往纹理 BO 里写，写到 BO 尾就 SIGSEGV
+ * （722a7091.mp4 720x960 R8 pitch=720，起播几帧后栈在 gallium memcpy:
+ *  BO 0xaf000=700*1024，目的步长按 1024 算，第 700 行越界）。
+ * 这里自己按行搬成紧凑 buffer，再用默认（ROW_LENGTH=0）上传，代价
+ * 一帧一次 0.7MB memcpy（小分辨率忽略）。 */
 static int tex_cpu_upload(GLuint t, int fd, unsigned w, unsigned h,
-			  unsigned pitch, int chroma)
+			  unsigned pitch, unsigned off, int chroma, unsigned wpad)
 {
-	size_t len = (size_t)pitch * h;
-	unsigned char *p;
+	unsigned bpp = chroma ? 2u : 1u;
+	unsigned tight = w * bpp;
+	unsigned dstride = wpad * bpp;
+	size_t len = (size_t)off + (size_t)pitch * h;
+	unsigned char *p, *buf = NULL;
+	unsigned y;
 
 	p = mmap(NULL, len, PROT_READ, MAP_SHARED, fd, 0);
 	if (p == MAP_FAILED)
 		return -1;
 	glBindTexture(GL_TEXTURE_2D, t);
-	DBG("DBG: upload t=%u %ux%u pitch=%u c=%d\n", t, w, h, pitch, chroma);
+	DBG("DBG: upload t=%u %ux%u pad=%u pitch=%u off=%u c=%d\n",
+	    t, w, h, wpad, pitch, off, chroma);
+	if (pitch != tight || wpad != w) {
+		buf = calloc((size_t)dstride, h);
+		if (!buf) {
+			munmap(p, len);
+			return -1;
+		}
+		for (y = 0; y < h; y++)
+			memcpy(buf + (size_t)y * dstride,
+			       p + off + (size_t)y * pitch, tight);
+	}
 	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-	glPixelStorei(GL_UNPACK_ROW_LENGTH, chroma ? pitch / 2 : pitch);
-	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h,
-			chroma ? GL_RG : GL_RED, GL_UNSIGNED_BYTE, p);
 	glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, wpad, h,
+			chroma ? GL_RG : GL_RED, GL_UNSIGNED_BYTE,
+			buf ? buf : p + off);
 	glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+	free(buf);
 	munmap(p, len);
 	return 0;
 }
@@ -3059,6 +3093,7 @@ static int twopass_frame(unsigned w, unsigned h)
 
 	glUseProgram(pr);
 	flip_apply(pr);
+	glUniform1f(glGetUniformLocation(pr, "uTexU"), g.tex_u);
 	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, g.tex_y);
 	glActiveTexture(GL_TEXTURE1);
@@ -3205,8 +3240,8 @@ static int glout_frame_impl(int fd_y, unsigned off_y, int fd_c,
 				static int warned;
 
 				cpu = 1;
-				ty = tex_cpu_make(w, h, 0);
-				tc = tex_cpu_make(w / 2, h / 2, 1);
+				ty = tex_cpu_make(CPU_WPAD(w), h, 0);
+				tc = tex_cpu_make(CPU_WPAD(w) / 2, h / 2, 1);
 				if (!warned++)
 					printf("GLOUT: pitch %u/%u 非 64 对齐（%ux%u），改 CPU 上传\n",
 					       ypitch, cpitch, w, h);
@@ -3251,11 +3286,14 @@ static int glout_frame_impl(int fd_y, unsigned off_y, int fd_c,
 		}
 		g.tex_y = g.tc[k].ty;
 		g.tex_c = g.tc[k].tc;
+		g.tex_u = g.tc[k].cpu ? (float)w / (float)CPU_WPAD(w) : 1.0f;
 		DBG("DBG: tex ok k=%d cpu=%d\n", k, g.tc[k].cpu);
 		/* CPU 纹理是副本：buffer 每帧内容都在变，必须逐帧重传 */
 		if (g.tc[k].cpu) {
-			if (tex_cpu_upload(g.tex_y, fd_y, w, h, ypitch, 0) < 0 ||
-			    tex_cpu_upload(g.tex_c, fd_c, w / 2, h / 2, cpitch, 1) < 0) {
+			if (tex_cpu_upload(g.tex_y, fd_y, w, h, ypitch, off_y, 0,
+					   CPU_WPAD(w)) < 0 ||
+			    tex_cpu_upload(g.tex_c, fd_c, w / 2, h / 2, cpitch, off_c, 1,
+					   CPU_WPAD(w) / 2) < 0) {
 				printf("GLOUT: CPU 上传失败 (errno=%d %s)\n",
 				       errno, strerror(errno));
 				return -1;
@@ -3302,6 +3340,7 @@ static int glout_frame_impl(int fd_y, unsigned off_y, int fd_c,
 
 	glUseProgram(pr);
 	flip_apply(pr);
+	glUniform1f(glGetUniformLocation(pr, "uTexU"), g.tex_u);
 	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, g.tex_y);
 	glActiveTexture(GL_TEXTURE1);
