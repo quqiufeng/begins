@@ -239,7 +239,7 @@ int pctl_want_exit(void)
 }
 
 /* ---------- 快进/后退档位菜单 ----------
- * 遥控按左右不再直接 ±10s：先弹四档（2/4/8/10 分钟），上下选、OK 确认、
+ * 遥控按左右不再直接 ±10s：先弹五档（2/4/8/10/20 分钟），上下选、OK 确认、
  * 12 秒不动自己消失。菜单本体和到期时间都在 osd.c（它管可见性），这里只
  * 记「这次是快进还是后退」——方向是按键那一刻定的，选档时不能再问。
  *
@@ -247,8 +247,8 @@ int pctl_want_exit(void)
  * 老的 ±60s 快跳。这个分支只能在菜单层做，play.sh 看不到菜单状态。
  */
 static int menu_dir;		/* +1 快进 / -1 后退 / 0 菜单没开 */
-static const int MENU_MIN[] = { 2, 4, 8, 10 };
-static const char *const MENU_TXT[] = { "2 分钟", "4 分钟", "8 分钟", "10 分钟" };
+static const int MENU_MIN[] = { 2, 4, 8, 10, 20 };
+static const char *const MENU_TXT[] = { "2 分钟", "4 分钟", "8 分钟", "10 分钟", "20 分钟" };
 #define MENU_N ((int)(sizeof MENU_MIN / sizeof MENU_MIN[0]))
 
 static void menu_open(int dir)

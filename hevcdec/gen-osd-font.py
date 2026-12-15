@@ -10,12 +10,32 @@
     ./gen-osd-font.py            # 生成 osd_font.inc
     ./gen-osd-font.py --dump     # 顺便在终端把位图打出来看
 """
+import io
+import os
 import sys
 
 from PIL import Image, ImageDraw, ImageFont
 
-FONT = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
-PIX = 40          # 字高（像素，按 1080p 屏幕 1:1 上屏）
+# 字体取自仓：remote/www/fonts/tsanger.woff2（H5 遥控页用的同一份仓耳今楷02
+# W04 子集）。不用本机 ~/.local 里的那份 —— 换个人/换台机器跑就找不到，
+# 而且 W05 和服务器发出去的 W04 不是同一个字重，屏上跟网页长得不一样。
+# woff2 自己解不了，先借 fontTools+brotli 转成内存里的 TTF 再交 PIL。
+FONT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                    "..", "remote", "www", "fonts", "tsanger.woff2")
+
+
+def load_font(path, size):
+    if path.endswith(".woff2"):
+        from fontTools.ttLib import TTFont
+
+        buf = io.BytesIO()
+
+        TTFont(path).save(buf, reorderTables=False)
+        buf.seek(0)
+        return ImageFont.truetype(buf, size, index=0)
+    return ImageFont.truetype(path, size, index=0)
+PIX = 40          # 字高（像素，按 1080p 屏幕 1:1 上屏）；字体=仓耳今楷02
+                  # （Noto Sans CJK 的黑体 OSD 用户嫌难看，2026-12-15 换）
 THRESH = 96       # 1bpp 阈值：CJK 笔画细，低于这个会断笔
 
 # OSD 文案用到的汉字。加一条新文案就把新字加进来（不用的字不占空间）
@@ -24,7 +44,7 @@ CHARS = "".join(chr(c) for c in range(0x20, 0x7F)) + EXTRA
 
 
 def glyphs():
-    font = ImageFont.truetype(FONT, PIX, index=0)
+    font = load_font(FONT, PIX)
     ascent, descent = font.getmetrics()
     H = ascent + descent
     out = []

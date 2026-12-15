@@ -2882,6 +2882,10 @@ static void osd_draw(void)
 	glViewport((int)qx, fb_y((int)g.vh - (int)qy - (int)qh, (int)qh), qw, qh);
 	glUseProgram(g.prog_osd);
 	flip_apply(g.prog_osd);
+	/* VS 里 uTexU 是视频 CPU 纹理的横向补齐缩放；OSD/字幕纹理没补齐，
+	 * 必须显式给 1.0 —— 默认 0 会让 vUV.x 全 0，整条提示只剩第一列像素，
+	 * 屏幕上就是「菜单弹出来但一个字都看不见」。 */
+	glUniform1f(glGetUniformLocation(g.prog_osd, "uTexU"), 1.0f);
 	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, g.tex_osd);
 	glUniform1i(glGetUniformLocation(g.prog_osd, "uTex"), 0);
@@ -2971,6 +2975,10 @@ static void sub_draw(void)
 	glViewport(qx, fb_y(qy_top, (int)qh), (int)qw, (int)qh);
 	glUseProgram(g.prog_osd);
 	flip_apply(g.prog_osd);
+	/* VS 里 uTexU 是视频 CPU 纹理的横向补齐缩放；OSD/字幕纹理没补齐，
+	 * 必须显式给 1.0 —— 默认 0 会让 vUV.x 全 0，整条提示只剩第一列像素，
+	 * 屏幕上就是「菜单弹出来但一个字都看不见」。 */
+	glUniform1f(glGetUniformLocation(g.prog_osd, "uTexU"), 1.0f);
 	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, g.tex_sub);
 	glUniform1i(glGetUniformLocation(g.prog_osd, "uTex"), 0);

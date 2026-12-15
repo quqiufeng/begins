@@ -65,7 +65,7 @@ AV_LIBS := $(FFSRC)/libavformat/libavformat.a $(FFSRC)/libavcodec/libavcodec.a \
 AV_DEPS := $(wildcard $(FFBUILD)/chew/libav*/libav*.a) avdec.c avdec.h
 AV_CFLAGS := -DHAVE_AVDEC -I$(FFSRC)
 
-$(BIN): $(BIN_SRC) glout.c avdec.c compat_glibc.c $(PLAY_HDR) avdec.h $(GL_LIBS) $(SUB_LIB) $(AV_DEPS)
+$(BIN): $(BIN_SRC) glout.c avdec.c compat_glibc.c $(PLAY_HDR) avdec.h $(GL_LIBS) $(SUB_LIB) $(AV_DEPS) osd_font.inc
 	$(CC) $(GL_CFLAGS) -rdynamic -DUSE_DRM -DAOUT_EMBED -DHAVE_GLOUT -DGLOUT_NO_MAIN \
 	  -pthread $(AV_CFLAGS) -o $@ \
 	  $(BIN_SRC) glout.c avdec.c compat_glibc.c \
@@ -95,7 +95,7 @@ $(LIB): $(LIB_SRC) $(LIB_HDR)
 	$(CC) $(LIB_CFLAGS) -Wl,-soname,$(LIB) -DUSE_DRM -DAOUT_EMBED -pthread -o $@ \
 	  $(LIB_SRC) $(LDLIBS) -lass -lfontconfig -lfreetype
 else
-$(LIB): $(LIB_SRC) glout.c avdec.c compat_glibc.c $(LIB_HDR) avdec.h $(GL_LIBS) $(SUB_LIB) $(AV_DEPS)
+$(LIB): $(LIB_SRC) glout.c avdec.c compat_glibc.c $(LIB_HDR) avdec.h $(GL_LIBS) $(SUB_LIB) $(AV_DEPS) osd_font.inc
 	$(CC) $(LIB_CFLAGS) -DUSE_DRM -DAOUT_EMBED -DHAVE_GLOUT -DGLOUT_NO_MAIN \
 	  -pthread $(AV_CFLAGS) -Wl,-soname,$(LIB) -o $@ \
 	  $(LIB_SRC) glout.c avdec.c compat_glibc.c \
