@@ -17,12 +17,14 @@
 #include <libavutil/pixdesc.h>
 #include <libavutil/opt.h>
 
+#include <unistd.h>
+
 #include "avdec.h"
 
-/* 保住最近 32 帧的 AVFrame：纹理是「按 fd 缓存」的，fd 一旦被 unref 关掉，
+/* 保住最近 2 帧的 AVFrame：纹理是「按 fd 缓存」的，fd 一旦被 unref 关掉，
  * 池子里立刻会把这个号发出去，glout 的缓存就会指到别的 buffer 上（花屏）。
- * 32 帧 ≈ 1.3s，glout 缓存表 40 个槽，够用且不涨内存（池子自己复用）。 */
-#define KEEP 2	/* 只留住可能还在 GPU 里飞的最近几帧 */
+ * 只留可能还在 GPU 里飞的最近几帧，池子自己会复用，不涨内存。 */
+#define KEEP 2
 
 static AVFormatContext *fctx;
 static AVCodecContext *cctx;
@@ -33,6 +35,8 @@ static AVFrame *frame, *sw_frame;
 static int draining;
 static int eof;
 static int bad_pkt;	/* 驱动 request 被内核判废而丢掉的包数 */
+static int pkt_pending;	/* pkt 里有包还没送进解码器 */
+static int io_err;	/* 连续读包出错次数 */
 static double start_off;	/* seek 起点（秒），pts 减掉 */
 static double cur_pts, vfps;
 static unsigned vw, vh;
@@ -60,44 +64,72 @@ static double tb_sec(void)
 	return av_q2d(fctx->streams[vstream]->time_base);
 }
 
+static void avdec_free_ctx(void)
+{
+	if (pkt) { av_packet_unref(pkt); av_packet_free(&pkt); }
+	if (frame) av_frame_free(&frame);
+	if (sw_frame) av_frame_free(&sw_frame);
+	if (cctx) avcodec_free_context(&cctx);
+	if (hwdev) av_buffer_unref(&hwdev);
+	if (fctx) avformat_close_input(&fctx);
+	vstream = -1;
+}
+
 int avdec_open(const char *path, double ss)
 {
 	const AVCodec *codec;
 	AVDictionary *o = NULL;
-	int i, r;
+	int r;
+	int is_http = (strncmp(path, "http://", 7) == 0 ||
+		       strncmp(path, "https://", 8) == 0);
 
 	avformat_network_init();
-	if ((r = avformat_open_input(&fctx, path, NULL, NULL)) < 0) {
+	/* http 跟 ffmpeg CLI 那边（HTTP_OPT）对齐：没 rw_timeout 的话网络一
+	 * 卡，avformat 就在 read 里睡死，控制口发来的快进/停止都拿不到回应；
+	 * reconnect 让 NAS 慢半拍时不必整条链重开。 */
+	if (is_http) {
+		av_dict_set(&o, "rw_timeout", "15000000", 0);
+		av_dict_set(&o, "reconnect", "1", 0);
+		av_dict_set(&o, "reconnect_streamed", "1", 0);
+		av_dict_set(&o, "reconnect_delay_max", "4", 0);
+		/* 长连接：默认 multiple_requests=0，每次 Range 请求（moov 在尾
+		 * 的 mp4 要「读头→跳尾读 moov→跳回 mdat」三次）都重新 TCP+认证
+		 * 握手。起播 open_input 实测 4.6~5.7 s 里大头就是这几次往返。 */
+		av_dict_set(&o, "multiple_requests", "1", 0);
+	}
+	if ((r = avformat_open_input(&fctx, path, NULL, &o)) < 0) {
+		av_dict_free(&o);
 		fprintf(stderr, "AVDEC: 打不开 %s: %s\n", path, av_err2str(r));
 		return -1;
 	}
+	av_dict_free(&o);
 	if ((r = avformat_find_stream_info(fctx, NULL)) < 0) {
 		fprintf(stderr, "AVDEC: find_stream_info: %s\n", av_err2str(r));
-		return -1;
+		goto fail;
 	}
 	vstream = av_find_best_stream(fctx, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0);
 	if (vstream < 0) {
 		fprintf(stderr, "AVDEC: 没找到视频流\n");
-		return -1;
+		goto fail;
 	}
 	if ((r = av_hwdevice_ctx_create(&hwdev, AV_HWDEVICE_TYPE_V4L2REQUEST,
 					NULL, NULL, 0)) < 0) {
 		fprintf(stderr, "AVDEC: 建 v4l2request 设备失败: %s\n", av_err2str(r));
-		return -1;
+		goto fail;
 	}
 	cctx = avcodec_alloc_context3(codec);
-	if (!cctx) return -1;
+	if (!cctx) goto fail;
 	avcodec_parameters_to_context(cctx, fctx->streams[vstream]->codecpar);
 	cctx->get_format = get_fmt;
 	/* 单线程：cedrus 只有一个解码实例，多线程只会互相等 */
 	cctx->thread_count = 1;
-	/* cedrus 的 buffer pool 默认只有 4 块（每块 4K NV12 = 12.4MB）。
-	 * 上屏后 dmabuf 还在 GPU 里飞，得留几帧不还给解码器，否则
-	 * receive_frame 直接 ENOMEM。给池子加到 10 块、keep 留 4 帧。 */
+	/* cedrus 的 buffer pool 默认 4 块（4K NV12 每块 12.4MB），上屏后
+	 * dmabuf 还在 GPU 里飞，keep 留 2 帧不还给解码器，够用且不涨内存。 */
 	cctx->extra_hw_frames = 0;
 	if ((r = avcodec_open2(cctx, codec, &o)) < 0) {
+		av_dict_free(&o);
 		fprintf(stderr, "AVDEC: avcodec_open2: %s\n", av_err2str(r));
-		return -1;
+		goto fail;
 	}
 	av_dict_free(&o);
 	vw = cctx->width;
@@ -112,6 +144,16 @@ int avdec_open(const char *path, double ss)
 
 		vfps = (f > 1 && f < 200) ? f : 24.0;
 	}
+	pkt = av_packet_alloc();
+	frame = av_frame_alloc();
+	sw_frame = av_frame_alloc();
+	if (!pkt || !frame || !sw_frame) goto fail;
+	for (r = 0; r < KEEP; r++) {
+		if (!keep[r]) keep[r] = av_frame_alloc();
+		if (!keep[r]) goto fail;
+	}
+	draining = eof = bad_pkt = pkt_pending = io_err = 0;
+	start_off = 0;
 	if (ss > 0) {
 		int64_t ts = (int64_t)(ss / tb_sec());
 
@@ -122,13 +164,13 @@ int avdec_open(const char *path, double ss)
 			start_off = ss;
 		avcodec_flush_buffers(cctx);
 	}
-	pkt = av_packet_alloc();
-	frame = av_frame_alloc();
-	sw_frame = av_frame_alloc();
 	printf("AVDEC: %s %ux%u @%.3ffps seek=%.2fs\n",
 	       codec->name, vw, vh, vfps, start_off);
-	(void)i;
 	return 0;
+fail:
+	av_dict_free(&o);
+	avdec_free_ctx();
+	return -1;
 }
 
 /* 就地跳：只在新位置重开 avformat + flush 解码器，别的什么都不动。
@@ -152,6 +194,8 @@ int avdec_seek(double ss)
 	draining = 0;
 	eof = 0;
 	bad_pkt = 0;	/* 换位置了，旧位置那次驱动失效不再代表现状 */
+	pkt_pending = 0;
+	io_err = 0;
 	if (pkt)
 		av_packet_unref(pkt);
 	r = avformat_seek_file(fctx, vstream, INT64_MIN, ts, INT64_MAX, 0);
@@ -171,14 +215,13 @@ int avdec_seek(double ss)
 
 static void keep_frame(AVFrame *f)
 {
-	AVFrame *cp = av_frame_alloc();
+	AVFrame *cp = keep[keep_i];
 
 	if (!cp) return;
-	av_frame_move_ref(cp, f);	/* 把引用挪走，解码器还能继续用 frame */
+	av_frame_unref(cp);	/* 只放引用，AVFrame 结构复用，不再每帧 alloc/free */
+	av_frame_move_ref(cp, f);
 	av_frame_unref(f);
-	if (keep[keep_i]) av_frame_free(&keep[keep_i]);
 	if (keep_n < KEEP) keep_n++;
-	keep[keep_i] = cp;
 	keep_i = (keep_i + 1) % KEEP;
 }
 
@@ -189,45 +232,77 @@ static int take(void)
 	AVDRMObjectDescriptor *ob;
 	int r;
 
-	while ((r = avcodec_receive_frame(cctx, frame)) == AVERROR(EAGAIN)) {
-		int e = draining ? AVERROR_EOF : av_read_frame(fctx, pkt);
+	for (;;) {
+		r = avcodec_receive_frame(cctx, frame);
+		if (r == 0) {
+			cur_pts = (frame->pts == AV_NOPTS_VALUE
+				   ? cur_pts + 1.0 / vfps
+				   : frame->pts * tb_sec()) - start_off;
+			/* seek 落在关键帧上，前面的帧 pts < 目标：丢掉它们，
+			 * 画面才真正从快进目标开始（音频那边 -ss 从目标起，
+			 * 不丢就成了音画差一整个 GOP）。 */
+			if (start_off > 0 && cur_pts < -0.001) {
+				av_frame_unref(frame);
+				continue;
+			}
+			break;
+		}
+		if (r == AVERROR_EOF) { eof = 1; return 0; }
+		if (r != AVERROR(EAGAIN)) {
+			fprintf(stderr, "AVDEC: receive_frame: %s\n",
+				av_err2str(r));
+			return -1;
+		}
+		/* 解码器要输入：取包 -> 送包 -> 再回来收 */
+		if (!pkt_pending) {
+			int e;
 
-		if (e == AVERROR_EOF || e < 0) {
-			if (!draining) {
+			if (draining) { eof = 1; return 0; }
+			e = av_read_frame(fctx, pkt);
+			if (e < 0) {
+				if (e == AVERROR_EOF) {
+					draining = 1;
+					avcodec_send_packet(cctx, NULL);
+					continue;
+				}
+				/* 网络抖一下不是片尾：以前一律当 EOF，播到
+				 * 一半自己停。重试几次，真不行才收工。 */
+				if (io_err++ < 40) {
+					if (io_err == 1)
+						fprintf(stderr, "AVDEC: 读包出错 "
+							"%s，重试\n", av_err2str(e));
+					usleep(50000);
+					continue;
+				}
+				fprintf(stderr, "AVDEC: 读包一直失败: %s\n",
+					av_err2str(e));
 				draining = 1;
 				avcodec_send_packet(cctx, NULL);
 				continue;
 			}
-			eof = 1;
-			return 0;
-		}
-		if (pkt->stream_index != vstream) {
-			av_packet_unref(pkt);
-			continue;
+			io_err = 0;
+			if (pkt->stream_index != vstream) {
+				av_packet_unref(pkt);
+				continue;
+			}
+			pkt_pending = 1;
 		}
 		r = avcodec_send_packet(cctx, pkt);
+		if (r == AVERROR(EAGAIN))
+			continue;	/* 先收帧，包留着下一轮再送（不丢） */
 		av_packet_unref(pkt);
+		pkt_pending = 0;
 		if (r == AVERROR(EINVAL)) {
-			/* 前面那条 "[V4L2RequestContext] Failed waiting on
-			 * CAPTURE buffer" 就是前兆：驱动那一 request 被内核
-			 * 判废，解码器开始拒收。这一包确实解不出来，但下一包
-			 * 能接上（接力帧不丢）——真按错误处理退出，就等于播
-			 * 到一半自己停了。只首次报一句，别每包刷屏。
-			 */
+			/* 前兆 "[V4L2RequestContext] Failed waiting on CAPTURE
+			 * buffer"：驱动那一 request 被内核判废，解码器开始
+			 * 拒收。这一包解不出来，下一包能接上，只首次报一句。 */
 			if (!bad_pkt++)
 				fprintf(stderr, "AVDEC: 丢一包（驱动 request "
 					"失效，已跳过，继续播）\n");
-		} else if (r < 0 && r != AVERROR(EAGAIN)) {
+		} else if (r < 0) {
 			fprintf(stderr, "AVDEC: send_packet: %s\n", av_err2str(r));
 		}
 	}
-	if (r == AVERROR_EOF) { eof = 1; return 0; }
-	if (r < 0) {
-		fprintf(stderr, "AVDEC: receive_frame: %s\n", av_err2str(r));
-		return -1;
-	}
-	cur_pts = (frame->pts == AV_NOPTS_VALUE ? cur_pts + 1.0 / vfps
-					       : frame->pts * tb_sec()) - start_off;
 	if (frame->format != AV_PIX_FMT_DRM_PRIME) {
 		fprintf(stderr, "AVDEC: 帧不是 DRM_PRIME（%d %s），放弃\n",
 			frame->format, av_get_pix_fmt_name(frame->format));
@@ -259,7 +334,6 @@ static int take(void)
 		avdec__pitch = pitch;
 	}
 	keep_frame(frame);
-	if (eof) eof = 0;
 	return 1;
 }
 
@@ -289,11 +363,6 @@ void avdec_close(void)
 
 	for (i = 0; i < KEEP; i++) av_frame_free(&keep[i]);
 	keep_n = keep_i = 0;
-	av_frame_free(&frame);
-	av_frame_free(&sw_frame);
-	av_packet_free(&pkt);
-	avcodec_free_context(&cctx);
-	if (hwdev) av_buffer_unref(&hwdev);
-	if (fctx) avformat_close_input(&fctx);
-	vstream = -1;
+	avdec_free_ctx();
+	pkt_pending = draining = eof = io_err = 0;
 }

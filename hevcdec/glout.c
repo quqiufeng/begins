@@ -380,7 +380,7 @@ static void gm_upload(GLuint prog)
 	glUniformMatrix3fv(glGetUniformLocation(prog, "uGm"), 1, GL_FALSE, c);
 }
 
-static const char *FSV[17] = {NULL};
+static const char *FSV[18] = {NULL};
 static void build_fsv(void)
 {
 	FSV[0] = FS;			/* 全功能 */
@@ -550,6 +550,42 @@ static void build_fsv(void)
 		" o = mix(vec3(lum), o, uSat);"
 		" o += (texture(uNoise, gl_FragCoord.xy*0.0078125).r-0.5)/255.0;"
 		" oCol = vec4(clamp(o,0.0,1.0),1.0); }\n";
+
+	/* GLFS=17：默认（tm on 时）。公式与 FS 逐项相同，只把 LUT 那一次
+	 * 硬件 LINEAR 采样换成**两次 texelFetch + mix**：
+	 *  · 快：RGBA32F 的 LINEAR 过滤在 Mali-G31 上是软件模拟（一次
+	 *    18ms/1080p），texelFetch 走整数寻址，硬件直取。
+	 *  · 准：按 y8 的整数部分取两级表项、小数部分 mix，跟 CPU 侧
+	 *    build_lut 的 lut[v] 语义一致（表的语义就是「第 v 级」）。
+	 *    缩放采样时 y8 是小数，12 的 int(y8+0.5) 会把它量化到整级，
+	 *    17 保留插值。host GL 实测（256 级非线性表 + 2x 放大取小数 y）：
+	 *    17 / 12 / 老 FS 互差都在 1 个 8bit 级以内（max|err| 0.5~1.5，
+	 *    来自量化），所以换 17 不会掉画质，收益在速度那一侧。 */
+	FSV[17] = "#version 300 es\nprecision highp float;\n"
+		"uniform sampler2D uY, uC, uLut, uNoise;\n"
+		"uniform float uSat;\nuniform mat3 uGm;\n"
+		"in vec2 vUV;\nout vec4 oCol;\n"
+		"void main(){\n"
+		"  float y8 = clamp(texture(uY, vUV).r * 255.0, 0.0, 255.0);\n"
+		"  vec2  c8 = texture(uC, vUV).rg * 255.0;\n"
+		"  float f  = floor(y8);\n"
+		"  int   i0 = int(f);\n"
+		"  vec4  a  = texelFetch(uLut, ivec2(i0, 0), 0);\n"
+		"  vec4  b  = texelFetch(uLut, ivec2(min(i0 + 1, 255), 0), 0);\n"
+		"  vec2  l  = mix(a.rg, b.rg, y8 - f);\n"
+		"  float Y1 = (l.r * 255.0 - 16.0) / 219.0;\n"
+		"  float gain = l.g;\n"
+		"  float cb = (c8.x - 128.0) / 224.0 * gain;\n"
+		"  float cr = (c8.y - 128.0) / 224.0 * gain;\n"
+		"  vec3 rgb = vec3(Y1 + 1.47460 * cr,\n"
+		"                  Y1 - 0.16455 * cb - 0.57135 * cr,\n"
+		"                  Y1 + 1.88140 * cb);\n"
+		"  vec3 o = clamp(uGm * rgb, 0.0, 1.0);\n"
+		"  float lum = dot(o, vec3(0.2126, 0.7152, 0.0722));\n"
+		"  o = mix(vec3(lum), o, uSat);\n"
+		"  o += (texture(uNoise, gl_FragCoord.xy * 0.0078125).r - 0.5) / 255.0;\n"
+		"  oCol = vec4(clamp(o, 0.0, 1.0), 1.0);\n"
+		"}\n";
 
 	/* GLFS=13：完全不要 uLut。code 用 11 次多项式 uPc 展开，gain 用
 	 * min(3.9, Y1/max(n,0.004)) 现算（等价 CODE 增益模式，避免给 gain
@@ -2085,10 +2121,18 @@ static int glout_gl_init(void)
 		const char *v = getenv("GLFS");
 		int k = v ? atoi(v) : 0;
 
-		if (k < 0 || k > 16) k = 0;
+		if (k < 0 || k > 17) k = 0;
+		/* GLFS 没显式指定时，默认用 12 而不是 0（FS）：两者着色公式
+		 * 逐项相同（uGm 顺序、uSat、噪声抖动全都一样），唯一差别是
+		 * LUT 采样 —— FS 走 texture(uLut, y8/255) 的 LINEAR 过滤，而
+		 * RGBA32F 的线性过滤在 Mali-G31 上是**软件模拟**，一帧 18ms
+		 * （1080p60 直接丢帧）；12 用 texelFetch 取整点（256 级表的
+		 * 半级插值本来也没有意义，y8 就是整数级）。SDR 透传那条还有
+		 * 更省的 prog_lean（FSV[14]）。想 A/B 老行为：GLFS=0。 */
+		if (!v) k = 17;
 		g.prog = mk_prog(VS, FSV[k]);
 		g.glfs_set = v != NULL;
-		if (k) printf("GLOUT: FS 变体 %d\n", k);
+		printf("GLOUT: FS 变体 %d\n", k);
 		/* SDR 透传快路径：tm off 时 LUT 恒等、uGm 单位阵、sat=1，
 		 * FSV[14] 逐像素等价，省掉 uLut 采样（RGBA32F 线性过滤在
 		 * Mali-G31 上软件模拟，一帧要 18ms，1080p60 只能丢帧）。 */

@@ -996,6 +996,70 @@ have_successor() {
 	return 1
 }
 
+# 谁握着 /dev/dri/card0（pid 列表，去重）。一次 ls -l 扫完所有 fd 的软链目标：
+# 815 个 fd 逐个 readlink 要 3.7s，一次 ls 只要 60ms（同一台 123 实测）。
+card0_holders() {
+	ls -l /proc/[0-9]*/fd/* 2>/dev/null |
+	sed -n 's#^.* /proc/\([0-9][0-9]*\)/fd/[0-9][0-9]* -> /dev/dri/card0$#\1#p' |
+	sort -un
+}
+# 扫 /proc/*/fd 找**真的握着 /dev/dri/card0** 的进程，认识的（桌面/播放器/
+# 浏览器 KMS 壳）收掉，不认识的只报一声不动。kill_players 只看 comm，管不到
+# 「main.lua 挂了但还握着 master」「weston/cage 残留」这类 —— 那个状态就是
+# 一帧不上屏、日志里一个错都没有。DRM_SWEEP=0 可关。
+drm_sweep() {
+	[ "${DRM_SWEEP:-1}" = 0 ] && return 0
+	_mine=$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ')
+	_killed=""
+	for _p in $(card0_holders); do
+		[ "$_p" = "$$" ] && continue
+		_c=$(tr -d '\000' < "/proc/$_p/cmdline" 2>/dev/null | tr '\000' ' ')
+		_pg=$(ps -o pgid= -p "$_p" 2>/dev/null | tr -d ' ')
+		[ -n "$_mine" ] && [ "$_pg" = "$_mine" ] && continue   # 自己这条管道
+		case "$_c" in
+		*main.lua*|*desktop*|*luajit*|*v4l2hevc*|*mpv*|*SDL*|*weston*|*cage*|*Xorg*)
+			say "回收占着 card0 的野进程 $_p（${_c% }）"
+			kill -TERM "$_p" 2>/dev/null
+			_killed="$_killed $_p"
+			;;
+		*)
+			say "注意：$_p（${_c% }）握着 card0，不是认识的桌面/播放器，不动"
+			;;
+		esac
+	done
+	# 一个没杀就别睡：绝大多数起播是这种情况，不该为它等 0.6s
+	[ -n "$_killed" ] || return 0
+	_i=0
+	while [ "$_i" -lt 20 ]; do
+		_alive=""
+		for _p in $_killed; do
+			kill -0 "$_p" 2>/dev/null && _alive="$_alive $_p"
+		done
+		[ -n "$_alive" ] || return 0
+		_i=$((_i + 1)); sleep 0.05
+	done
+	for _p in $_killed; do
+		kill -0 "$_p" 2>/dev/null || continue
+		say "  还在，kill -KILL $_p"
+		kill -KILL "$_p" 2>/dev/null
+	done
+	return 0
+}
+
+# 字幕抽后台那条 ffmpeg 的进程号。它必须跟着播放器一起死：按 http 顺序流
+# 拉整片（4K 一集 5G+）会吃满百兆口，残留一条就够把正在播的那条拖卡。
+SUBPIDF=/tmp/play.sub.pid
+subkill() {
+	if [ -s "$SUBPIDF" ]; then
+		_p=$(tr -cd '0-9' < "$SUBPIDF")
+		if [ -n "$_p" ]; then
+			pkill -9 -P "$_p" 2>/dev/null
+			kill -9 "$_p" 2>/dev/null
+		fi
+		rm -f "$SUBPIDF"
+	fi
+}
+
 cleanup_old() {
 	# 必须放在子 shell 里：load_state 是 . 号引入，会把调用者的 SRC/SS/DUR
 	# 覆盖成旧 state 的值 —— 那样 seek 重开永远从"上次的起播秒"开始，
@@ -1180,11 +1244,12 @@ do_play() {
 
 	# NAS 上读片：网络抖一下不该整条链卡死（默认 rw_timeout 是无限等）。
 	# -reconnect* 只对 http 输入有意义，本地文件加上也无害。
+	# -multiple_requests 1：默认每次 Range 请求（moov 在尾的 mp4 要「读头→跳尾读 moov→跳回 mdat」）都重新做 TCP+认证握手；长连接省掉这些往返，跟 avdec.c 里 avdec_open 加的同一个选项。
 	# 提到探测之前：下面每多探一次就多一次 http 请求，都得带超时。
 	HTTP_OPT=""
 	case "$SRC" in
 	http://*|https://*)
-		HTTP_OPT="-rw_timeout 15000000 -reconnect 1 -reconnect_streamed 1 -reconnect_on_network_error 1 -reconnect_delay_max 4"
+		HTTP_OPT="-rw_timeout 15000000 -multiple_requests 1 -reconnect 1 -reconnect_streamed 1 -reconnect_on_network_error 1 -reconnect_delay_max 4"
 		;;
 	esac
 
@@ -1454,16 +1519,23 @@ do_play() {
 	# argv 以孤零零的 `-f` 收尾 → ffmpeg 报 "Missing argument for option 'f'"
 	# 秒退 → 播放器读到空流 → 黑屏。上限已提到 SPAWN_MAX=128（v4l2hevc.c）。
 	# 所以这里不再提前喊"黑屏"，真黑了看 /tmp/play.log 的 ffmpeg 报错。
-	# ── RAW 上屏链路：解码交给 ffmpeg，播放器只上屏 ───────────────────────
-	# 为什么不让播放器自己解：cedrus 的 OUTPUT 队列 supports_requests=true
-	# （cedrus_video.c:603），每个 buffer 必须挂 request_fd，还得自己填
-	# SPS/PPS/SLICE_PARAMS/DECODE_PARAMS（H.264/HEVC stateless 控制）——那是
-	# ffmpeg v4l2request 的活。播放器自己 S_FMT 只有单平面 ops，改 fourcc 到
-	# *_SLICE 也没用（API 层就不对，实测 EINVAL）。所以改成：ffmpeg 硬解
-	# （逐帧 md5 与软解完全一致，1080p 出 40fps）→ NV12 过管道 → 播放器
-	# RAWIN=WxH 只做 GL/DRM 上屏。音频、遥控、OSD 链路一律不变。
-	# RAWMODE=0 生效的前提是 ffmpeg 真能硬解：能力探测（HW_DEC）说不行就退回
-	# 播放器自解——meson-vdec 盒子（x96max）就是这种，系统 ffmpeg 无 v4l2request。
+	# ── 三条解码/上屏链路（见下面 if/elif 那段）────────────────────────────
+	# · AVMODE（现在的默认，VSCALE 为空即走）：播放器进程内 avdec.c 用
+	#   v4l2request 硬解，解出的 dmabuf 零拷贝丢给 GL/plane 上屏，能就地
+	#   seek（快进不重开整链、不露桌面）。cedrus OUTPUT 队列要求每块 buffer
+	#   挂 request_fd 并填 stateless 控制（SPS/PPS/SLICE/DECODE_PARAMS），
+	#   这些 avdec.c 走 ffmpeg 的 libavcodec v4l2request 做完。
+	# · RAWMODE（VSCALE 非空=奇数宽高要 scale，或 CUDA 盒 HW_DEC=0 退回）：
+	#   ffmpeg 硬解 → NV12 过管道 → 播放器 RAWIN=WxH 只做 GL/DRM 上屏。
+	#   视频那条 ffmpeg 由 play.sh 起，音频由脚本再起一条。
+	# · 管道链（NAKED=1 或自解）：ffmpeg -c:v copy 吐裸流，播放器自解。
+	# H.264 硬解在这块板子上是通的（2026-11-19 实测：1080p h264 解 424 帧 /
+	# 14.4s ≈ 29.5 fps，gl 后端上屏正常）。以前那句"H.264 解不出帧、只会
+	# 黑屏"是误判，真因是 spawn_argv 切词上限只有 32 个 token（NAS 的
+	# reconnect 选项把模板撑到 37 个，截断点正好落在音频 `-f s16le`，argv
+	# 以孤零零的 `-f` 收尾 → ffmpeg 报 "Missing argument for option 'f'"
+	# 秒退 → 黑屏）。上限已提到 SPAWN_MAX=128（v4l2hevc.c）。
+	# 真黑了看 /tmp/play.log 的 ffmpeg 报错。
 	RAWMODE=${RAWMODE:-$HW_DEC}
 	[ "$HW_DEC" = 0 ] && RAWMODE=0
 	[ "$NAKED" = 1 ] && RAWMODE=0
@@ -1827,14 +1899,21 @@ do_play() {
 			ac3|eac3|truehd|mlp|dts|dca)
 				[ "$DRC" = 1 ] && AFI="-drc_scale 1" || AFI="-drc_scale 0" ;;
 			esac
-			# -noaccurate_seek 必加：视频那条走 -c:v copy，输出裸 h264 没有时间戳，
-			# ffmpeg 的"丢弃 -ss 之前的包"那一步失效 → 画面实际从**前一个关键帧**
-			# 开始（实测 -ss 22 落到 20.000s，5s GOP 就偏 2s）。音频这条要是不加，
-			# 它按精确 seek 从 22.000s 起播，于是声音比画面超前 δ（= 一个 GOP），
-			# 播放器又把两边的零点和锚点都归零，自己永远纠不回来 —— 用户听到的
-			# 就是"快进后音画不同步"。加了这个两边一起落到关键帧，同步就是死的；
-			# 代价是跳转落点最多早一个 GOP（显示器上仍然报目标位置）。
-			AUDIO_SPAWN="$FFMPEG -hide_banner -loglevel warning -nostdin -y -re -noaccurate_seek -ss {SS} $DA $AFI $HTTP_OPT $IN_FMT -i $SRC -vn -map 0:a:0 $AFA -f s16le -ar 48000 -ac 2 $AFIFO"
+			# 音频 seek 精不精确，必须跟视频那条对齐：
+			# · 管道/RAW 链（-c:v copy 裸 h264，无时间戳、"丢弃 -ss 之前
+			#   的包"那步失效）画面实际落在**前一个关键帧**（-ss 22 落到
+			#   20.000s，5s GOP 偏 2s）。音频不加 -noaccurate_seek 就会按
+			#   精确 22.000s 起播 → 声音超前 δ（= 一个 GOP），两边零点都
+			#   归零后永远纠不回来，就是"快进后音画不同步"。
+			# · AVMODE（进程内 avdec，现在是默认）：avdec_seek 自己把
+			#   pts < 目标的帧丢掉，画面精确从目标起 —— 音频这时反而**不能**
+			#   再 -noaccurate_seek，否则它从关键帧起、画面从目标起，
+			#   声音又超前一个 GOP（同一个病，方向反过来）。
+			case "${AVMODE:-0}" in
+			1) ASEEK="" ;;
+			*) ASEEK="-noaccurate_seek" ;;
+			esac
+			AUDIO_SPAWN="$FFMPEG -hide_banner -loglevel warning -nostdin -y -re $ASEEK -ss {SS} $DA $AFI $HTTP_OPT $IN_FMT -i $SRC -vn -map 0:a:0 $AFA -f s16le -ar 48000 -ac 2 $AFIFO"
 		else
 			say "片源没有音轨，只放画面"
 			# 电视上看不见终端：屏幕上也得说一句，否则"按音量键没反应"，

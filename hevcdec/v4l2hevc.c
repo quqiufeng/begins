@@ -3714,14 +3714,24 @@ static int pl_au(void) { return g_au_pub; }
  * 音频内容最多超前一个管道深度（<0.4 s）。首帧到了开闸，再等声卡真把 DMA
  * 拉起来（played_ms 从 0 动起来）才让画面走，抵消 start_threshold 的垫底。
  *
- * 只在 spawn 模式做：非 spawn 是同一个 ffmpeg 顺序写两路，卡住声音就卡住
- * 画面（互等）。AUDIO_GATE=0 可关掉做对照。
+ * 只在"音频是独立进程"时做（spawn 模式 / AUDIO_SPAWN 模板）：同一条 ffmpeg
+ * 顺序写两路时卡住声音就卡住画面（互等），那种链不关闸。
+ * AUDIO_GATE=0 可关掉做对照。
  */
+/* 音频专用模板：独立 ffmpeg，只喂 $AFIFO（见 main 里 AUDIO_SPAWN） */
+static char   g_atpl[1024];
+
 static int gate_enabled(void)
 {
 	const char *e = getenv("AUDIO_GATE");
 
-	if (!g_spawn_mode) return 0;
+	/* 一定要音频是独立进程才敢关闸：spawn 模式，或者 play.sh 给了
+	 * AUDIO_SPAWN 模板（AVMODE / RAWMODE 都是播放器自己 fork 的那条音频
+	 * ffmpeg）。以前这里只认 g_spawn_mode，AVMODE 下 gate_enabled() 恒 0
+	 * → audio_gate(0)/audio_reseek() 全是空操作：就地快进时旧位置的 PCM
+	 * 还压在 ALSA 缓冲 + 管道里（0.3~0.7 s 老声音），played_ms 也不归零，
+	 * 新 -ss 落下去先播一截旧声再跳。 */
+	if (!g_spawn_mode && !g_atpl[0]) return 0;
 	if (e && *e && atoi(e) == 0) return 0;
 	return aout_played_ms() >= 0;	/* 没声卡就不用闸了 */
 }
@@ -3774,7 +3784,6 @@ static void audio_ungate(void)
  * 模板按空白切词，词里的 {SS} 换成秒数。SS 给起播位置。
  */
 static char   g_spawn_tpl[1024];
-static char   g_atpl[1024];	/* 音频专用模板：独立 ffmpeg，只喂 $AFIFO */
 static pid_t  g_achild = -1;
 static int    g_spawn_mode;
 static pid_t  g_child = -1;
@@ -3945,6 +3954,14 @@ static void spawn_audio_restart(double ss)
 {
 	if (!g_atpl[0])
 		return;
+	/* 两次 audio_reseek 都是必要的不动幂等重复：
+	 *  · 第一次：落闸 + 清环形缓冲 + 把管道里**已经攒着**的旧 PCM 读空
+	 *    + 清 ALSA 缓冲、played_ms 归零。让旧声立刻停。
+	 *  · kill_child 只保证「不再写」，它死前写进 pipe 的那几 KB 还在
+	 *    （闸门开着时 read_thread 不取，没人替它清）。
+	 *  · 第二次：把这截尾巴读空 —— 不读空的话新 ffmpeg 按新 -ss 写的头
+	 *    会接在旧尾巴后面，开闸后先播 100~300 ms 老声音再跳，
+	 *    就是「快进后残留旧声」。 */
 	audio_reseek();
 	kill_child(&g_achild, 1);
 	audio_reseek();
@@ -5423,6 +5440,7 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 	int fds[2];
 	double vbl_ms = 1000.0 / 60.0, tgt;
 	double t_read = 0, t_rend = 0, t_a, t_b;	/* 每帧耗时拆账（RAWTIME=1） */
+	long   n_win = 0;	/* 本统计窗口帧数（t_read/t_rend 会被 SYNC 重置） */
 
 	if (fps > 0) g_raw_fps = fps;
 	/* 阈值要等 g_raw_fps 定下来才能算，所以放在这一行之后 */
@@ -5544,6 +5562,13 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 	{
 		long ams0 = aout_played_ms();
 
+		/* 闸门关着（gate_enabled）时 played_ms 必然一直是 0：这里白等
+		 * 1.5 s 只会在每次起播/seek 上多 1.5 s 延迟。等闸在 n==1 开了
+		 * 之后那段再等（见下面首帧块）。 */
+		if (ams0 >= 0 && aout_gate()) {
+			printf("RAWIN: 音频闸门已关，起播对齐挪到首帧开闸后\n");
+			ams0 = -2;
+		}
 		if (ams0 >= 0) {
 			double tw = now_s();
 
@@ -5589,6 +5614,8 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 				g_sub_off = ss;		/* 字幕时间轴换到新起点 */
 				g_seg_ss = ss;		/* 位置轴：段起点换成新位置 */
 				n = 0;
+				n_win = 0;		/* 耗时统计窗口跟着换段 */
+				t_read = t_rend = 0;
 				g_raw_frames = 0;
 				dropped = 0;
 				sync_ms0 = -1;		/* 声卡零点重取 */
@@ -5724,9 +5751,10 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 			break;
 		}
 		t_rend += now_s() - t_b;
-		if (n % 200 == 0) {
+		n_win++;
+		if (n % 200 == 0 && n_win > 0) {
 			printf("RAWIN: 耗时 取帧=%.1fms 上屏=%.1fms 丢=%ld n=%lu\n",
-			       t_read * 1000.0 / n, t_rend * 1000.0 / n,
+			       t_read * 1000.0 / n_win, t_rend * 1000.0 / n_win,
 			       dropped, n);
 			fflush(stdout);
 		}
@@ -5744,6 +5772,18 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 			{
 				long _ams = aout_played_ms();
 
+				/* 开闸之后声卡还要垫满 start_threshold 才起转
+				 * （实测 ~180 ms）。闸门模式（含 AVMODE）下
+				 * played_ms 此刻还是 0，直接把 t0 钉上就是恒定
+				 * d≈-180 ms 的画面超前。等它动起来再钉锚点——
+				 * 起播和每次就地快进都走这里，两边同一套。 */
+				if (gate_enabled() && _ams == 0) {
+					double tw = now_s();
+
+					while ((_ams = aout_played_ms()) == 0 &&
+					       now_s() - tw < 1.5)
+						usleep(2000);
+				}
 				t0 = now_s() - n / g_raw_fps;
 				if (_ams >= 0)
 					sync_ms0 = _ams;
@@ -5763,9 +5803,12 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 				       n, ams, (double)n / g_raw_fps,
 				       (double)(ams - sync_ms0) / 1000.0,
 				       (ams - sync_ms0) - (long)(n * 1000.0 / g_raw_fps),
-				       dropped, t_read * 1000.0 / 24, t_rend * 1000.0 / 24,
+				       dropped,
+				       n_win ? t_read * 1000.0 / n_win : 0.0,
+				       n_win ? t_rend * 1000.0 / n_win : 0.0,
 				       now_s() - tw0);
 				t_read = t_rend = 0;
+				n_win = 0;
 				fflush(stdout);
 			}
 		}
