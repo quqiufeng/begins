@@ -2122,13 +2122,14 @@ static int glout_gl_init(void)
 		int k = v ? atoi(v) : 0;
 
 		if (k < 0 || k > 17) k = 0;
-		/* GLFS 没显式指定时，默认用 12 而不是 0（FS）：两者着色公式
+		/* GLFS 没显式指定时，默认用 17 而不是 0（FS）：两者着色公式
 		 * 逐项相同（uGm 顺序、uSat、噪声抖动全都一样），唯一差别是
 		 * LUT 采样 —— FS 走 texture(uLut, y8/255) 的 LINEAR 过滤，而
 		 * RGBA32F 的线性过滤在 Mali-G31 上是**软件模拟**，一帧 18ms
-		 * （1080p60 直接丢帧）；12 用 texelFetch 取整点（256 级表的
-		 * 半级插值本来也没有意义，y8 就是整数级）。SDR 透传那条还有
-		 * 更省的 prog_lean（FSV[14]）。想 A/B 老行为：GLFS=0。 */
+		 * （1080p60 直接丢帧）；17 是两次 texelFetch + mix（整数寻址
+		 * 硬件直取，缩放时仍保留小数级插值，12 只有整级量化）。
+		 * SDR 透传那条还有更省的 prog_lean（FSV[14]）。
+		 * 想 A/B 老行为：GLFS=0。 */
 		if (!v) k = 17;
 		g.prog = mk_prog(VS, FSV[k]);
 		g.glfs_set = v != NULL;
