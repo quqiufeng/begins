@@ -6,7 +6,7 @@
 #        ④ GLSPLIT/GLPHASE 分账 ⑤ 有画有声音轨
 set -u
 HOST=${1:-root@192.168.1.123}
-FILM=${2:-dav:/}
+FILM=${2:-nas:/av/JUL-085.mp4/JUL-085.mp4}
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 BIN="$REPO/hevcdec/v4l2hevc-aarch64"
 SH="$REPO/desktop/deploy/play.sh"

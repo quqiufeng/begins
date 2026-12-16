@@ -560,8 +560,21 @@ static int write_all_frames(const void *buf, unsigned int frames)
 
 static int ring_init(void)
 {
-	/* 1 s 的抖动余量；太短吸收不了 ffmpeg 的顿，太长起播反应慢 */
-	size_t frames = g_rate ? g_rate : 48000;
+	/* 抖动余量：原来固定 1 s，只够垫 ffmpeg 的小顿。
+	 * 码率尖峰（如 10.5s 处 0.8s 要 11MB，盒子 100Mbit 得读 1.1s）时
+	 * 音频 ffmpeg 冲不过去，1 s ring 一空就冻在那一刻、永久落后 2~3 s。
+	 * 现在 AVMODE 下音频 ffmpeg 不挂 -re，可以把这圈 ring 灌满，
+	 * 尖峰用 3 s 余量垫过去；played_ms 只认写进 ALSA 的帧（不是 ring），
+	 * 所以 ring 变大不影响音画对齐/起播。AOUT_RING_MS 可调（默认 3000）。 */
+	size_t frames;
+	{
+		const char *e = getenv("AOUT_RING_MS");
+		long ms = (e && *e) ? atol(e) : 3000;
+
+		if (ms < 200) ms = 200;
+		if (ms > 15000) ms = 15000;
+		frames = (size_t)(g_rate ? (unsigned long long)g_rate * (unsigned long long)ms / 1000 : 48000);
+	}
 
 	if (frames < g_period * 4) frames = g_period * 4;
 	g_ring = malloc(frames * g_frame_bytes);

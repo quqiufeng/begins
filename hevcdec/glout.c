@@ -3228,7 +3228,7 @@ static void glsplit_note(double tg0, double tg1, double tg2)
 		       g.s_swap / g.s_n * 1000.0, g.s_lock / g.s_n * 1000.0,
 		       g.s_flip / g.s_n * 1000.0,
 		       (g.s_in + g.s_draw + g.s_swap + g.s_lock + g.s_flip) /
-		       g.s_n * 1000.0, g.frames);
+		       g.s_n * 1000.0, g.s_n);
 		g.s_swap = g.s_lock = g.s_flip = g.s_in = g.s_draw = 0;
 		g.s_n = 0;
 	}

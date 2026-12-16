@@ -12,6 +12,8 @@ int avdec_open(const char *path, double ss);
 /* 取下一帧：fd/off_y/off_c 指向解码器 dmabuf（NV12，Y/UV 同一 fd 两段）。
  * 返回 1=有帧 0=结束 -1=出错。fd 有效期至少到再取 32 帧。 */
 int avdec_next(int *fd, unsigned *off_y, unsigned *off_c);
+/* 利用帧间空档预读后续包到 deadline（秒，CLOCK_MONOTONIC）。 */
+void avdec_prefetch(double deadline);
 /* 就地跳（快进/后退用）：只在新位置重开 avformat，解码上下文与 dmabuf
  * 全部留着 —— 上屏的 DRM/GL 一个字节都不动，所以屏上停在旧帧，
  * 不会露出桌面残留。返回 0 成功。 */
@@ -32,6 +34,7 @@ static inline int avdec_open(const char *p, double s)
 { (void)p; (void)s; return -1; }
 static inline int avdec_next(int *f, unsigned *y, unsigned *c)
 { (void)f; (void)y; (void)c; return -1; }
+static inline void avdec_prefetch(double d) { (void)d; }
 static inline int avdec_seek(double s) { (void)s; return -1; }
 static inline double avdec_pts(void) { return 0; }
 static inline unsigned avdec_pitch(void) { return 0; }

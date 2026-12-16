@@ -1909,11 +1909,18 @@ do_play() {
 			#   pts < 目标的帧丢掉，画面精确从目标起 —— 音频这时反而**不能**
 			#   再 -noaccurate_seek，否则它从关键帧起、画面从目标起，
 			#   声音又超前一个 GOP（同一个病，方向反过来）。
+			# · -re 去留：以前音频 ffmpeg 一直挂 -re（按片源节拍 ~1x 供流）。
+			#   码率尖峰（>10MB/s 的 0.8s 段）时它按 1x 读根本冲不过去，
+			#   音频永远落在那段后面 2~3s 追不回来 —— 实测 n=337 起
+			#   audio_ms 从 11192 冻在 11.2s，d 一路漂到 -2262ms。
+			#   AVMODE 下音频靠 aout 闸门/背压节拍，不需要 -re：
+			#   不挂 -re，ffmpeg 把 aout ring（AOUT_RING，默认 4s）灌满为止，
+			#   码率尖峰用缓冲垫过去，落后了还能自己追回来。
 			case "${AVMODE:-0}" in
-			1) ASEEK="" ;;
-			*) ASEEK="-noaccurate_seek" ;;
+			1) ASEEK=""; AREAD="" ;;
+			*) ASEEK="-noaccurate_seek"; AREAD="-re" ;;
 			esac
-			AUDIO_SPAWN="$FFMPEG -hide_banner -loglevel warning -nostdin -y -re $ASEEK -ss {SS} $DA $AFI $HTTP_OPT $IN_FMT -i $SRC -vn -map 0:a:0 $AFA -f s16le -ar 48000 -ac 2 $AFIFO"
+			AUDIO_SPAWN="$FFMPEG -hide_banner -loglevel warning -nostdin -y $AREAD $ASEEK -ss {SS} $DA $AFI $HTTP_OPT $IN_FMT -i $SRC -vn -map 0:a:0 $AFA -f s16le -ar 48000 -ac 2 $AFIFO"
 		else
 			say "片源没有音轨，只放画面"
 			# 电视上看不见终端：屏幕上也得说一句，否则"按音量键没反应"，

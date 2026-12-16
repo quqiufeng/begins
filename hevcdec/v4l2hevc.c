@@ -5706,7 +5706,12 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 			 * 这里直接把锚点重设到当前帧，宁可跳一小段，也不让画面
 			 * 冻在最后一帧（数据面条）。
 			 */
-			if (now - due > 0.5) {
+			/* AVDEC 路不能重锚：重锚等于把画面整体往后拖，音频
+			 * 照真实时间走，卡一次就永久错开（实测卡 2.9s 后 d 恒
+			 * +2.3s）。AVDEC 有预读缓冲，读包能追上；继续丢帧，
+			 * n 快进到音频当前点，两条时间轴自然重新对齐。
+			 * 管道模式（ffmpeg -re 供流）读不快，只能重锚。 */
+			if (!use_av && now - due > 0.5) {
 				t0 = now - n / g_raw_fps;
 				printf("RAWIN: 落后 %.2fs，配速锚点重设（跳过这段）\n",
 				       now - due);
@@ -5826,12 +5831,22 @@ static int run_raw_sink(unsigned w, unsigned h, double fps)
 		tgt = due - (vo ? 0.0 : vbl_ms / 2000.0);
 		if (tgt > now) {
 			struct timespec ts;
-			double d = tgt - now;
+			double d;
 
-			ts.tv_sec = (time_t)d;
-			ts.tv_nsec = (long)((d - (double)ts.tv_sec) * 1e9);
-			nanosleep(&ts, NULL);
-		} else if (now - due > 0.5) {
+			/* 帧间空档（1080p 约 30ms）先预读后面的包：片源突发
+			 * 段（10~20MB/s）超过盒子百兆网的 10.7MB/s，现场
+			 * 读到那就卡 2.9s。留 2ms 余量给上屏。 */
+			if (use_av && tgt - now > 0.004) {
+				avdec_prefetch(tgt - 0.002);
+				now = now_s();
+			}
+			d = tgt - now;
+			if (d > 0) {
+				ts.tv_sec = (time_t)d;
+				ts.tv_nsec = (long)((d - (double)ts.tv_sec) * 1e9);
+				nanosleep(&ts, NULL);
+			}
+		} else if (!use_av && now - due > 0.5) {
 			t0 = now - n / g_raw_fps;	/* 落后太多就重新锚 */
 		}
 		if (g_raw_stop || pctl_want_exit()) break;

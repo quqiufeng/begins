@@ -18,6 +18,7 @@
 #include <libavutil/opt.h>
 
 #include <unistd.h>
+#include <time.h>
 
 #include "avdec.h"
 
@@ -43,6 +44,27 @@ static unsigned vw, vh;
 static AVFrame *keep[KEEP];
 static int keep_n, keep_i;
 
+/* ── 预读队列 ─────────────────────────────────────────────────────────
+ * 片源平均码率只有 6.2 Mbps（盒子百兆网实测 ~10.7 MB/s），但动作场面会
+ * 成串爆到 15~20 MB/s（JUL-085 10.5s 起连续几百帧 300~720 KB）：按需
+ * 读包一旦撞上这段就得原地等网络，实测第 318 帧卡 2.9s，5 帧连丢 +
+ * 之后音画永久错开 2.3s。解码/上屏每帧只花 3ms，33ms 周期里空着 ~30ms，
+ * 拿这段空闲把后面的包先读进内存（默认上限 64MB，约 80s 的片），
+ * 突发段就能靠缓冲吃掉。同线程做，不引入锁/seek 竞争：seek 时直接清队。
+ */
+#define PF_SLOTS 4096
+static AVPacket *pf_q[PF_SLOTS];
+static unsigned pf_head, pf_n;
+static size_t pf_bytes, pf_cap;
+static int pf_eof;
+static double pf_now(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
 static enum AVPixelFormat get_fmt(AVCodecContext *c, const enum AVPixelFormat *fmts)
 {
 	const enum AVPixelFormat *p;
@@ -64,8 +86,21 @@ static double tb_sec(void)
 	return av_q2d(fctx->streams[vstream]->time_base);
 }
 
+static void pf_clear(void)
+{
+	while (pf_n) {
+		av_packet_free(&pf_q[pf_head]);
+		pf_head = (pf_head + 1) % PF_SLOTS;
+		pf_n--;
+	}
+	pf_head = 0;
+	pf_bytes = 0;
+}
+
 static void avdec_free_ctx(void)
 {
+	pf_clear();
+	pf_eof = 0;
 	if (pkt) { av_packet_unref(pkt); av_packet_free(&pkt); }
 	if (frame) av_frame_free(&frame);
 	if (sw_frame) av_frame_free(&sw_frame);
@@ -153,6 +188,15 @@ int avdec_open(const char *path, double ss)
 		if (!keep[r]) goto fail;
 	}
 	draining = eof = bad_pkt = pkt_pending = io_err = 0;
+	pf_clear();
+	pf_eof = 0;
+	pf_cap = 64u << 20;
+	{
+		const char *e = getenv("AVDEC_PF_MB");
+
+		if (e && atoi(e) >= 0)
+			pf_cap = (size_t)atoi(e) << 20;
+	}
 	start_off = 0;
 	if (ss > 0) {
 		int64_t ts = (int64_t)(ss / tb_sec());
@@ -196,6 +240,8 @@ int avdec_seek(double ss)
 	bad_pkt = 0;	/* 换位置了，旧位置那次驱动失效不再代表现状 */
 	pkt_pending = 0;
 	io_err = 0;
+	pf_clear();
+	pf_eof = 0;
 	if (pkt)
 		av_packet_unref(pkt);
 	r = avformat_seek_file(fctx, vstream, INT64_MIN, ts, INT64_MAX, 0);
@@ -258,6 +304,25 @@ static int take(void)
 			int e;
 
 			if (draining) { eof = 1; return 0; }
+			if (pf_n) {
+				AVPacket *q = pf_q[pf_head];
+
+				pf_q[pf_head] = NULL;
+				pf_head = (pf_head + 1) % PF_SLOTS;
+				pf_n--;
+				pf_bytes -= (size_t)q->size;
+				av_packet_unref(pkt);
+				av_packet_move_ref(pkt, q);
+				av_packet_free(&q);
+				io_err = 0;
+				pkt_pending = 1;
+				goto send_it;
+			}
+			if (pf_eof) {
+				draining = 1;
+				avcodec_send_packet(cctx, NULL);
+				continue;
+			}
 			e = av_read_frame(fctx, pkt);
 			if (e < 0) {
 				if (e == AVERROR_EOF) {
@@ -287,6 +352,7 @@ static int take(void)
 			}
 			pkt_pending = 1;
 		}
+send_it:
 		r = avcodec_send_packet(cctx, pkt);
 		if (r == AVERROR(EAGAIN))
 			continue;	/* 先收帧，包留着下一轮再送（不丢） */
@@ -335,6 +401,45 @@ static int take(void)
 	}
 	keep_frame(frame);
 	return 1;
+}
+
+/* 预读到 deadline（墙钟秒）：利用帧间空档把包先拉进内存。
+ * 只在解码器需要新包的间隙跑，不碰解码器/上屏状态。 */
+void avdec_prefetch(double deadline)
+{
+	if (!fctx || !cctx || draining || pf_eof)
+		return;
+	while (pf_n < PF_SLOTS && pf_bytes < pf_cap) {
+		AVPacket *q;
+		int e;
+
+		if (pf_now() >= deadline)
+			return;
+		q = av_packet_alloc();
+		if (!q)
+			return;
+		e = av_read_frame(fctx, q);
+		if (e == AVERROR_EOF) {
+			av_packet_free(&q);
+			pf_eof = 1;
+			return;
+		}
+		if (e < 0) {
+			av_packet_free(&q);
+			if (io_err++ == 0)
+				fprintf(stderr, "AVDEC: 预读出错 %s，下一轮再试\n",
+					av_err2str(e));
+			return;
+		}
+		if (q->stream_index != vstream) {
+			av_packet_free(&q);
+			continue;
+		}
+		pf_q[(pf_head + pf_n) % PF_SLOTS] = q;
+		pf_n++;
+		pf_bytes += (size_t)q->size;
+		io_err = 0;
+	}
 }
 
 int avdec__fd;
