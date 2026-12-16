@@ -141,31 +141,28 @@ function M:draw_top(ren, fs, W, sdl)
 	local namew = self.ttf.width(bold, name, t.font_title)
 	local path_x = bx + badge + 12 + namew + 14
 	local path_y = math.floor(h / 2) - t.font_small / 2
-	-- 右侧：条目数
+	-- 右侧：条目数 + 当前时间（秒级，动态）。
+	-- 时间是用户要盯的那个，贴右上角；条目数让到它左边 16px。
+	local tm = clock_text()
+	local tmw = self.ttf.width(self.font, tm, t.font_small)
 	local cnt = ("%d 项"):format(fs:count())
 	local cntw = self.ttf.width(self.font, cnt, t.font_small)
+	local cnt_x = W - t.padding - tmw - 16
 
 	self.ttf.draw(ren, self.font, cnt, t.font_small,
-		W - t.padding, path_y, t.text_dim, "right")
+		cnt_x, path_y, t.text_dim, "right")
+	self.ttf.draw(ren, self.font, tm, t.font_small,
+		W - t.padding, path_y, t.text, "right")
 
-	-- 中央：盒子 IP + 当前时间（秒级，动态）
+	-- 中央：盒子 IP
 	local ip = self:ip() or "无网络"
 	local cip = self.ttf.width(self.font, ip, t.font_small)
-	local ctm = self.ttf.width(self.font, clock_text(), t.font_small)
-	local csep = 16
-	local cx = math.floor((W - (cip + csep + ctm)) / 2)
+	local cx = math.floor((W - cip) / 2)
 	local cy = path_y
+	local right_start = cnt_x - cntw - 12
 	-- 窄屏（720/800 宽那种小显示器）三块会叠在一起：中间块先让位，
-	-- 再不够就砍路径面包屑，最后连 IP/时钟都不画——宁可不显示，不要叠字。
-	local center_right = cx + cip + csep + ctm
-
-	if cx < path_x then
-		-- 中间块挤到左边了：先试右对齐摆放
-		cx = W - t.padding - cntw - 12 - (cip + csep + ctm)
-		center_right = cx + cip + csep + ctm
-	end
-
-	local show_center = cx > path_x and center_right < W - t.padding - cntw - 12
+	-- 再不够就砍路径面包屑，最后连 IP 都不画——宁可不显示，不要叠字。
+	local show_center = cx > path_x and cx + cip < right_start
 	-- 虚拟路径不是给人看的：home: →「应用」，apps: →「全部应用」
 	local shown_dir = fs.dir
 
@@ -175,7 +172,7 @@ function M:draw_top(ren, fs, W, sdl)
 		shown_dir = self.cfg.apps_label or "全部应用"
 	end
 	local show_path = path_x + self.ttf.width(self.font, shown_dir, t.font_small) + 12 <
-		(show_center and cx or (W - t.padding - cntw - 12))
+		(show_center and cx or right_start)
 
 	if show_path then
 		self.ttf.draw(ren, self.font, shown_dir, t.font_small,
@@ -184,11 +181,6 @@ function M:draw_top(ren, fs, W, sdl)
 	if not show_center then return end
 
 	self.ttf.draw(ren, self.font, ip, t.font_small, cx, cy, t.text_dim, "left")
-	-- 中间一道竖线分隔，别用中文字符占宽
-	sdl.fill(ren, cx + cip + math.floor(csep / 2), cy + 2, 1,
-		t.font_small - 2, t.border, 255)
-	self.ttf.draw(ren, self.font, clock_text(), t.font_small,
-		cx + cip + csep, cy, t.text, "left")
 end
 
 local HINTS = {
