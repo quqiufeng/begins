@@ -83,23 +83,35 @@ cp -a "$SRC/boot/dtb/allwinner/." "${R}/boot/dtb/allwinner/"
 echo "  $(ls "${R}/boot/dtb/allwinner/"*.dtb | wc -l) 个"
 
 echo "== 4. 模块 =="
-rm -rf "${R}/lib/modules/$KVER"
-mkdir -p "${R}/lib/modules"
-cp -a "$SRC/lib/modules/$KVER" "${R}/lib/modules/"
-echo "  $(find "${R}/lib/modules/$KVER/kernel" -name '*.ko' | wc -l) 个 .ko"
+if [ -d "$SRC/lib/modules/$KVER" ]; then
+  rm -rf "${R}/lib/modules/$KVER"
+  mkdir -p "${R}/lib/modules"
+  cp -a "$SRC/lib/modules/$KVER" "${R}/lib/modules/"
+  echo "  $(find "${R}/lib/modules/$KVER/kernel" -name '*.ko' | wc -l) 个 .ko"
+  if [ -n "$R" ]; then
+    depmod -b "$R" -a "$KVER"
+  else
+    depmod -a "$KVER"
+  fi
+  echo "  modules.dep $(wc -l < "${R}/lib/modules/$KVER/modules.dep") 行"
+else
+  # 2026-12-17 起内核全内建（25 个实载模块 =y，Image 55.8 MB），包里没有 .ko。
+  # 目标上若还留着上一版的 /lib/modules/$KVER，udev 会去加载同名旧 .ko
+  # （实测重启后 lsmod 残留 joydev / tcp_bbr Device busy），必须删干净。
+  if [ -d "${R}/lib/modules/$KVER" ]; then
+    rm -rf "${R}/lib/modules/$KVER"
+    echo "  包内无模块（全内建）→ 已删目标上旧的 /lib/modules/$KVER"
+  else
+    echo "  包内无模块（全内建），目标也没有 /lib/modules/$KVER"
+  fi
+  rmdir "${R}/lib/modules" 2>/dev/null || true
+  echo "  注意：/etc/modules-load.d/ 里点名旧模块的 conf 会在开机报 Exec format error，清掉"
+fi
 
 echo "== 5. EDID 固件 =="
 mkdir -p "${R}/lib/firmware/edid"
 cp -a "$SRC/lib/firmware/edid/." "${R}/lib/firmware/edid/"
-echo "  benq-qhd.bin $(md5sum "${R}/lib/firmware/edid/benq-qhd.bin" | cut -c1-16)"
-
-echo "== 6. depmod =="
-if [ -n "$R" ]; then
-  depmod -b "$R" -a "$KVER"
-else
-  depmod -a "$KVER"
-fi
-echo "  modules.dep $(wc -l < "${R}/lib/modules/$KVER/modules.dep") 行"
+echo "  benq-qhd.bin $(md5sum "${R}/lib/firmware/edid/benq-qhd.bin" | cut -c1-16) / 池 $(ls "${R}/lib/firmware/edid/pool" 2>/dev/null | wc -l) 个"
 
 if [ "$BOOT_SCR" = 1 ]; then
   echo "== 7. boot.cmd / boot.scr =="
