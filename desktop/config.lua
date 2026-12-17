@@ -52,9 +52,11 @@ M.qr_paths = {
 	qr_remote = env("DESKTOP_REMOTE_QR_PATH", "/tmp/desktop-qr-remote.png"),
 }
 
--- 本机代理口（chromium 的 --proxy-server 用）。
+-- 本机代理口（**仅在没走 TUN 时**给 chromium 的 --proxy-server 用）。
 -- 不是 7890：盒上的 mihomo 是 digilink 装的 Mihomo Meta，混合口听 2080
 -- （clash 老默认才是 7890）。要换口用 DESKTOP_PROXY 覆盖。
+-- 12-17 起 123 上 atlas 走真 TUN（atlas_tun 网卡在），全网流量透明走代理，
+-- 浏览器不再需要 --proxy-server —— 见下面 cmd 里的 exists("/sys/class/net/atlas_tun")。
 M.proxy = env("DESKTOP_PROXY", "http://127.0.0.1:2080")
 
 -- ---------- NAS（WebDAV）----------
@@ -481,10 +483,12 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 				.. "--disable-background-networking --disable-sync "
 				.. "--disable-breakpad --disable-domain-reliability "
 				.. "--metrics-recording-only --no-first-run --no-default-browser-check "
-				-- 代理：盒上 mihomo 的混合口在跑，走它才能开 youtube/github；
-				-- 端口别写死 7890：digilink 的 mihomo 实际听 2080（ss -ltnp 实测），
-				-- 写错的后果是 chromium 往一个没人的端口发 CONNECT，页面卡死白屏。
-				.. "--proxy-server=" .. M.proxy .. " "
+				-- 代理：atlas 走 TUN 时（atlas_tun 网卡存在）流量在路由层就被接管，
+				-- 浏览器不用也不该再加 --proxy-server（多一跳、且 atlas 没起时
+				-- 往一个没人的 2080 发 CONNECT 直接白屏）。
+				-- 没 TUN 的盒子（内核没 tun.ko）才退回系统代理口：
+				-- 端口别写死 7890，digilink 的 mihomo 实际听 2080（ss -ltnp 实测）。
+				.. (exists("/sys/class/net/atlas_tun") and "" or ("--proxy-server=" .. M.proxy .. " "))
 				-- keybd 的 browser app 要读当前 url 才能判断「回首页 / 退出」：
 				-- 只监听 127.0.0.1，不对外网暴露
 				.. "--remote-debugging-port=9222 "

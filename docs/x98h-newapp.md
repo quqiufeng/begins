@@ -423,14 +423,16 @@ ws.send_frame(lib.jenc({ id = 1, method = "Runtime.evaluate",
 
 ```sh
 chromium --headless=new --no-sandbox --remote-debugging-port=9223 \
-  --user-data-dir=/tmp/cdp-hl --disable-dev-shm-usage \
-  --proxy-server=http://127.0.0.1:2080 about:blank &
+  --user-data-dir=/tmp/cdp-hl --disable-dev-shm-usage about:blank &
 curl -s 127.0.0.1:9223/json/version            # 实测同样 156，可用
 luajit /opt/desktop/deploy/cdp_do.lua https://example.com "document.title" 9223
 #   [js] Example Domain
 ```
 
-- `--proxy-server` 要给 `M.proxy`（mihomo 2080），否则 youtube/github 白页（写死 7890 的坑见 `config.lua` 注释）。
+- **12-17 起不用 `--proxy-server`**：123 上 atlas 走真 TUN（`atlas_tun` 网卡在），
+  流量在路由层就被接管。实测无头 `chromium --dump-dom https://ipinfo.io/country` → `HK`。
+  桌面那份 `config.lua` 的浏览器 cmd 也按 `exists("/sys/class/net/atlas_tun")` 动态决定：
+  有 TUN 就**不加** `--proxy-server`，没 TUN 的盒子才退回 `M.proxy`（2080）。
 - headless 的 `--user-data-dir` 是空 profile，**没有登录态**。要带登录态：用桌面那份 9222，
   或复制默认 profile——**先停浏览器再 cp**，别拷正在写的 sqlite（拿到半截库）。
 - 端口一律只 127.0.0.1；远程看页面走 `ssh -L 9222:127.0.0.1:9222 root@192.168.1.125`。
@@ -595,7 +597,8 @@ local MENU = { ["连接代理"]=1, ["节点列表"]=2, ["测速"]=3, ["IPv6 代�
    真机证据：`atlas-state` 里 `TUN=开启`、`ip link` 出现 `atlas_tun`（mtu 9000）、
    裸 `curl https://ipinfo.io/country`（不带 `-x`）→ `HK`、google 302 0.5s。
    若哪天重建 `/lib/modules` 把 `tun.ko` 冲掉，加回 `Environment=ATLAS_TUN=no` 退回系统代理口
-   `127.0.0.1:2080`（chromium 的 `--proxy-server` 本来就是这个口，见 `/opt/desktop/config.lua` 的 `M.proxy`）。
+   `127.0.0.1:2080`（此时 `config.lua` 会自动把 `--proxy-server=M.proxy` 加回浏览器的 cmd，见上面
+   `exists("/sys/class/net/atlas_tun")`；有 TUN 时不加，浏览器直连由 TUN 接管）。
    另：`atlas-cli proxy-port` 恒 rc=1、不写 `.proxy-port`，端口看 `atlas-state` 或 `ss -lntp`。
    盒上还有个**旧的 `mihomo.service`**（`/opt/mihomo/mihomo-arm64`，7890/9090，enabled）——
    12-17 已 `disable --now`，别再让它和 atlas 的 mihomo 抢口；
