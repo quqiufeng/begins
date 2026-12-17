@@ -967,6 +967,10 @@ end
 -- 深度**必须给到 30**：微信 4.1 的聊天区控件（底栏 5 个图标 / Send / 输入框 /
 -- 会话标题）挂在无障碍树 13~20 层，卡在 12 层就只剩左栏 tab —— 表现是「a11y
 -- 里找不到 Send File」，然后退回像素路径（2026-12-17 实测，见 docs/wechat.md §14）。
+-- 快照复用窗口：整棵树一次 ~2.2s（D-Bus 延迟主导），一个窗口内所有查询共用
+-- 快照（header_is / list_item_a11y / bar_pt_a11y / input_pt 都不再各扫一遍）。
+local A11Y_TTL = 1000
+
 local function a11y_rect(names, opts)
   local m = a11y()
   if not m then return nil end
@@ -975,6 +979,7 @@ local function a11y_rect(names, opts)
   for _, nm in ipairs(names) do
     local rr = m.locate({ app = opts.app or "wechat", role = opts.role or "button",
                           name = nm, showing = true, exact = opts.exact,
+                          ttl_ms = opts.ttl_ms or A11Y_TTL,
                           max = opts.max or 8000, depth = opts.depth or 30 })
     if rr and rr.cx and rr.cx > 0 and rr.cy and rr.cy > 0 then return rr, nm end
   end
@@ -988,6 +993,7 @@ local function a11y_all(opts)
   opts = opts or {}
   local list = m.locate_all({ app = opts.app or "wechat", role = opts.role,
                               name = opts.name, exact = opts.exact, showing = true,
+                              ttl_ms = opts.ttl_ms or A11Y_TTL,
                               max = opts.max or 8000, depth = opts.depth or 30 })
   return list
 end
@@ -2175,6 +2181,40 @@ end
 local NAME_ALIAS = {
   ["文件传输助手"] = { "file transfer", "filetransfer" },
 }
+-- 会话列表行：AT-SPI 里 `list "Chats"` 的每个 `list item` 名字是
+-- 「会话名 + Pinned to top + 预览 + 时间」（123 实测：
+--   list item "File Transfer Pinned to top [Photo]  14:11 "
+--   list item "出国冲浪群5👀 Pinned to top 小助手: 好了 14:37 Mute Notifications "
+-- ），会话名一定在最前面 → 用**前缀**比对，不用 name_hit 的双向 find
+-- （双向 find 会让「abc」命中别人预览里的 abc，点错人）。
+local function list_item_name_match(item_name, want)
+  local t = tostring(item_name or ""):lower()
+  -- 去掉可能的前导未读数/标记
+  t = t:gsub("^%s*%d+%s+", "")
+  local names = { want:lower() }
+  for _, a in ipairs(NAME_ALIAS[want] or {}) do names[#names + 1] = a:lower() end
+  for _, n in ipairs(names) do
+    if n ~= "" and t:sub(1, #n) == n then return true end
+  end
+  return false
+end
+
+local function list_item_a11y(name)
+  local list = a11y_all({ role = "list item", depth = 30, max = 8000 })
+  if not list then return nil end
+  local r = win()
+  if not r then return nil end
+  local sbm = sb_now() or G.SB
+  for _, rr in ipairs(list) do
+    -- 只要会话列表（左栏）里的行：聊天区消息气泡也是 list item
+    if rr.cx > r.x and rr.cx < r.x + sbm and rr.cy > r.y + 70
+       and list_item_name_match(rr.name, name) then
+      return rr
+    end
+  end
+  return nil
+end
+
 local function name_hit(text, name)
   if not text or not name or text == "" or name == "" then return false end
   local t = text:lower()
@@ -2214,7 +2254,9 @@ function header_is(name)
   --    label "File Transfer" [417,47 78x19]）。结构定位零截图、零 OCR，
   --    wait_header 那种 250ms 轮询才跑得动（OCR 一次 0.6~1.2s，轮两下就超时）。
   do
-    local list = a11y_all({ role = "label" })
+    -- 走快照（A11Y_TTL=1000ms）：整棵树一次 ~2.2s，同窗口内的第二问 2ms。
+    -- wait_header 250ms 一轮就靠这个复用才跑得动（否则第一轮就超时）。
+    local list = a11y_all({ role = "label", ttl_ms = A11Y_TTL })
     if list then
       local r = win()
       local sbm = sb_now() or G.SB
@@ -2666,6 +2708,32 @@ function M.open(name)
   if cid and sk then
     os.execute(string.format("SWAYSOCK=%s timeout 3 swaymsg '[con_id=%d] focus' >/dev/null 2>&1", sk, cid))
     ffi.C.usleep(150000)
+  end
+
+  -- ① AT-SPI 结构定位（首选）：会话列表里按**行名前缀**找到那一行，点它中心。
+  --    不靠「置顶第一行」的固定行位，也不 OCR：行被顶掉/重排/列表滚动了都还在。
+  --    点击 x 取行内 120px（原 sb*0.45 那个位置，落在会话名上而不是头像）。
+  local a11y_tried = false
+  do
+    local rr = list_item_a11y(name)
+    if rr then
+      local px = rr.x + math.min(120, math.floor(rr.w / 2))
+      trace("open %q：a11y 命中 list item %q [%d,%d %dx%d] → 点 %d,%d",
+        name, rr.name, rr.x, rr.y, rr.w, rr.h, px, rr.cy)
+      a11y_tried = true
+      M.click(px, rr.cy, "row")
+      if wait_header(name) then
+        trace("open %q：a11y 点中，标题已对上", name)
+        return true
+      end
+      -- 已经点过一行了：下面两条路（固定第 1 行 / OCR 候选）都会再点一次，
+      -- 同一行两下 = 双击 → 微信单开一扇独立会话窗把主窗顶掉（§9.1）。
+      -- 所以这里直接判失败，不补第二下，让人来看日志。
+      trace("open %q：a11y 点了 %q 但标题没对上，不补第二下，直接报失败", name, rr.name)
+      return false
+    else
+      trace("open %q：a11y 会话列表里没这一行（退像素/OCR 认名）", name)
+    end
   end
 
   -- 文件传输助手是置顶的第一行，行位固定（§3：行矩形 y=81..145，中心 113），

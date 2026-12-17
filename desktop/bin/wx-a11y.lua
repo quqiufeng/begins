@@ -176,6 +176,24 @@ end
 local ST_SHOWING, ST_VISIBLE, ST_ENABLED = 25, 30, 8
 local COORD_SCREEN = 0
 
+-- 单调毫秒（clock_gettime CLOCK_MONOTONIC）；取不到就退回 os.time 粗粒度
+local now_ms
+do
+    local ok = pcall(ffi.cdef, [[
+        struct lite_ts { long tv_sec; long tv_nsec; };
+        int clock_gettime(int clk_id, struct lite_ts *tp);
+    ]])
+    now_ms = function()
+        if ok then
+            local ts = ffi.new("struct lite_ts[1]")
+            if ffi.C.clock_gettime(1, ts) == 0 then
+                return tonumber(ts[0].tv_sec) * 1000 + math.floor(tonumber(ts[0].tv_nsec) / 1e6)
+            end
+        end
+        return os.time() * 1000
+    end
+end
+
 local function new_err() return ffi.new("GError*[1]") end
 local function err_msg(err)
     local e = err[0]
@@ -392,9 +410,13 @@ local function fmt_node(info, args)
     return table.concat(parts, " ")
 end
 
+-- 单个节点的描述。默认**不取 rect/actions**：整棵树 1000+ 节点时，每个节点多一次
+-- Extents/Action 的 D-Bus 往返就把一次 locate 拖到 5s+（实测 5.6s，header_is 的
+-- 250ms 轮询直接超时）。rect 只在**命中时**取（find_matches 的 m.rect），
+-- actions 只有 tree/find 要显示时才取。
 local function describe(acc, args)
     local info = { name = get_name(acc), role = get_role(acc) }
-    info.rect = get_rect(acc)
+    if args.rect ~= false then info.rect = get_rect(acc) end
     if args.actions ~= false then info.actions = get_actions(acc) end
     if args.states or args.showing then info.states = get_states(acc) end
     return info
@@ -474,6 +496,63 @@ actions.tree = function(args)
     return table.concat(lines, "\n")
 end
 
+-- ── 共享树快照 ───────────────────────────────────────────────────────────
+-- 整棵树 1100+ 节点，每个节点 1~3 次 D-Bus 往返 → 每扫一次实测 2.2s（D-Bus 延迟
+-- 主导，CPU 才 0.67s）。wx.lua 的 wait_header 250ms 一轮、open() 一次要问三遍
+-- （会话行、标题、底栏），逐次全扫必然超时。
+-- 做法：一次遍历只把「有用的 role」（label/button/text/list item…）连 name/rect/
+-- showing 一起记进快照，其它容器节点只花一次 Role 往返；快照按 TTL 复用，
+-- 之后 header_is / list_item_a11y / bar_pt_a11y 全部 0ms 命中同一个快照。
+local MATCH_CACHE = {}
+local SNAP_CACHE = {}
+local SNAP_ROLES = {
+    label = true, button = true, ["push button"] = true, ["toggle button"] = true,
+    ["check box"] = true, ["radio button"] = true, ["list item"] = true,
+    list = true, text = true, entry = true, ["tool bar"] = true,
+    ["menu item"] = true, ["combo box"] = true, ["page tab"] = true,
+    ["table cell"] = true, ["tree item"] = true, ["text frame"] = true,
+}
+
+local function build_snapshot(app, a, ttl)
+    local key = tostring(app.pid or "") .. "|" .. tostring(app.name or "")
+    ttl = tonumber(ttl) or 0
+    local hit = SNAP_CACHE[key]
+    if hit and ttl > 0 and (now_ms() - hit.ts) <= ttl then return hit end
+    local nodes = {}
+    local total = traverse(app.acc, { max = a.max or 8000, depth = a.depth or 30 },
+        function(acc, path, depth)
+            local role = get_role(acc)
+            if not SNAP_ROLES[role] then return false end
+            local st = get_states(acc)
+            local name = get_name(acc)
+            local rec = get_rect(acc)
+            nodes[#nodes + 1] = { path = path == "" and "root" or path, role = role,
+                name = name, rect = rec, showing = st.showing and true or false,
+                depth = depth }
+            return false
+        end)
+    local snap = { ts = now_ms(), nodes = nodes, scanned = total }
+    if ttl > 0 then SNAP_CACHE[key] = snap end
+    return snap
+end
+
+local function snap_query(snap, a)
+    local role_m, e1 = matcher(a.role, a.re)
+    if e1 then return nil, e1 end
+    local name_m, e2 = matcher(a.name, a.re, a.exact)
+    if e2 then return nil, e2 end
+    local only_showing = a.showing == true
+    local out = {}
+    for _, nd in ipairs(snap.nodes) do
+        if (not only_showing or nd.showing)
+            and (not role_m or role_m(nd.role))
+            and (not name_m or name_m(nd.name)) then
+            out[#out + 1] = nd
+        end
+    end
+    return out
+end
+
 local function find_matches(args, limit)
     local app, err, list = pick_app(args)
     if not app then return nil, "a11y find: " .. err .. "\n" .. (list and fmt_apps(list) or "") end
@@ -486,17 +565,43 @@ local function find_matches(args, limit)
     if not role_m and not name_m then return nil, "a11y find: role 和 name 至少给一个" end
     local out = {}
     local only_showing = args.showing == true
-    local total = traverse(app.acc, args, function(acc, path, depth)
-        local info = describe(acc, args)
-        if only_showing and not (info.states and info.states.showing) then return false end
-        local ok = true
-        if role_m and not role_m(info.role) then ok = false end
-        if ok and name_m and not name_m(info.name) then ok = false end
-        if ok then
-            out[#out + 1] = { path = path == "" and "root" or path, depth = depth, info = info }
+    -- 遍历时不要 rect（每个节点一次 Extents 往返太贵），命中后才补；动作表同理
+    local trav = {}
+    for k, v in pairs(args) do trav[k] = v end
+    trav.rect = false
+    trav.actions = args.actions or false
+    -- 缓存键/时长：整棵树一次 ~2-3s（1000+ 节点、每节点 2 次 D-Bus 往返）。
+    -- wait_header 那种 250ms 轮询必须有缓存兜底，否则一轮就超时。
+    local ttl = tonumber(args.ttl_ms) or 0
+    local ckey
+    if ttl > 0 then
+        ckey = table.concat({ tostring(app.pid or ""), tostring(app.name or ""),
+            tostring(args.role or ""), tostring(args.name or ""),
+            tostring(args.exact == true), tostring(only_showing),
+            tostring(args.depth or 30), tostring(args.max or 3000) }, "|")
+        local hit = MATCH_CACHE[ckey]
+        if hit and (now_ms() - hit.ts) <= ttl then
+            return { app = app, matches = hit.matches, scanned = hit.scanned }, nil
         end
+    end
+    local total = traverse(app.acc, trav, function(acc, path, depth)
+        -- 先判 role 再取名：非命中的节点省掉一次 Name 往返（实测省 ~40%）
+        local role = get_role(acc)
+        if role_m and not role_m(role) then return false end
+        local info = { role = role }
+        if args.states or args.showing then
+            info.states = get_states(acc)
+            if only_showing and not info.states.showing then return false end
+        end
+        info.name = get_name(acc)
+        if name_m and not name_m(info.name) then return false end
+        out[#out + 1] = { path = path == "" and "root" or path, depth = depth,
+                          info = info, rect = get_rect(acc) }
         return false
     end)
+    if ttl > 0 and ckey then
+        MATCH_CACHE[ckey] = { ts = now_ms(), matches = out, scanned = total }
+    end
     return { app = app, matches = out, scanned = total }, nil
 end
 
@@ -635,15 +740,32 @@ function M.locate(args)
     for k, v in pairs(args) do a[k] = v end
     a.max = tonumber(a.max) or 3000
     a.depth = tonumber(a.depth) or 30
-    local t, rerr = resolve_target(a)
-    if not t then return nil, rerr end
-    local sc = a._scale or resolve_scale(t.app, a)
-    local rr = real_rect(get_rect(t.acc), sc)
+    if a.path and a.path ~= "" then
+        local t, rerr = resolve_target(a)
+        if not t then return nil, rerr end
+        local sc = a._scale or resolve_scale(t.app, a)
+        local rr = real_rect(get_rect(t.acc), sc)
+        if not rr then return nil, "a11y.locate: 节点没有 extents" end
+        rr.scale, rr.name, rr.role, rr.path = sc, get_name(t.acc), get_role(t.acc), t.path
+        return rr
+    end
+    if not a.role and not a.name then
+        return nil, "a11y.locate: 需要 path 或 role/name 之一"
+    end
+    local app, perr = pick_app(a)
+    if not app then return nil, "a11y: " .. tostring(perr) end
+    local snap = build_snapshot(app, a, a.ttl_ms)
+    local hits, qerr = snap_query(snap, a)
+    if not hits then return nil, "a11y.locate: " .. tostring(qerr) end
+    if #hits == 0 then
+        return nil, ("a11y: 没匹配到（app=%s role=%s name=%s）"):format(
+            quote(app.name or ""), tostring(a.role), tostring(a.name))
+    end
+    local nd = hits[1]
+    local sc = a._scale or resolve_scale(app, a)
+    local rr = real_rect(nd.rect, sc)
     if not rr then return nil, "a11y.locate: 节点没有 extents" end
-    rr.scale = sc
-    rr.name = get_name(t.acc)
-    rr.role = get_role(t.acc)
-    rr.path = t.path
+    rr.scale, rr.name, rr.role, rr.path = sc, nd.name, nd.role, nd.path
     return rr
 end
 
@@ -659,19 +781,18 @@ function M.locate_all(args)
     for k, v in pairs(args) do a[k] = v end
     a.max = tonumber(a.max) or 8000
     a.depth = tonumber(a.depth) or 30
-    local res, ferr = find_matches(a, 1000000)
-    if not res then return nil, ferr end
-    local sc = a._scale or resolve_scale(res.app, a)
+    local app, perr = pick_app(a)
+    if not app then return nil, "a11y locate_all: " .. tostring(perr) end
+    local snap = build_snapshot(app, a, a.ttl_ms)
+    local hits, qerr = snap_query(snap, a)
+    if not hits then return nil, "a11y locate_all: " .. tostring(qerr) end
+    local sc = a._scale or resolve_scale(app, a)
     local out = {}
-    for _, mm in ipairs(res.matches) do
-        local acc = walk_path(res.app.acc, mm.path)
-        if acc ~= nil then
-            local rr = real_rect(get_rect(acc), sc)
-            if rr then
-                rr.scale, rr.name, rr.role, rr.path =
-                    sc, get_name(acc), get_role(acc), mm.path
-                out[#out + 1] = rr
-            end
+    for _, nd in ipairs(hits) do
+        local rr = real_rect(nd.rect, sc)
+        if rr then
+            rr.scale, rr.name, rr.role, rr.path = sc, nd.name, nd.role, nd.path
+            out[#out + 1] = rr
         end
     end
     return out, nil

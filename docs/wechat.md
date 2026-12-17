@@ -1263,3 +1263,45 @@ Wayland 下 GTK/Qt 拿不到全局坐标，**非 (0,0) 的窗口报出来是窗�
 自检：`luajit /opt/desktop/bin/wx.lua probe` 现在打 a11y 段，
 输出「落点 输入框(842,1347) 文件夹(503,1409) Send(1233,1408)（a11y）」+「常量与实测一致」；
 `wx.lua a11y` 直接列全树（`wx.lua a11y Send` 按名字过滤）。
+
+### 14.8 性能：一次遍历的快照 + TTL 复用（解决「每问一次全树 2.2s」）
+
+问题：无障碍树 1100+ 节点，**每个节点 1~3 次 D-Bus 往返**（Role/Name/Extents/States），
+一次全树扫描实测 2.2s wall（CPU 才 0.67s，全在等 Qt 的 accessibled 桥）。而 `wx.lua`
+一次 `open` 要问三遍（会话行 / 标题 / 底栏），`wait_header` 还是 250ms 一轮 —— 逐次
+全扫必然第一轮就超时（实测 `open` 点了行却 `wait_header` 超时）。
+
+做法（`desktop/bin/wx-a11y.lua`）：
+
+1. **`build_snapshot(app, args, ttl)`**：一次 traverse，对每个节点只取 Role；只有
+   role 在 `SNAP_ROLES`（label/button/push button/text/list item/list/tool bar/
+   entry/menu item/combo box/page tab/table cell/tree item/text frame…）里的
+   才继续取 States+Name+Extents，记进 `nodes[]`（含 path/role/name/rect/showing）。
+   容器类节点（filler/panel/frame）一次往返就过，省掉 2/3 的调用。
+2. **`SNAP_CACHE[pid|app]` + `ttl_ms`**：`wx.lua` 侧 `A11Y_TTL = 1000`，
+   `a11y_rect` / `a11y_all` 默认带上 → 同一窗口内 `header_is`、`list_item_a11y`、
+   `bar_pt_a11y`、`input_pt` 共用同一份快照。实测：建快照 1.07s CPU / ~2.2s wall，
+   **同窗口内后续查询 2ms**。
+3. `M.locate` / `M.locate_all` 改为查快照（`path=` 那条路仍走 walk_path）；
+   `actions.find/tree` 的 CLI 调试路径保持原样（要显示 actions/states）。
+4. 顺带：`find_matches` 里 role 先判、命中才取 name（非命中节点省一次 Name 往返，
+   约 -40%）。
+
+注意 TTL 是有代价的：**1s 内的界面变化看不见**（刚点完一行、1s 内查标题可能还是旧值）。
+`wait_header` 的轮询因此天然要跨 1~2 个 TTL 周期才看到新标题，别把轮询超时压到 1s 内。
+
+### 14.9 `open` 走 a11y：按会话行**名字前缀**点，不靠「置顶第一行」
+
+`list_item_a11y(name)` → `a11y_all{role="list item"}`，再按屏幕区域筛
+（cx 在左栏 `r.x..r.x+sbm` 且 cy > r.y+70 —— 聊天区的消息气泡也是 list item），
+行名形如 `"File Transfer Pinned to top [Photo]  14:11 "`，**会话名一定在最前**，
+所以用 `list_item_name_match` 前缀比对（+ `NAME_ALIAS`），不用双向 find
+（双向 find 会让「abc」命中别人预览里的 abc，点错人）。点 `rr.x + min(120, w/2)`
+（落在会话名上，不是头像），然后 `wait_header(name)`。
+
+**点到行但标题没对上时不再补第二下**：下面还有「固定第 1 行」和「OCR 认名」两条路，
+各自会再点一次 → 同一行两下 = 双击 → 微信单开独立会话窗把主窗顶掉（§9.1）。
+所以 a11y 分支失败就 `return false`，日志里写清点了哪行。
+
+验收（123，2026-12-17 17:1x）：`wx.lua open 文件传输助手` → `open ok` 4.4s；
+`wx.lua send 文件传输助手 "…"` → `send ok ts=…` 6.0s；`wx.lua probe` → 常量与实测一致。
