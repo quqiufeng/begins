@@ -1477,4 +1477,8 @@ box 用户。新盒子顺序：先 `tools/pack-wechat.sh` 装 `/opt/wechat`，�
 - `/usr/bin/wechat` 软链不在 deb 文件清单里（是 deb `postinst` 里 `ln -snf` 建的），
   `pack-wechat.sh` 自己补进包（`usr/bin/wechat -> /opt/wechat/wechat`）
 
+**NAS 留档**：包同时传到 NAS WebDAV `http://192.168.1.53:5005/sata11-18072858035/app/`
+（`wechat-4.1.13.29-arm64-20261217.tar.xz`，64575512 字节，sha256 `b8e8a822…cdfa00`，
+回读比对一致）。新盒子直接 `curl -u <nas用户> -O <URL>` 拉下来解即可。
+
 需要小程序/视频号的那种盒子：别用这个包，照 `chrome.md` §16.3 拉官方 deb（会带回 718M 含浏览器内核）。
