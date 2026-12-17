@@ -540,6 +540,20 @@ local function place_win(win)
       tw and (tw .. "x" .. th) or "keep", tx, ty, ok and "ok" or "FAILED")
 end
 
+-- 登录成功那一刻 Qt 会自己把窗口撑成整屏（2560x1440），必须在退出前按回
+-- 左列整格（50%x100%），否则 lite 右半栏被盖住 —— 所以收工前反复摆几次。
+local function settle_main()
+  for i = 1, 6 do
+    local w = wechat_win()
+    place_win(w)
+    if w and w.rect and w.wrect and w.wrect.width >= 400
+       and math.abs((w.rect.width or 0) - w.wrect.width / 2) <= 4 then
+      return
+    end
+    sleep(0.4)
+  end
+end
+
 -- grim 要 WAYLAND_DISPLAY。这里只有一条规矩：**连接一次验活**，不猜顺序、
 -- 不看时间戳、不信任继承来的 env。
 --
@@ -1433,6 +1447,7 @@ local function main(argv)
         -- 才收工，中间隔 1 秒，真主界面稳得住，过渡帧会掉回 WAIT。
         main_hits = main_hits + 1
         if main_hits >= 2 or only_state then
+          if not ppm_in then settle_main() end
           emit("result", { ok = true, code = 0, state = "MAIN", msg = "已进入主界面" })
           key:close()
           return 0
@@ -1538,6 +1553,7 @@ local function main(argv)
         last = st
       end
       if st == "MAIN" then
+        if not ppm_in then settle_main() end
         emit("result", { ok = true, code = 0, state = "MAIN", msg = "已进入主界面" })
         key:close()
         return 0
@@ -1548,6 +1564,7 @@ local function main(argv)
   -- 点了按钮、画面已到 MAIN：这就是成功，别报「超时」。
   -- （2026-12-09 实测踩过：break 出循环后 last=MAIN 却走到这里，ok=false 骗人）
   if st == "MAIN" then
+    if not ppm_in then settle_main() end
     emit("result", { ok = true, code = 0, state = "MAIN", msg = "已进入主界面" })
     key:close()
     return 0

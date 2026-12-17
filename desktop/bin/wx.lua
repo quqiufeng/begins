@@ -2245,6 +2245,17 @@ function M.copy_last(name)
       return nil
     end
   end
+
+  -- 快路（进会话之后再试一次）：上面那次是「人已经在会话里」才跑；
+  -- 刚 open 进来时 header_is 在前，所以这里补一发 AT-SPI 直读，命中就不碰键鼠。
+  do
+    local t = last_msg_a11y(name)
+    if t and t ~= "" then
+      trace("copy a11y 直读（open 后，%dB）：%s", #t, t:gsub("[\r\n]", " "):sub(1, 60))
+      return t
+    end
+    trace("copy a11y 没读到气泡（open 后），落回右键复制")
+  end
   -- 重试上限 2 轮 = 最多 4 次鼠标事件（2 次右键 + 2 次左键）。
   -- 早先是 3 轮，而且每轮内部还套着 8 次轮询 × 10 次重拍，一次 copy 能点出
   -- 几十下；中途被打断就会有一串没人接管的点击落到界面上。用户给的预算是
