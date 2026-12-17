@@ -197,6 +197,7 @@ local MENU = {
   ["刷新订阅"] = 5, ["退出登录"] = 6, ["检查更新"] = 7, ["退出"] = 8,
 }
 local DOWN, UP, ENTER = "\27[B", "\27[A", "\r"
+local ESC = "\27"
 
 local function at_menu() return since():find("主菜单", 1, true) ~= nil end
 
@@ -212,18 +213,10 @@ local function step(key, wait)
   return false
 end
 
--- 按屏幕上菜单的**实际行序**比较方向：引擎在跑时主菜单会多一项「停止后台引擎」，
--- 静态序号表（旧 MENU）当场错位 → MENU[cur] 为 nil → 导航卡死 20s 报「导航失败」（12-13 踩过）
-local function menu_pos(name)
-  if not name or name == "" then return nil end
-  local pos
-  for line in since():gmatch("[^\r\n]+") do
-    local t = line:gsub("^%s*>?%s*", ""):gsub("%s+$", "")
-    if t == name then pos = (pos or 0) + 1 end   -- 取最后一次出现（滚动历史里前面还有旧帧）
-  end
-  return pos
-end
-
+-- 导航：一律按 DOWN 环绕（菜单 8 项，最多 12 步必到）。
+-- 旧版用 menu_pos() 数「整段滚动历史里同名行出现次数」比大小定方向——
+-- 滚动帧越积越多（94/95 这种数），方向随机翻转 → 在「连接代理 ↔ 节点列表」
+-- 之间来回跳 20s 报「导航超时」（12-17 实测）。不再猜方向。
 local function goto_item(target, secs)
   local stop, misses = os.time() + (secs or 30), 0
   while os.time() < stop do
@@ -231,20 +224,17 @@ local function goto_item(target, secs)
     if at_menu() then
       local cur = highlight() or ""
       if cur == target then return true end
-      local ci, ti = menu_pos(cur), menu_pos(target)
-      local key
-      if ci and ti then key = (ti > ci) and DOWN or UP
-      else key = DOWN end                     -- 认不出就往下走，靠 misses 兜底
-      if step(key) then misses = 0 else
-        misses = misses + 1
-        if misses > 2 then log("菜单不动了（cur=%s）", cur); return false end
+      local wrapped = 0
+      for _ = 1, 12 do
+        if not step(DOWN) then misses = misses + 1; break end
+        misses = 0
+        cur = highlight() or ""
+        if cur == target then return true end
       end
+      if misses > 2 then log("菜单不动了（cur=%s）", cur); return false end
     end
   end
-  -- 开机第一次跑到这里失败过（手动跑却 0s 就到位），所以把现场写清楚，别只留一句「导航失败」
-  log("导航超时：target=%s cur=%s cur_pos=%s target_pos=%s menu=%s",
-      target, highlight() or "?", tostring(menu_pos(highlight() or "")),
-      tostring(menu_pos(target)), tostring(at_menu()))
+  log("导航超时：target=%s cur=%s menu=%s", target, highlight() or "?", tostring(at_menu()))
   return false
 end
 

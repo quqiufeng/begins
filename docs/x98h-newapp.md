@@ -586,10 +586,16 @@ local MENU = { ["连接代理"]=1, ["节点列表"]=2, ["测速"]=3, ["IPv6 代�
 
 1. 必须先「刷新订阅」，否则「连接代理」报 `❌ 没有缓存的节点`；
 2. 「连接代理」→ TUN 询问答「是」→ 规则模式；
-   但 **123 的 7.2.12-x98 选「是」起不来**：`CONFIG_TUN=m` 而盒上 `/lib/modules` 整个不存在，
-   `modprobe tun` 找不到模块 → 没有 `/dev/net/tun`。`atlas.service` 里钉了
-   `Environment=ATLAS_TUN=no`，答「否」走系统代理口 `127.0.0.1:2080`（chromium 的
-   `--proxy-server` 本来就是这个口，见 `/opt/desktop/config.lua` 的 `M.proxy`）。
+   **12-17 起 123 走真 TUN**：`CONFIG_TUN=m` 而盒上 `/lib/modules` 原本被裁没了，
+   已从 `/x98-build/kbuild` 单编 `tun.ko` 补回 `/lib/modules/7.2.12-x98/kernel/drivers/net/tun.ko`
+   （`depmod -a`，无 `modules.builtin` 的警告无害），配 `/etc/modules-load.d/tun.conf`(`tun`)
+   + `/etc/tmpfiles.d/tun.conf`（`d /dev/net 0755` / `c /dev/net/tun 0666 - 10:200`）→
+   `lsmod` 有 `tun`、`/dev/net/tun` 在、`ip tuntap add` 成功。
+   所以 `atlas.service` 里 **不再有 `Environment=ATLAS_TUN=no`**（删了就是选「是」）；
+   真机证据：`atlas-state` 里 `TUN=开启`、`ip link` 出现 `atlas_tun`（mtu 9000）、
+   裸 `curl https://ipinfo.io/country`（不带 `-x`）→ `HK`、google 302 0.5s。
+   若哪天重建 `/lib/modules` 把 `tun.ko` 冲掉，加回 `Environment=ATLAS_TUN=no` 退回系统代理口
+   `127.0.0.1:2080`（chromium 的 `--proxy-server` 本来就是这个口，见 `/opt/desktop/config.lua` 的 `M.proxy`）。
    另：`atlas-cli proxy-port` 恒 rc=1、不写 `.proxy-port`，端口看 `atlas-state` 或 `ss -lntp`。
    盒上还有个**旧的 `mihomo.service`**（`/opt/mihomo/mihomo-arm64`，7890/9090，enabled）——
    12-17 已 `disable --now`，别再让它和 atlas 的 mihomo 抢口；
@@ -742,6 +748,18 @@ tmux capture-pane -pt at | tail -20
 [+27s] TUN 高亮 = [是 (TUN 透明代理，需要 root)]
 [+27s] 下移 3 次 → [香港 A｜家宽]   [+30s] 状态已写 STATE=on · mihomo=1
 ```
+
+##### 12-17 新修的两处（`goto_item` 与 `ESC`）
+
+1. **`goto_item` 别比 `menu_pos`**：旧版 `menu_pos()` 数的是「**整段滚动历史**里同名行出现
+   多少次」（94/95 这种），随着新帧累积方向会翻转 → 光标在「连接代理 ↔ 节点列表」来回跳 20s，
+   报 `导航超时：target=刷新订阅 cur=连接代理 cur_pos=94 target_pos=95`，然后因为没刷新 →
+   `没有缓存的节点` → 整个单元 failed。现写法：**一律按 `DOWN` 环绕**，最多 12 步（菜单 8 项必到）。
+2. **`ESC` 是未定义全局**：重试路径 `put(ESC)` 直接
+   `attempt to get length of local 's' (a nil value)`（`connect.lua:107` in `put`，
+   来自 line 418）→ 一失败就崩，连日志都没有。已 `local ESC = "\27"`。
+
+另注：TUN 生效后 `atlas_tun` 会占「第一张 up 的非回环卡」——桌面侧挑网卡的地方要注意别挑到它。
 
 ### 11 常驻三件套与「返回=隐藏」（微信 / 桌面 / lite）
 
