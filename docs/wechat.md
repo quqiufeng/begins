@@ -1315,13 +1315,18 @@ AT-SPI 里七枚 tab 是 `button`，名字和矩形（123 英文 UI，2026-12-17
 
 | key | 按钮名 | 矩形 |
 |---|---|---|
-| chat | `Weixin`（中文 UI 兜底 `微信`/`聊天`） | [1,97 60x36] |
-| contacts | `Contacts` | [1,145 60x36] |
-| favorites | `Favorites` | [1,193 60x36] |
-| moments | `Moments` | [1,241 60x36] |
-| channels | `Channels` | [1,289 60x36] |
-| search | `Search` | [1,337 60x36] |
-| mini | `Mini Programs Panel`（兜底 `Mini Programs`） | [1,385 60x36] |
+| chat | `Weixin` / `微信` | [1,97 60x36] |
+| contacts | `Contacts` / `通讯录` | [1,145 60x36] |
+| favorites | `Favorites` / `收藏` | [1,193 60x36] |
+| moments | `Moments` / `朋友圈` | [1,241 60x36] |
+| channels | `Channels` / `视频号` | [1,289 60x36] |
+| search | `Search` / `搜一搜` | [1,337 60x36] |
+| mini | `Mini Programs Panel` / `小程序` | [1,385 60x36] |
+
+控件名只是随 UI 语言变，**中英文是一一对应的翻译**（123 是英文 UI），所以代码里只有
+一张 `EN_ZH` 翻译表（`wx.lua`）+ `en_zh("Contacts") → { "Contacts", "通讯录" }`，
+候选就这一对，不堆同义别称（早先 `{ "Send Sticker", "Emoji", "表情" }` 这种自造兜底名
+已删）。底栏五枚与 `Send` 同理。
 
 - `rail_pt_a11y(key)` 取的矩形必须**落在最左 80px 且宽 <= 80**（左栏以外同名按钮，
   比如菜单里的 Contacts…，不算），否则记 trace 退回固定 y 常量（`chat=115, contacts=163,

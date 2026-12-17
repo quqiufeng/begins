@@ -1506,16 +1506,42 @@ end
 --   [575,1395 28x28] button "Voice Input (Hold Ctrl+Super)"→ 589,1409
 -- 注意 "Screenshot" 也命中旁边那个 "Hide window screenshot"，所以候选名写全
 -- "Screenshot(Alt+A)"；"Send File" 别退化成 "File"（会命中别的）。
+--
+-- 控件名随 UI 语言变，但**中英文就是一一对应的翻译**（123 英文 UI：Contacts，
+-- 中文 UI：通讯录）——所以只写一对「英文 = 中文」，候选取 { 英文, 中文 }，
+-- 不堆同义别称（"Emoji"/"文件"/"Favorites" 这类自造兜底名全删了，靠不住还误导）。
+local EN_ZH = {
+  ["Weixin"] = "微信",
+  ["Contacts"] = "通讯录",
+  ["Favorites"] = "收藏",
+  ["Moments"] = "朋友圈",
+  ["Channels"] = "视频号",
+  ["Search"] = "搜一搜",
+  ["Mini Programs Panel"] = "小程序",
+  ["Mobile"] = "手机",
+  ["More"] = "更多",
+  ["Send Sticker"] = "表情",
+  ["Send Favorites"] = "收藏",
+  ["Send File"] = "发送文件",
+  ["Screenshot(Alt+A)"] = "截图",
+  ["Voice Input"] = "语音输入",
+  ["Send"] = "发送",
+}
+local function en_zh(en)
+  local zh = EN_ZH[en]
+  if zh then return { en, zh } end
+  return { en }
+end
 local BAR_NAMES = {
-  [1] = { "Send Sticker", "Emoji", "表情" },
-  [2] = { "Send Favorites", "Favorites", "收藏" },
-  [3] = { "Send File", "发送文件", "文件" },
-  [4] = { "Screenshot(Alt", "Screenshot", "截图" },
-  [5] = { "Voice Input", "语音" },
+  [1] = en_zh("Send Sticker"),
+  [2] = en_zh("Send Favorites"),
+  [3] = en_zh("Send File"),
+  [4] = en_zh("Screenshot(Alt+A)"),
+  [5] = en_zh("Voice Input"),
 }
 -- Send 按钮：树上叫 "Send"（[1208,1395 51x27] → 中心 1233,1408）。必须 exact，
 -- 子串 "Send" 会先命中 "Send Sticker"。
-local SEND_NAMES = { "Send" }
+local SEND_NAMES = en_zh("Send")
 
 -- 用 AT-SPI 结构定位底栏第 i 个图标，返回**屏幕坐标**；拿不到返回 nil。
 -- 判据再加一道闸：矩形必须落在聊天区内（x > 侧栏线）且贴着窗底
@@ -1548,17 +1574,17 @@ end
 --   button "Search"     [1,337 60x36]   搜一搜
 --   button "Mini Programs Panel" [1,385 60x36]  小程序
 --   button "Mobile" [1,1339] / "More" [13,1387]  底部两枚
--- （123 英文 UI 实测 2026-12-17；中文 UI 的名字并排当兜底）
+-- （123 英文 UI 实测 2026-12-17；中文是同一个控件名的翻译，走 EN_ZH）
 local RAIL_NAMES = {
-  chat     = { "Weixin", "WeChat", "微信", "聊天" },
-  contacts = { "Contacts", "通讯录" },
-  favorites= { "Favorites", "收藏" },
-  moments  = { "Moments", "朋友圈" },
-  channels = { "Channels", "视频号" },
-  search   = { "Search", "搜一搜" },
-  mini     = { "Mini Programs Panel", "Mini Programs", "小程序" },
-  mobile   = { "Mobile", "手机" },
-  more     = { "More", "更多" },
+  chat      = en_zh("Weixin"),
+  contacts  = en_zh("Contacts"),
+  favorites = en_zh("Favorites"),
+  moments   = en_zh("Moments"),
+  channels  = en_zh("Channels"),
+  search    = en_zh("Search"),
+  mini      = en_zh("Mini Programs Panel"),
+  mobile    = en_zh("Mobile"),
+  more      = en_zh("More"),
 }
 -- 用 AT-SPI 结构定位左栏 rail 上的一枚 tab，返回屏幕坐标 + 矩形；拿不到 nil。
 -- 闸：矩形必须在**最左 80px**（r.x..r.x+80）且宽 <= 80 —— 左栏以外同名按钮
