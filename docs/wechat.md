@@ -1408,16 +1408,23 @@ wx.lua dlg-cancel → cancelled      # 几何点 (1339,762)，浮窗消失
 还得再手动砍 346M 的 `RadiumWMPF/`）。现在从装好的盒子直接打成一个**解包即装**的 tarball：
 
 ```bash
-tools/pack-wechat.sh                  # 默认从 root@192.168.1.123 打包
-# → dist/wechat-4.1.13.29-arm64-nobrowser-<日期>.tar.gz   (165M，解包 373M，117 个文件)
-# 换机器：tools/pack-wechat.sh --host root@IP ；自定输出：-o /tmp/x.tar.gz
+tools/pack-wechat.sh                  # 默认从 root@192.168.1.123 打包「只要微信本体」
+# → dist/wechat-4.1.13.29-arm64-<日期>.tar.xz   (76M，解包 291M，96 个文件)
+tools/pack-wechat.sh --full           # 连 XEditor/XFile/ocr_model 一起带 → 约 120M（373M 解包）
+# 换机器：tools/pack-wechat.sh --host root@IP ；自定输出：-o /tmp/x.tar.xz
 ```
+
+**体积**：gzip 165M → **xz -9 76M**（只换算法）；再剔三个按需加载的附属件
+（`XEditor/` 27M 文档编辑器、`XFile/` 30M 文件预览、`ocr_model/` 27M 图片文字识别，压缩后共 44M）
+→ 291M 解包 / **76M 压缩**。这三样主程序启动不加载（123 现役 `wechat` 进程 maps 里只有
+顶层 `lib*.so`，`wxocr`/`wxplayer`/`wxutility` 子进程也没碰 `ocr_model`/`XFile`/`XEditor`），
+只在用到对应功能时才拉 → 缺了它们：聊天图片「提取文字」、文档预览、编辑器打不开，**登录/聊天/发消息/发图/发文件不受影响**。
 
 **装到新盒子**（两条命令）：
 
 ```bash
-scp dist/wechat-4.1.13.29-arm64-nobrowser-<日期>.tar.gz root@<新盒子>:/tmp/
-ssh root@<新盒子> 'mkdir -p /tmp/wxpack && tar -xzf /tmp/wechat-*.tar.gz -C /tmp/wxpack && sh /tmp/wxpack/install.sh'
+scp dist/wechat-4.1.13.29-arm64-<日期>.tar.xz root@<新盒子>:/tmp/
+ssh root@<新盒子> 'mkdir -p /tmp/wxpack && tar -xJf /tmp/wechat-*.tar.xz -C /tmp/wxpack && sh /tmp/wxpack/install.sh'
 ```
 
 `install.sh`（`desktop/deploy/wechat-install.sh`，打包时塞进 tar 根部）做的事：
@@ -1435,6 +1442,7 @@ ssh root@<新盒子> 'mkdir -p /tmp/wxpack && tar -xzf /tmp/wechat-*.tar.gz -C /
 
 | 剔掉 | 为什么 / 后果 |
 |---|---|
+| `XEditor/` `XFile/` `ocr_model/`（84M，压缩 44M） | 三个按需加载的附属件，默认剔（`--full` 才带）。缺了只影响图片提取文字/文档预览/编辑器，主流程不受影响；dpkg 清单里的空目录也一并清掉 |
 | `RadiumWMPF/`（346M）+ `com.tencent.wechatappex.desktop` + `wechat-browser.png` | 微信自带浏览器内核。删了 → 登录/聊天/传文件正常，小程序·公众号·聊天链接·视频号打不开（`chrome.md` §16.8）。装完 `/opt/wechat` 372M 而不是 718M |
 | `~/.xwechat`（登录态，132M）、`~/xwechat_files`（聊天记录，210M） | 个人信息目录，本来就不在 `/opt/wechat`；脚本另有白名单，只收 `/opt/` 与 `/usr/`，并断言包里没有 `.xwechat`/`xwechat_files`/`WeChatAppEx` |
 | `/opt/wechat/bin/wx-detect.lua` | 盒上残留的旧份（11K，md5 与 `/opt/desktop/bin/wx-detect.lua` 不同）。规范份在 `/opt/desktop/bin`，由 `tools/deploy-opt.sh` 推；不在 dpkg 清单里，天然进不来 |
@@ -1445,8 +1453,9 @@ box 用户。新盒子顺序：先 `tools/pack-wechat.sh` 装 `/opt/wechat`，�
 `tools/deploy-opt.sh --host root@<IP>`（含 `--bootstrap` 自举三件套）推桌面件。
 
 **验收（2026-12-17，123 上实测）**：
-- 包内 `opt/wechat` 107 个文件 md5 与 123 现役 `/opt/wechat`（排除 `bin/`）逐行一致
-- tar 解到 123 的 `/var/tmp/wxpack` = 373M；`sh install.sh` 命中「已存在 /opt/wechat」拒绝，`rc=1`
+- 精简包内 `opt/wechat` 86 个文件 md5 与 123 现役 `/opt/wechat`（排除 `bin/`、`XEditor/`、`XFile/`、`ocr_model/`）逐行一致
+- tar 解到 123 的 `/var/tmp/wxpack` = 291M，`ldd` 全部 `not found` 为空；`sh install.sh` 命中「已存在 /opt/wechat」拒绝，`rc=1`
+- 解包要 `tar -xJf`（GNU tar + xz-utils，debian 自带）
 - `/usr/bin/wechat` 软链不在 deb 文件清单里（是 deb `postinst` 里 `ln -snf` 建的），
   `pack-wechat.sh` 自己补进包（`usr/bin/wechat -> /opt/wechat/wechat`）
 
