@@ -168,6 +168,47 @@ else
   echo "== 8. 跳过 armbianEnv.txt (--keep-env) =="
 fi
 
+echo "== 9. 清掉 modules-load.d 里点名的「包里没有 .ko」的模块 =="
+# 7.2.12-x98 起内核全内建（zram / tcp_bbr 都是 =y），而 ophub 出厂的
+# /etc/modules-load.d/ophub-load-list.conf 与 /usr/lib/modules-load.d/20-zram-generator.conf
+# 还点名它们 -> 每次开机 systemd-modules-load 报两行
+#   Failed to find module 'zram'
+#   Failed to find module 'tcp_bbr'
+# 判据只看安装后 /lib/modules/$KVER 里有没有这个 .ko：没有就注定 modprobe 找不到。
+MLD="${R}/etc/modules-load.d"
+mkdir -p "$MLD"
+for src in "${R}/etc/modules-load.d"/*.conf "${R}/usr/lib/modules-load.d"/*.conf; do
+  [ -e "$src" ] || continue
+  base=$(basename "$src")
+  out=""
+  hit=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    name=$(printf '%s' "$line" | sed 's/#.*//; s/[[:space:]]//g')
+    case "$name" in
+      "") out="$out$line
+"; continue ;;
+    esac
+    if [ -z "$R" ] && [ -d "/lib/modules/$KVER" ] && find "/lib/modules/$KVER" -name "$name.ko*" -print -quit | grep -q .; then
+      out="$out$line
+"
+    elif [ -n "$R" ] && find "${R}/lib/modules/$KVER" -name "$name.ko*" -print -quit 2>/dev/null | grep -q .; then
+      out="$out$line
+"
+    else
+      out="$out# [$KVER 全内建，模块不在 /lib/modules 里，modprobe 必报 Failed to find module] $name
+"
+      hit=1
+    fi
+  done < "$src"
+  [ "$hit" = 0 ] && continue
+  dst="$MLD/$base"
+  case "$src" in
+    */etc/modules-load.d/*) cp -a "$src" "$BK/$(basename "$src").orig" 2>/dev/null || true ;;
+  esac
+  printf '%s' "$out" > "$dst"
+  echo "  已清 $base -> $dst"
+done
+
 echo
 echo "== 完成 =="
 echo "  回滚: BK=$BK ; 把 $BK/boot/{Image,uInitrd} + $BK/boot/dtb + $BK/modules/$KVER + $BK/boot/armbianEnv.txt.orig 拷回原位"
