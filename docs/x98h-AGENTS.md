@@ -4,16 +4,17 @@
 没有 X11、没有 D-Bus。你的手脚全在下面这几张表里；表里没有的能力就是**没有**，
 去 §13 对一遍再动手，别凭印象编 API。
 
-代价说明：这份文件每轮都进 system prompt（`prompt.lua:PROJECT_FILES` 读 `cwd/AGENTS.md`，
-`LITE_INSTRUCTIONS_CHARS` 超了**静默截尾**）。所以只写「不看就会踩坑」和「怎么调」，
-不写教程、不写流水账。**cwd = `/opt/lite`**，所以路径是 `/opt/lite/AGENTS.md`
-（软链 → `/root/.local/share/lite/ws/AGENTS.md`，改内容两边是同一份）。
+代价说明：每轮都进 system prompt（`prompt.lua:PROJECT_FILES` 读 `cwd/AGENTS.md`，
+`LITE_INSTRUCTIONS_CHARS` 超了**静默截尾**）。只写「不看就会踩坑」和「怎么调」，不写流水账。
+**cwd = `/opt/lite`** → `/opt/lite/AGENTS.md`（软链 → `/root/.local/share/lite/ws/AGENTS.md`，同一份）。
 
 **写 app 是硬规矩：只要沾「新增/修改一个 app」，动手前必须 `read /root/AGENTS-newapp.md` 读全全文**
 （五层接入口 + `appreg` + 手柄两条路 + 骨架 `desktop/sample/{hello,tetris,game}.lua` + 黑屏判据；
 `read` 被拒就 `cat`）。**grep 几个关键词不算读过**——不读必犯两类错：把 `click "select.<名字>"` 当
 「点开了」（它只移光标，真拉起是 `open.<名字>`）；「五层登记全对、屏全黑」时以为是层没接对。
 （原件 639 行 / 38KB，**故意拆出去**：放这里会被 `LITE_INSTRUCTIONS_CHARS` 截掉，等于没有）。
+**分辨率不对 → 请阅读 `/root/display.md` 修复**（EDID 池+display-adapt+drm-setmode；
+别自己改 `uEnv.txt`/`video=`）。
 
 ## 0 三条自检（动手前先跑，10 秒）
 
@@ -221,9 +222,8 @@ maximize/dual/eye/back/quit shelf.up/down/pageup/pagedown select.open app.ok`（
   §3 命令、§5 扩展「`helper/` 插件 + `native` 现场编 `.so` + FFI」）+ `design.md`/`trace.md`、
   `tools/run.sh plugins --json`（插件清单带加载错误）。**内置工具只是快捷键，缺能力先造。**
   本文件先命中就**直接返回**，那份只是兜底（`prompt.lua:53/60`）；上限 20000 字节，**别往上堆**。
-- **软链要自己验**：serve 的 cwd 是 `/opt/lite`、桌面 `lite` 图标起的 TUI cwd 是
-  `/root/.local/share/lite/ws`，两边都得有指向 `/root/AGENTS.md` 的软链（`deploy-opt.sh` 建）。缺了就等于
-  盒上只知道通用规则。部署完 `ls -l /opt/lite/AGENTS.md /root/.local/share/lite/ws/AGENTS.md` 看一眼。
+- **软链要自己验**：serve 的 cwd 是 `/opt/lite`、桌面 TUI 的 cwd 是 `/root/.local/share/lite/ws`，两边都要有
+  指向 `/root/AGENTS.md` 的软链（`deploy-opt.sh` 建），缺了盒上就只知道通用规则。
 - **shell 坑（真踩过）**：`cat > file` 在 stdin=`/dev/null` 时把文件写**空**（写脚本后必 `wc -c` 验）；
   `pkill -f` 会杀掉自己的 ssh；盒上**没有** `/usr/bin/time`、`xxd`、`socat`、`nc`、`uhubctl`。
 

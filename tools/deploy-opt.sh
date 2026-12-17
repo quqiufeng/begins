@@ -9,6 +9,7 @@
 #   tools/deploy-opt.sh --bootstrap --host root@IP
 #                                       # 只推「lite 上岗三件套」：/root/shot.sh、
 #                                       # /opt/drm/grabplane-aarch64、/root/AGENTS.md
+#                                       # （+ /root/display.md，AGENTS.md 里点名要 read 的）
 #                                       # 给同款盒子补自举，不碰它的 desktop/player
 #
 # 设计：
@@ -227,6 +228,10 @@ docs/x98h-AGENTS.md                             /root/AGENTS.md                 
 # 「lite 自己会看懂后创建 app」就成了空话。拆分后 AGENTS.md 17.2KB 全读到，
 # 这份靠 AGENTS.md 开头的 pointers 按需 read。
 docs/x98h-newapp.md                             /root/AGENTS-newapp.md                           644
+# 显示分辨率自动适配的操作手册（EDID 池 / display-adapt / drm-setmode / edid_firmware 坑）。
+# /root/AGENTS.md 开头明确指了「分辨率不对/换屏 → read /root/display.md 再修」，
+# 所以它必须真的落在盒上 ~/display.md，不能只在仓库里。
+display.md                                      /root/display.md                                 644
 # 盒上终端用的 vim：仓库里叫 vimrc / vim（不带点），落到盒上必须是 .vimrc / .vim。
 # vim/ 走目录项全量（pat=*）：170 个文件 2.4M，插件是 pack/*/start 原生包机制，
 # 没有 .git；盒上多出来的只会是 __pycache__/*.pyc 这类运行时产物，不删也不影响。
@@ -318,7 +323,7 @@ deploy() {
 	# 整份清单拍上去等于覆盖别人的现场，所以给一条只补自举的路。
 	if [ "$BOOT" = 1 ]; then
 		BL=$(mktemp)
-		awk -v p=" /root/shot.sh /root/AGENTS.md " 'index(p, " " $2 " ")' "$LIST" > "$BL"
+		awk -v p=" /root/shot.sh /root/AGENTS.md /root/display.md " 'index(p, " " $2 " ")' "$LIST" > "$BL"
 		mv "$BL" "$LIST"
 	fi
 	# 远端 md5 一次取回：一百多个文件逐个 ssh 要几分钟（每次 ~0.4s 建连），
@@ -1135,6 +1140,13 @@ verify_bootstrap() {
 		done
 	else
 		echo "  失败 AGENTS.md  /root/AGENTS.md 缺失（lite 起来没有上下文，等于新手）"
+		bad=$((bad + 1))
+	fi
+	# 分辨率手册：AGENTS.md 里那句「分辨率不对/换屏 → read /root/display.md」得真有东西可读
+	if ssh -n "$HOST" '[ -s /root/display.md ]'; then
+		echo "  display.md  /root/display.md  $(ssh -n "$HOST" 'md5sum /root/display.md' | cut -d' ' -f1)"
+	else
+		echo "  失败 display.md  /root/display.md 缺失（分辨率不对时 AGENTS.md 指的 read 会落空）"
 		bad=$((bad + 1))
 	fi
 }

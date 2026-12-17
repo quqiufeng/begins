@@ -49,7 +49,7 @@
 | OCR 模型版本（v5 优先/v4 回落）、换字典必看的 `cap` 坑 | `docs/x98h-newapp.md` **§13** |
 | lite 自身怎么改 | `~/.local/share/lite/AGENTS.md` |
 | 内核 7.2.12 从零编/装/回滚 | `x98h.md` §9（9.0 源码从 NAS、9.3 config、9.5 编译、9.6 安装、9.8 回滚） |
-| 显示分辨率自动适配（EDID 池 / display-adapt / drm-setmode / edid_firmware 的坑） | `display.md` |
+| **分辨率不对 → 请阅读 `display.md` 修复**（EDID 池 / display-adapt / drm-setmode / edid_firmware 的坑） | `display.md`（盒上 `/root/display.md`） |
 | arm64 缺件/部署/装包 | `arm64fix.md` |
 | 交叉编译与打包 | `arm64_build.md` |
 
