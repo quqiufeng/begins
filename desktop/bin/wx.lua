@@ -2197,6 +2197,7 @@ end
 -- 比它们早：Lua 的 local 必须先声明后使用，所以这里先把名字占住，下面改成赋值。
 local header_is
 local last_msg_a11y
+local voice_try      -- 语音气泡（a11y 名形如 Audio2"sec）→ 右键「转换为文字」取转写
 
 function M.copy_last(name)
   -- copy 不再要求调用方先 open：文件传输助手常驻第一行，自己进去就行。
@@ -2213,7 +2214,8 @@ function M.copy_last(name)
       local t = last_msg_a11y(name)
       if t and t ~= "" then
         trace("copy a11y 直读（%dB）：%s", #t, t:gsub("[\r\n]", " "):sub(1, 60))
-        return t
+        if voice_try then t = voice_try(t) end   -- nil = 语音转了但没看到转写，别拿 Audio2"sec 冒充正文
+        if t and t ~= "" then return t end
       end
       if i < 2 then ffi.C.usleep(500000) end
     end
@@ -2252,7 +2254,8 @@ function M.copy_last(name)
     local t = last_msg_a11y(name)
     if t and t ~= "" then
       trace("copy a11y 直读（open 后，%dB）：%s", #t, t:gsub("[\r\n]", " "):sub(1, 60))
-      return t
+      if voice_try then t = voice_try(t) end   -- nil = 语音转了但没看到转写，别拿 Audio2"sec 冒充正文
+      if t and t ~= "" then return t end
     end
     trace("copy a11y 没读到气泡（open 后），落回右键复制")
   end
@@ -2264,7 +2267,8 @@ function M.copy_last(name)
     local t = copy_once()
     if t ~= nil then
       if i > 1 then trace("第 %d 轮取正文成功", i) end
-      return t
+      if voice_try then t = voice_try(t) end   -- nil = 语音转了但没看到转写，别拿 Audio2"sec 冒充正文
+      if t and t ~= "" then return t end
     end
     if i < 2 then
       -- 这里原先无条件补一发 ESC 去收右键菜单。菜单真挂着的场合 copy_once 自己
@@ -2344,6 +2348,103 @@ last_msg_a11y = function(name)
     end
   end
   return best
+end
+
+-- 语音消息（2026-12-17 用户点明）：a11y 读到的最末气泡 name 就是 `Audio2"sec"`
+-- 这种形状（123 实测：list item [401,1130 878x55] "Audio2\"sec"，表示 2 秒语音），
+-- 它**没有正文文字**。见到这个形状就说明缺一步：右键气泡 → 菜单首项
+-- Audio to Text（中文 UI 叫「转换为文字」）→ ENTER，等微信把转写贴到 a11y 里。
+-- 菜单形状和 copy 那条路一样（没有默认选中项，先 DOWN 一次再 ENTER），
+-- 所以这里直接复用 M.right / M.key，不新写一套键鼠。
+local function is_voice_text(t)
+  return type(t) == "string" and t:match('^%s*Audio%s*%d+[%d%.]*"*%s*sec"*%s*$') ~= nil
+end
+
+-- 转文字之后，微信把转写**拼在同一个 list item 的 name 尾巴上**（123 实测：
+-- "Audio2\"sec" → "Audio2\"sec今天星期几？"），所以要按这个形状剥前缀。
+local function voice_suffix(t)
+  if type(t) ~= "string" then return nil end
+  local rest = t:match('^%s*Audio%s*%d+[%d%.]*"*%s*sec"*%s*(.+)$')
+  if rest and rest:match("%S") then return (rest:gsub("^%s+", "")) end
+  return nil
+end
+
+voice_try = function(cur)
+  -- 已经转过文字的气泡（name 长成 Audio2"sec今天星期几？）：剥掉前缀直接用，
+  -- 不必再右键一次。
+  local done = voice_suffix(cur)
+  if done then
+    trace("语音消息：a11y 里已有转写（%dB）：%s", #done, done:gsub("[\r\n]", " "):sub(1, 60))
+    return done
+  end
+  if not is_voice_text(cur) then return cur end
+  local m = a11y()
+  if not m then return cur end
+  local r = win()
+  if not r then return cur end
+  local sbm = sb_now() or G.SB
+  local function chat_items()
+    local list = a11y_all({ role = "list item", depth = 30, max = 8000, ttl_ms = 0 })
+    local out, vx, vy, vr = {}, nil, nil, nil
+    if not list then return out end
+    for _, rr in ipairs(list) do
+      if rr.cx > r.x + sbm and rr.cy > r.y + 70 and rr.cy < r.y + r.h then
+        local t = tostring(rr.name or "")
+        if t ~= "" then
+          out[t] = true
+          if is_voice_text(t) and (not vy or rr.cy >= vy) then
+            vx, vy, vr = rr.cx, rr.cy, rr
+          end
+        end
+      end
+    end
+    return out, vx, vy, vr
+  end
+  local before, vx, vy, vrect = chat_items()
+  if not vx then
+    trace("语音消息：a11y 里没找到它的气泡矩形，不做转换")
+    return cur
+  end
+  -- a11y 的 list item 横跨整个聊天区（实测 878 宽），中心 (840,1157) 落在气泡
+  -- 左边的空白里，右键那里什么都不弹。真气泡占右端（123 实测 2" 绿气泡中心
+  -- 1177,1157 ≈ 矩形右缘 -105）。**只打右端**：2026-12-17 试过「左端兜底」，
+  -- 落到左栏会话列表，DOWN+ENTER 直接开出了「退出登录」确认框 —— 一个键都不许
+  -- 落到侧栏，所以 px 必须明明白白落在聊天区里。
+  local px = vrect.x + vrect.w - 105
+  if px < r.x + sbm + 80 then
+    trace("语音消息：气泡矩形太靠左（px=%d），不点，宁可不转文字", px)
+    return cur
+  end
+  if not M.right(px, vy) then
+    trace("语音消息：右键 %d,%d 被落点判据挡下", px, vy)
+    return cur
+  end
+  ffi.C.usleep(400000)
+  M.key("DOWN")
+  ffi.C.usleep(300000)
+  M.key("ENTER")
+  -- 转写在本地做，实测 1~3s 后气泡边上多出一条文字 item；轮询 6 次 × 500ms
+  for i = 1, 6 do
+    ffi.C.usleep(500000)
+    local after = chat_items()
+    local cand
+    for t in pairs(after) do
+      if not before[t] then
+        local vs = voice_suffix(t)
+        if vs then cand = vs
+        elseif not is_voice_text(t)
+           and not t:match("^%s*[%d:：%s%dAPMapm昨天星期周年月日%.]+%s*$") then
+          cand = t
+        end
+      end
+    end
+    if cand then
+      trace("语音消息转文字（%dB）：%s", #cand, cand:gsub("[\r\n]", " "):sub(1, 60))
+      return cand
+    end
+  end
+  trace("语音消息：转了但 3s 内没在 a11y 里看到转写文字，本轮不给正文")
+  return nil
 end
 
 local function name_hit(text, name)
@@ -3165,6 +3266,7 @@ M.header_is         = function(name) return header_is(name) end
 M.main_ok           = function() return main_ok() end
 M.list_rows         = function() return list_rows() end
 M.copy_once         = function() return copy_once() end
+M.voice_try         = function(t) return voice_try(t) end
 
 --------------------------------------------------------------------- CLI
 
@@ -3206,6 +3308,11 @@ elseif sub == "snap" then
   end
   local ok = M.screenshot(name, region)
   print(ok and "snap ok" or "snap 未确认（message 库没写）")
+elseif sub == "voice" then
+  -- wx.lua voice [文本] —— 只验「语音气泡 → 右键 → Audio to Text」这一步。
+  -- 不给文本就用 123 实测到的那条语音气泡 a11y 名：Audio2"sec"。
+  local t = M.voice_try(argv[2] or [[Audio2"sec]])
+  print("voice: " .. tostring(t))
 elseif sub == "copy" then
   local t = M.copy_last(argv[2])
   if t then
