@@ -1,28 +1,38 @@
 #!/bin/sh
-# shot.sh —— 盒子共用截图：谁在出图就让谁拍，没人出图才 grabplane
+# shot.sh —— 盒子共用截图：谁在出图就让谁拍
 #
 # 用法: shot.sh [输出.png]
 #     默认 /tmp/shot-HHMMSS.png
 #
-# 为什么不是一条 grabplane 走到底：grabplane 靠 GETFB + PRIME_HANDLE_TO_FD 去读
-# 「别人」的 fb，必须自己持有 DRM master；master 在 desktop/player 手里时它只会
-# EACCES。所以这里按「屏幕现在归谁」分档：
+# **所有截图都走这一条**（用户口径 2026-12-17：截图都走这里）。按「屏幕现在归谁」
+# 分档，谁出图谁拍：
 #   1) desktop 在跑  -> 走它的 automation socket，app.capture（SDL_RenderReadPixels，
 #                       读自己的 renderer，不需要 master）
-#   2) 没有 app 占屏  -> grabplane 抓主平面。它自己把 BGRA 编成 PNG（zlib 静态链），
-#                       给 .png 就是成品，不用再转；给 .raw 才是裸数据
-#   3) 外部 app 占屏  -> 明确报错，让那个 app 自己落盘（它才是 master）
+#   2) wayland 合成器在跑（微信会话 sway / lite 栏 sway） -> grim 抓合成结果。
+#      它跑在合成器内部，**不需要 DRM master、也不需要 root** —— box 身份唯一
+#      真能出图的路。2026-12-17 实测：box 跑 grabplane 会 `prime: No such file or
+#      directory`（主平面在 sway 手里），grim 则正常出 2560x1440。
+#   3) 没人占屏  -> grabplane 抓主平面（要 /dev/dri/card0 + 权限；它自己把 BGRA
+#                   编成 PNG（zlib 静态链），给 .png 就是成品）
 # 报错文本就是判据：
 #   「没有活动 CRTC/fb」= 根本没在出图（无 scanout），不是权限问题
 #   「EACCES/Permission denied」= 有人在出图，master 不在你手里
+#   全档都失败才报错，并把每档的 rc 串起来（别只留最后一个，排错靠它）
 
 set -u
 
 OUT=${1:-/tmp/shot-$(date +%H%M%S).png}
 SOCK=/tmp/desktop-automation.sock
 GRAB=${GRAB:-/opt/drm/grabplane-aarch64}
+GRIM=${GRIM:-/usr/bin/grim}
 
 die() { echo "shot: $*" >&2; exit 1; }
+
+# 抓取成功 = rc=0 **且** 文件真有内容（旧图残留 / 半张图都不算）
+shot_ok() {
+	[ -s "$1" ] || return 1
+	[ "$(dd if="$1" bs=1 count=4 2>/dev/null | od -An -c | tr -d ' \n')" = '211PNG' ]
+}
 
 
 # 谁把 /dev/dri/card0 打开了（报错时告诉用户该找谁要图）
@@ -40,6 +50,7 @@ holders() {
 }
 
 # --- 1) desktop 在跑：让它自己拍 -------------------------------------------
+ERR=
 if [ -S "$SOCK" ]; then
 	req=$(printf '{"cmd":"call","fn":"app.capture","args":{"path":"%s"}}' "$OUT")
 	ans=$(printf '%s\n' "$req" | timeout 8 python3 -c '
@@ -59,17 +70,48 @@ sys.stdout.write(out.decode("utf-8", "replace"))
 
 	case "$ans" in
 	*'"ok":true'*|*'"path"'*)
-		[ -s "$OUT" ] && { echo "$OUT"; exit 0; }
+		shot_ok "$OUT" && { echo "$OUT"; exit 0; }
+		ERR="$ERR desktop:socket 没产出 $OUT;"
 		;;
 	*'renderer'*)
-		echo "shot: desktop 已交出显示器（外部 app 在跑），它拒绝代拍" >&2
+		ERR="$ERR desktop:已交出显示器(外部 app 在跑,拒绝代拍);"
+		;;
+	*)
+		ERR="$ERR desktop:socket 无应答;"
 		;;
 	esac
-	# 非致命，继续往下试 grabplane
+	# 非致命，继续往下试
 fi
 
-# --- 2) 没人占屏：grabplane 抓主平面 --------------------------------------
-[ -x "$GRAB" ] || die "找不到 $GRAB"
+# --- 2) wayland 合成器在跑：grim 抓合成结果 --------------------------------
+# 微信会话（sway，/run/user/1000）里主平面在 sway 手里：box 身份 GETFB 出来的
+# fb 走 prime 换 fd 直接 ENOENT（`prime: No such file or directory`），grabplane
+# 这条路对 box 完全不通；grim 跑在合成器内部截，**不需要 DRM master、不需要 root**。
+# 先试环境里已指着的 WAYLAND_DISPLAY，没有再扫 /run/user/*/wayland-*（root 也连得上）。
+# 以前这段逻辑散在 wx-login.lua 的 ensure_wl 里，现在统一收进 shot.sh。
+try_grim() {
+	[ -x "$GRIM" ] || return 1
+	if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -n "${XDG_RUNTIME_DIR:-}" ] \
+	   && [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]; then
+		rm -f "$OUT"
+		timeout 8 "$GRIM" "$OUT" >/dev/null 2>&1 && shot_ok "$OUT" && return 0
+	fi
+	for s in /run/user/*/wayland-*; do
+		[ -S "$s" ] || continue
+		rm -f "$OUT"
+		XDG_RUNTIME_DIR=${s%/*} WAYLAND_DISPLAY=${s##*/} \
+			timeout 8 "$GRIM" "$OUT" >/dev/null 2>&1 && shot_ok "$OUT" && return 0
+	done
+	rm -f "$OUT"
+	return 1
+}
+if try_grim; then echo "$OUT"; exit 0; fi
+ERR="$ERR grim:无 wayland 输出或抓取失败;"
+
+# --- 3) 没人占屏：grabplane 抓主平面 --------------------------------------
+if [ ! -x "$GRAB" ]; then
+	die "全档失败（$ERR 且缺 $GRAB）"
+fi
 rm -f "$OUT"
 hdr=$("$GRAB" /dev/dri/card0 "$OUT" 2>&1)
 rc=$?
@@ -83,18 +125,19 @@ case "$hdr" in
 *EACCES*|*"Permission denied"*|*"Operation not permitted"*)
 	echo "shot: master 被别人拿着，抢不到：" >&2
 	holders >&2
-	echo "shot: 让持有者自己拍（desktop: app.capture / player: 帧落盘 / reader: capture）" >&2
+	echo "shot: 让持有者自己拍（desktop: app.capture / sway: grim / player: 帧落盘）" >&2
 	rm -f "$OUT"; exit 4
 	;;
 esac
-[ "$rc" = 0 ] || { echo "$hdr" >&2; rm -f "$OUT"; exit 1; }
-[ -s "$OUT" ] || die "grabplane 没产出 $OUT：$hdr"
-
-# grabplane 自己就把 BGRA 编成 PNG 了（zlib 静态链，见 tools/chrome3/grabplane.c）。
-# 万一盒上还是老二进制，它会按 .raw 的写法吐裸数据 —— 那样 OUT 里没有 PNG 魔数，
-# 这里直接点出来，别让一个坏图悄悄流到后面。
-if [ "$(head -c 8 "$OUT" | od -An -c | tr -d ' \n')" != '211PNG\r\n032\n' ]; then
+[ "$rc" = 0 ] || {
+	# grabplane 的失败原因（像 box 身份的 `prime: No such file or directory`）
+	# 要跟前面几档一起报出来，不然只剩一句「rc=1」根本看不出是谁挡的
+	echo "$hdr" >&2
 	rm -f "$OUT"
-	die "grabplane 吐的不是 PNG（盒上那份是旧的？跑 tools/deploy-opt.sh 推新版）"
-fi
+	die "全档失败（$ERR grabplane rc=$rc）"
+}
+shot_ok "$OUT" || {
+	rm -f "$OUT"
+	die "grabplane 没产出 PNG：$hdr（盒上那份是旧的？跑 tools/deploy-opt.sh 推新版）"
+}
 echo "$OUT"

@@ -238,13 +238,16 @@ desktop/ffi/                                    /opt/desktop/ffi/               
 keybord/                                        /opt/keybord/                                    644
 
 # lite 上岗自举：盒子自己不会从网上捞这些，光有 /opt 下的桌面还不够。
-#   shot.sh  —— 截图入口（desktop 代拍 / grabplane 抓主平面两档），用户第一句
-#                「截个图看看」就走它，缺了 lite 只能干瞪眼。
+#   shot.sh  —— 截图入口（desktop 代拍 / wayland grim / grabplane 三档），用户第一句
+#                「截个图看看」就走它，缺了 lite 只能干瞪眼。落两份：/root/shot.sh（root）
+#                与 /opt/desktop/bin/shot.sh（box 身份要跑：微信会话 wx-login.lua 就是
+#                box 起的，/root 是 0700 它 stat 不到 → rc=127）。
 #   AGENTS.md —— lite 的工作区说明书（盒子型号/坑/命令/结论）。**唯一实例在 /root/AGENTS.md**，
 #                其余目录（/opt/lite、ws、以及任何会被当成 cwd 起的目录）只能是软链
 #                —— prompt.lua 按 cwd 逐级向上找，哪个目录少了哪一次就静默退回 lite
 #                自己的通用规则，人还看不出来。ensure_units 末尾统一补软链。
 tools/shot.sh                                   /root/shot.sh                                    755
+tools/shot.sh                                   /opt/desktop/bin/shot.sh                         755
 docs/x98h-AGENTS.md                             /root/AGENTS.md                                  644
 # 新增 app 的接入口（原件 §16）。**必须单独一份**：/root/AGENTS.md 每轮进 system prompt，
 # 上限 LITE_INSTRUCTIONS_CHARS=20000，塞在末尾会被静默切掉 → agent 永远读不到 →
@@ -346,7 +349,7 @@ deploy() {
 	# 整份清单拍上去等于覆盖别人的现场，所以给一条只补自举的路。
 	if [ "$BOOT" = 1 ]; then
 		BL=$(mktemp)
-		awk -v p=" /root/shot.sh /root/AGENTS.md /root/display.md " 'index(p, " " $2 " ")' "$LIST" > "$BL"
+		awk -v p=" /root/shot.sh /opt/desktop/bin/shot.sh /root/AGENTS.md /root/display.md " 'index(p, " " $2 " ")' "$LIST" > "$BL"
 		mv "$BL" "$LIST"
 	fi
 	# 远端 md5 一次取回：一百多个文件逐个 ssh 要几分钟（每次 ~0.4s 建连），
@@ -1238,7 +1241,7 @@ verify() {
 }
 
 verify_bootstrap() {
-	for f in /root/shot.sh; do
+	for f in /root/shot.sh /opt/desktop/bin/shot.sh; do
 		if ssh -n "$HOST" "[ -x $f ]"; then
 			echo "  shot.sh    $f 可执行"
 		else

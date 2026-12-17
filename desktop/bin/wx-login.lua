@@ -125,23 +125,22 @@ local AF_UNIX, SOCK_STREAM = 1, 1
 local O_RDONLY, O_WRONLY, O_CREAT = 0, 1, 64
 local LOCK_EX, LOCK_NB = 2, 4
 
--- 抓屏：**先 grim，后 shot.sh**。
+-- 抓屏：**只走 shot.sh**（用户口径 2026-12-17：截图都走这里）。
 --
--- wx-session.sh 是 `runuser -u box` 拉起来的，而 /root 是 0700 —— box 连
--- /root/shot.sh 都 stat 不到，execv 直接 ENOENT → rc=127。2026-12-10 00:19
--- 「遥控点微信不自动登录」就是这个：/tmp/wx-login-auto.log 每帧刷
--- `/root/shot.sh 失败 rc=127`，状态机从来没拿到过一帧。以 root 手动跑则好好的，
--- 所以自测一直是绿的。
+-- shot.sh 自己按「屏幕现在归谁」分档：desktop app.capture → wayland grim →
+-- grabplane。这里不再自己挑 grim / grabplane，只负责给它一个输出路径。
 --
--- 微信会话里正确的抓手是 **grim**：它跑在 sway 里，截的就是合成结果（实测
--- box+grim → 2560x1440 PNG 503KB，登录卡片和绿按钮都在）。grabplane 在这里
--- 反而没用 —— 主平面在 sway 手里，GETFB 出来的 fb 走 prime 换 fd 失败
--- （`prime: No such file or directory`）。
---
--- 顺带记两个已死的老写法：写死 `grim -o HDMI-A-1`（那个输出名在微信的 sway 里
--- 不存在，每帧 rc=1）；写死 `/root/shot.sh`（除 root 外谁也执行不了）。
-local GRIM = os.getenv("WX_GRIM") or "/usr/bin/grim"
-local SHOT = os.getenv("WX_SHOT") or "/root/shot.sh"
+-- 为什么以前会失败（别再踩）：
+--   · wx-session.sh 是 `runuser -u box` 拉起来的，而 /root 是 0700 —— box 连
+--     /root/shot.sh 都 stat 不到，execv 直接 ENOENT → rc=127（2026-12-10 00:19
+--     「遥控点微信不自动登录」就是这个）。所以 shot.sh 现在同时落一份在
+--     /opt/desktop/bin/shot.sh（box 可读可执行），这里默认用它。
+--   · box 身份抓不了 grabplane（主平面在 sway 手里，GETFB 出来的 fb 走 prime
+--     报 `prime: No such file or directory`），要走 sway 里的 grim —— 那条已收进
+--     shot.sh 第 2 档。
+--   · 已死的老写法：写死 `grim -o HDMI-A-1`（微信的 sway 里输出名随合成器变）；
+--     写死 `/root/shot.sh`（除 root 外谁也执行不了）。
+local SHOT = os.getenv("WX_SHOT") or "/opt/desktop/bin/shot.sh"
 local LOG = os.getenv("WX_LOG") or "/tmp/wx-login.log"
 local LOCKFILE = "/tmp/wx-login.lock"
 -- 同目录的兄弟脚本（wxmouse.lua）：真点击要借它，见 click_login
@@ -1042,26 +1041,13 @@ end
 
 local function grab_frame(dest)
   os.remove(dest)
-  local errs = {}
-  -- 每次抓屏前拉一次 ensure_wl()：它第一件事就是「env 里那个还活着吗」，
-  -- 活着立刻 return（一次 connect，成本可忽略），不活才去 /proc 里翻。
-  -- 2026-12-10 00:22 事故：这函数之前**只有定义没有调用**，WAYLAND_DISPLAY
-  -- 永远是 nil → grim 一帧没跑过；那时的错误串是「/root/shot.sh rc=127」，
-  -- 看着像权限问题，实际是连候选都没试到。
+  -- 只调 shot.sh（它自己选档：desktop app.capture / wayland grim / grabplane）。
+  -- ensure_wl() 仍然先拉一次：grim 那档要 WAYLAND_DISPLAY，shot.sh 会扫
+  -- /run/user/*/wayland-*，但把 env 指好能让它少扫一圈；成本是一次 connect。
   ensure_wl()
-  -- ① grim：在合成器内部截，唯一在 box 身份下真能出图的路
-  if os.getenv("WAYLAND_DISPLAY") then
-    local rc = run({ GRIM, dest }, true)
-    if rc == 0 and shot_ok(dest) then return true end
-    errs[#errs + 1] = GRIM .. " rc=" .. tostring(rc)
-  else
-    errs[#errs + 1] = GRIM .. " 跳过（没有 WAYLAND_DISPLAY）"
-  end
-  -- ② 退回盒子系统截图（root 场景 / desktop 占屏时它走 app.capture）
-  local rc2 = run({ SHOT, dest }, true)
-  if rc2 == 0 and shot_ok(dest) then return true end
-  errs[#errs + 1] = SHOT .. " rc=" .. tostring(rc2)
-  return nil, "抓屏失败：" .. table.concat(errs, "；")
+  local rc = run({ SHOT, dest }, true)
+  if rc == 0 and shot_ok(dest) then return true end
+  return nil, string.format("抓屏失败：%s rc=%s", SHOT, tostring(rc))
 end
 
 local function probe_frame(W0, H0, ppm_in)
