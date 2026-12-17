@@ -2283,6 +2283,103 @@ local function find_dlg_con(r)
   return nil, true   -- 树读到了，就是没有微信浮窗
 end
 
+-- 同上，但把浮窗的矩形一起带出来（按整屏居中画的那扇 330x231 框）。
+-- 返回 id, rect{x,y,w,h}, tree_ok —— 2026-12-17 实测浮动窗：
+--   rect {"x":1115,"y":604,"width":330,"height":231}（屏 2560x1440，中心 1280,719）
+local function find_dlg_rect(r)
+  local sk = sway_sock()
+  if not sk then return nil, nil, false end
+  local p = io.popen(string.format("SWAYSOCK=%s timeout 3 swaymsg -t get_tree 2>/dev/null", sk))
+  local j = p:read("*a") or ""
+  p:close()
+  if j == "" then return nil, nil, false end
+  local lim = math.floor(r.w * 0.5)
+  for id in j:gmatch('"id":%s*(%d+),%s*"type":%s*"floating_con"') do
+    local at = j:find('"id":%s*' .. id, 1)
+    local seg = at and j:sub(at, at + 2000) or ""
+    local x, y, w, h = seg:match('"rect":%s*{%s*"x":%s*(-?%d+),%s*"y":%s*(-?%d+),%s*"width":%s*(%d+),%s*"height":%s*(%d+)')
+    local is_wx = seg:find('"app_id":%s*"wechat"') ~= nil
+    if is_wx and w and tonumber(w) < lim and tonumber(h) < r.h then
+      return tonumber(id), { x = tonumber(x), y = tonumber(y),
+                             w = tonumber(w), h = tonumber(h) }, true
+    end
+  end
+  return nil, nil, true
+end
+
+-- 点掉那扇居中确认框的「Cancel / 取消」按钮（2026-12-17 加的）。
+-- 为什么不走 cancel_exist 的 ESC：ESC 要靠焦点，焦点给不了就两发都没用；
+-- 而这个框**按整屏居中**画（屏 2560x1440 → 中心 1280,719），位置恒定，
+-- 直接点按钮最稳。实测框 rect 1115,604 330x231 时：
+--   OCR 出 "Cancel" 框 x=201 y=149 w=47 h=18（框内坐标）→ 屏幕中心 1339,762。
+-- 不动点：坐标只来自「sway 树给的浮窗矩形 + 该矩形内 OCR 认出的按钮框」，
+-- 所以不走 M.click 那套 tag 白名单（chat/row/input/bar 是给主窗分区的，
+-- 对话框落在整屏中央，本来就不在里面）——但出处必须落在浮窗矩形内，越界就丢弃。
+-- 返回：
+--   "cancelled" 点完浮窗没了
+--   "absent"    树里就没有微信浮窗（一个鼠标事件都没发）
+--   "failed"    点了两发浮窗还在
+--   nil         前置条件不成立（窗口矩形不可信 / sway 树读不到），什么都没发
+function M.dlg_cancel()
+  local r = win()
+  if not r.trusted then
+    dbg("dlg_cancel：窗口矩形不可信，一个事件都不发")
+    return nil
+  end
+  local function dlg_now() return find_dlg_rect(r) end
+  local id, dr, tree_ok = dlg_now()
+  if not tree_ok then
+    dbg("dlg_cancel：读不到 sway 树，不盲点")
+    return nil
+  end
+  if not id then
+    dbg("dlg_cancel：树里没有微信浮窗 → 判定无框，一个事件都不发")
+    return "absent"
+  end
+  dbg("dlg_cancel：浮窗 con_id=%d rect %dx%d @%d,%d", id, dr.w, dr.h, dr.x, dr.y)
+
+  -- 在浮窗矩形里找「Cancel / 取消」这四个字；OCR 不可用就退回框内实测比例点。
+  local px, py
+  local bs = ocr_boxes(dr.x, dr.y, dr.w, dr.h, "dlgcancel")
+  if bs then
+    for _, b in ipairs(bs) do
+      local t = (b.text or ""):gsub("%s+", ""):lower()
+      if t == "cancel" or t == "取消" or t:find("cancel", 1, true) or t:find("取消", 1, true) then
+        px = b.sx + math.floor((b.w or 0) / 2)
+        py = b.sy + math.floor((b.h or 0) / 2)
+        dbg("dlg_cancel：OCR 认出按钮 %q → %d,%d", b.text, px, py)
+        break
+      end
+    end
+  else
+    dbg("dlg_cancel：OCR 不可用（这扇框只有 330x231，本来很快）")
+  end
+  if not px then
+    -- 兜底：实测 Cancel 中心在框内 (0.679, 0.686) 处（1339,762 vs 1115,604 330x231）
+    px = dr.x + math.floor(dr.w * 0.679)
+    py = dr.y + math.floor(dr.h * 0.686)
+    dbg("dlg_cancel：没认出按钮文字 → 按实测比例点 %d,%d", px, py)
+  end
+  if not (px >= dr.x and px <= dr.x + dr.w and py >= dr.y and py <= dr.y + dr.h) then
+    dbg("dlg_cancel：算出的点 %d,%d 不在浮窗 %dx%d @%d,%d 内 → 丢弃", px, py, dr.w, dr.h, dr.x, dr.y)
+    return nil
+  end
+
+  for i = 1, 2 do
+    dbg("dlg_cancel：第 %d 次点 %d,%d", i, px, py)
+    vm(string.format("click %d %d", px, py))
+    ffi.C.usleep(600000)
+    local id2 = dlg_now()
+    if not id2 then
+      dbg("dlg_cancel：第 %d 次点击后浮窗消失 → 已取消", i)
+      return "cancelled"
+    end
+    dbg("dlg_cancel：第 %d 次点击后浮窗还在，再点一次", i)
+  end
+  dbg("dlg_cancel：两发点击都没收掉 → 交调用方")
+  return "failed"
+end
+
 -- 取消「退出登录」确认框。返回：
 --   "cancelled" 确实挂着框，ESC 后认不出问句了（已取消）
 --   "absent"    屏上没有这个框 —— 一个键都没发
@@ -2638,6 +2735,11 @@ local sub = argv[1]
 if sub == "open" then
   local ok = M.open(argv[2] or "")
   print(ok and "open ok" or "open 未确认（标题未变）")
+elseif sub == "dlg-cancel" or sub == "dlg_cancel" or sub == "cancel-dlg" then
+  -- 点掉居中确认框的「Cancel / 取消」按钮（见 M.dlg_cancel 头注释）。
+  local res = M.dlg_cancel()
+  print(res and ("dlg_cancel " .. res) or "dlg_cancel 未执行（窗口不可信/sway 树读不到）")
+  if res == "failed" then os.exit(1) end
 elseif sub == "cancel_exist" or sub == "cancel-logout" then
   -- 只发键盘 ESC，一个鼠标事件都没有（见 M.cancel_exist 头注释）。
   local res = M.cancel_exist()
@@ -2798,6 +2900,7 @@ else
   wx.lua clear                  清空输入框
   wx.lua key   DOWN|ENTER|ESC   按键
   wx.lua copy  [会话名]         复制最末一条正文（省略=文件传输助手，自带进会话）
+  wx.lua dlg-cancel            点掉居中确认框的 Cancel/取消 按钮（sway 浮窗矩形 + OCR 认字）
   wx.lua cancel_exist          取消挂着的「退出登录」确认框（只发键盘 ESC，不点鼠标）
   wx.lua click  X Y [区]        点一下（区：chat/row/input/bar，默认 chat）
   wx.lua dclick X Y [区]        双击（同上，别拿它点按钮，没有整窗放行那一档）
