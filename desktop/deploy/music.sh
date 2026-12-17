@@ -172,8 +172,9 @@ SCALE='bilinear'
 # 屏幕模式：按面积挑最大（上限 MUSIC_MAX_W/H，默认 2560x1440），显式交给
 # mpv --drm-mode。不指定的话 mpv 跟 connector 的「首选模式」走，而 125 的内核
 # cmdline `video=HDMI-A-1:1920x1080@60e` 把 1080p 插到表头 —— 1440p 屏上音乐
-# 只能跑 1080p，频谱被上采样；盒子上的 /usr/local/bin/drm-setmode 不存在，
-# direct-env.sh 的模式基线整段是死代码，所以这里用 mpv 自带的选项兜住。
+# 只能跑 1080p，频谱被上采样。direct-env.sh 的模式基线只管 SDL 类 app（它设
+# CRTC、不管 mpv 的 --drm-mode），mpv 壳得自己传，所以这里用 mpv 自带选项兜住。
+# 规矩见 docs/x98h-newapp.md §0「上屏默认规矩」。
 # 连接器不能只认 status=connected：123（X98H）有画有模式表，status 仍报
 # disconnected（DDC/HPD 假死，和 play.sh 的 drm_conn 是同一个坑）。照 connected
 # 过滤会一个口都挑不到 → MODE_ARG 空 → mpv 跟内核兜底表跑 1024x768。

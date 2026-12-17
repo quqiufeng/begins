@@ -27,6 +27,37 @@ sway 持 master，桌面降级成 sway 的 wayland 客户端（`driver=wayland`�
 **你的新 app 走哪条，看它被谁拉起**——被桌面 `cmd` 拉起、又想让「返回」只隐藏不杀，就参考 §11 的微信写法；
 一次性直出 app 保持 KMS 直投、返回即退出。
 
+### 0 上屏默认规矩：服直投层，别自己定分辨率（2026-12-17）
+
+**直投层已经抽好了**：`desktop/tools/direct-env.sh` → 盒上 `/opt/drm/direct-env.sh`。
+任何要上屏的 app，**第一行就 `. /opt/drm/direct-env.sh`**，不要自己 export 那串变量：
+
+```sh
+. /opt/drm/direct-env.sh                       # kmsdrm / REQUIRE_DRM_MASTER=1 / seatd / XDG_RUNTIME_DIR / kmsflip.so
+DRM_REQUIRE_MASTER=0 . /opt/drm/direct-env.sh  # 由桌面让屏后进入的（阅读器写法）
+```
+
+它自带 `drm_mode_baseline`：起屏前把 CRTC 还原到 EDID `[preferred]` 模式。所以**桌面、阅读器、
+SDL 类 app（hello/tetris/game）都不用碰分辨率**——`FULLSCREEN_DESKTOP` 沿用 CRTC 现值，
+请求尺寸取 `SDL_GetCurrentDisplayMode(0)`；`real_mode=true` 见 §7 黑屏判据②。
+
+**只有绕过 SDL 自己选模式的（mpv 壳）才要挑模式**，且**只准读出、不准改**：目标模式是
+`/etc/display-mode.conf`（display-adapt 的产物），新 app 不写它。四条判据照抄
+`desktop/deploy/music.sh:186-224`（现场样子，别重写）：
+
+1. 显式传 `--drm-mode=<WxH>`；不传就吃 connector 首选模式，125 的 cmdline `video=` 会把表头改成
+   1080p，123 的 connector `status` 又常假报 `disconnected` → 直接掉内核兜底表 **1024x768**。
+2. **`connected` 只作优先级，不做硬门**；模式表非空用 `grep -q .` 判（sysfs `st_size` 恒 4096）。
+3. 候选：先 `/etc/display-mode.conf`（去掉 `@刷新`），再按面积挑最大（带上限）。
+4. 挑到只剩 `1024x768|800x600|640x480`（= EDID 没挂上，只剩兜底表）就**别指定**，交给程序自己决定。
+
+写 `/dev/fb0` 的（`desktop/tools/fbwall.c`）注意第三条路：DRM fbdev 的 fb0 **不跟模式走**
+（123 恒 1024x768，`FBIOPUT_VSCREENINFO` 返回 EINVAL），CRTC 2560x1440 时那张 1024x768 会被非等比
+拉伸。要按 `/sys/kernel/debug/dri/*/state` 的真实模式做预补偿（fbwall 就是逐像素映射）。
+
+要切屏（改模式）只有两个入口：`display-adapt` 与 `/usr/local/bin/drm-setmode`。**app 不许调**
+（desktop 抢回 master 会让它白切，还会把别人的模式搞乱）。
+
 ### 1 第一层：keybd（遥控键 → 动作）
 
 一个 app 想收遥控，**只需两个文件**，`keybd.lua` 重启不用改（`load_apps()` 扫目录）。
@@ -254,6 +285,7 @@ sleep 2; curl -s localhost:8080/api/box | head -c 300
 | `DESKTOP_APPS_FILE` 里的格子全没出 | 文件本身有语法错 → `cfg.apps_file_err`（只记不崩，所以不报屏幕）；顶层要能接受 `(appreg)` 参数，别写死 `require("core.appreg")` 之外的依赖 |
 | use hide/show 没反应 | 用的是老文本（`desktopq.py` 不在盒上就别硬调）；call 名是 `app.hide` 带参数 `name`，**不是** `app.hide.音乐` 那种 call 名——那条是 click 写法 |
 | 格子点了黑屏一下回桌面 | 直出 app 自己 `exit` 了（缺 env、DRM 被占、`/dev/dri/card0` 权限），看 `cfg.launch_log`（`launcher.lua:229` 落的 rc 文件） |
+| 画面只有 1024x768 / 字被放大、壁纸变形 | 没服直投层或自己定了分辨率：①shell 类没 `. /opt/drm/direct-env.sh`；②mpv 壳没传 `--drm-mode`（或拿 `connected` 当硬门挑不到口）→ 掉内核兜底表；③写 `/dev/fb0` 的没按 CRTC 真实模式预补偿。判据与写法见 **§0** |
 | 遥控没反应，别的 app 正常 | `apps/<name>.lua` 的 `detect()` 恒假 → 前台判定跳过它；看 `/tmp/keybd.log` 的 `apps:` 那行。**刚加的 app 忘了 reload keybd 也是这个症状** |
 | 摇杆推到底只动一格 / 一直抖 | 死区 8000 回落 3000 是滞回，正常只出一次边沿；要连续走就写 `M.repeatable("left")`，别指望摇杆自己连发 |
 | 手柄在桌面正常、进游戏就全哑 | 游戏 `sdlpad.open()` 已把设备从 keybd 抢走（`ctl_state.padgrab=false` 就是抢走了）。要么游戏退出时 `close()` 还回去，要么游戏里自己处理 `held()` |
