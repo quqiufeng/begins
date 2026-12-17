@@ -2309,9 +2309,11 @@ end
 
 -- 点掉那扇居中确认框的「Cancel / 取消」按钮（2026-12-17 加的）。
 -- 为什么不走 cancel_exist 的 ESC：ESC 要靠焦点，焦点给不了就两发都没用；
--- 而这个框**按整屏居中**画（屏 2560x1440 → 中心 1280,719），位置恒定，
--- 直接点按钮最稳。实测框 rect 1115,604 330x231 时：
---   OCR 出 "Cancel" 框 x=201 y=149 w=47 h=18（框内坐标）→ 屏幕中心 1339,762。
+-- 而这个框**按整屏居中**画（屏 2560x1440 → 中心 1280,719），尺寸固定 330x231，
+-- 按钮位置也就固定：框内 (0.679, 0.686)。所以**先按几何点直接点**（~1s），
+-- OCR 只留作兜底（6s，13:47 实测）。实测框 rect 1115,604 330x231 时：
+--   几何点 1339,762；OCR 出 "Cancel" 框 x=201 y=149 w=47 h=18（框内坐标）→ 1339,762，
+--   两条路落在同一个像素上（互相对得上，所以几何点可以不认字）。
 -- 不动点：坐标只来自「sway 树给的浮窗矩形 + 该矩形内 OCR 认出的按钮框」，
 -- 所以不走 M.click 那套 tag 白名单（chat/row/input/bar 是给主窗分区的，
 -- 对话框落在整屏中央，本来就不在里面）——但出处必须落在浮窗矩形内，越界就丢弃。
@@ -2338,45 +2340,58 @@ function M.dlg_cancel()
   end
   dbg("dlg_cancel：浮窗 con_id=%d rect %dx%d @%d,%d", id, dr.w, dr.h, dr.x, dr.y)
 
-  -- 在浮窗矩形里找「Cancel / 取消」这四个字；OCR 不可用就退回框内实测比例点。
-  local px, py
+  -- 先点几何点：这个框**按整屏居中**画、尺寸固定，Cancel 按钮就在框内
+  -- (0.679, 0.686) 处（实测 1339,762 vs 1115,604 330x231），不用 OCR 也准，
+  -- 一次点击 ~1s；OCR 那条路要 6s（13:47:25→13:47:31 实测）。
+  -- OCR 只当兜底：几何点没点掉（换了语言/DPI/按钮挪位）再去认字。
+  local function point_in(dr_, fx, fy)
+    local x = dr_.x + math.floor(dr_.w * fx)
+    local y = dr_.y + math.floor(dr_.h * fy)
+    if x < dr_.x or x > dr_.x + dr_.w or y < dr_.y or y > dr_.y + dr_.h then
+      dbg("dlg_cancel：算出的点 %d,%d 不在浮窗 %dx%d @%d,%d 内 → 丢弃",
+        x, y, dr_.w, dr_.h, dr_.x, dr_.y)
+      return nil
+    end
+    return x, y
+  end
+
+  local function hit(px, py, tag)
+    for i = 1, 2 do
+      dbg("dlg_cancel：%s第 %d 次点 %d,%d", tag, i, px, py)
+      vm(string.format("click %d %d", px, py))
+      ffi.C.usleep(600000)
+      if not dlg_now() then
+        dbg("dlg_cancel：%s第 %d 次点击后浮窗消失 → 已取消", tag, i)
+        return true
+      end
+      dbg("dlg_cancel：%s第 %d 次点击后浮窗还在", tag, i)
+    end
+    return false
+  end
+
+  local px, py = point_in(dr, 0.679, 0.686)
+  if px and hit(px, py, "几何点 ") then return "cancelled" end
+
+  -- 兜底：在浮窗矩形里认「Cancel / 取消」这几个字再点
+  local ox, oy
   local bs = ocr_boxes(dr.x, dr.y, dr.w, dr.h, "dlgcancel")
   if bs then
     for _, b in ipairs(bs) do
       local t = (b.text or ""):gsub("%s+", ""):lower()
       if t == "cancel" or t == "取消" or t:find("cancel", 1, true) or t:find("取消", 1, true) then
-        px = b.sx + math.floor((b.w or 0) / 2)
-        py = b.sy + math.floor((b.h or 0) / 2)
-        dbg("dlg_cancel：OCR 认出按钮 %q → %d,%d", b.text, px, py)
+        ox = b.sx + math.floor((b.w or 0) / 2)
+        oy = b.sy + math.floor((b.h or 0) / 2)
+        dbg("dlg_cancel：OCR 认出按钮 %q → %d,%d", b.text, ox, oy)
         break
       end
     end
   else
     dbg("dlg_cancel：OCR 不可用（这扇框只有 330x231，本来很快）")
   end
-  if not px then
-    -- 兜底：实测 Cancel 中心在框内 (0.679, 0.686) 处（1339,762 vs 1115,604 330x231）
-    px = dr.x + math.floor(dr.w * 0.679)
-    py = dr.y + math.floor(dr.h * 0.686)
-    dbg("dlg_cancel：没认出按钮文字 → 按实测比例点 %d,%d", px, py)
+  if ox and ox >= dr.x and ox <= dr.x + dr.w and oy >= dr.y and oy <= dr.y + dr.h then
+    if hit(ox, oy, "OCR 点 ") then return "cancelled" end
   end
-  if not (px >= dr.x and px <= dr.x + dr.w and py >= dr.y and py <= dr.y + dr.h) then
-    dbg("dlg_cancel：算出的点 %d,%d 不在浮窗 %dx%d @%d,%d 内 → 丢弃", px, py, dr.w, dr.h, dr.x, dr.y)
-    return nil
-  end
-
-  for i = 1, 2 do
-    dbg("dlg_cancel：第 %d 次点 %d,%d", i, px, py)
-    vm(string.format("click %d %d", px, py))
-    ffi.C.usleep(600000)
-    local id2 = dlg_now()
-    if not id2 then
-      dbg("dlg_cancel：第 %d 次点击后浮窗消失 → 已取消", i)
-      return "cancelled"
-    end
-    dbg("dlg_cancel：第 %d 次点击后浮窗还在，再点一次", i)
-  end
-  dbg("dlg_cancel：两发点击都没收掉 → 交调用方")
+  dbg("dlg_cancel：两轮点击都没收掉 → 交调用方")
   return "failed"
 end
 
