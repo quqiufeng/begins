@@ -86,6 +86,17 @@ function M.available()
   return get() ~= nil
 end
 
+-- 显式释放 ORT 会话。进程退出前不 destroy 的话，ORT 1.28 的线程池还会在
+-- 静态析构时跑着 → 退出瞬间 SIGSEGV（rc=139，结果早就打印完了，纯噪声）。
+-- 常驻调用方（wx.lua/wx-detect.lua）不需要调；命令行自检收尾调一次就干净。
+function M.close()
+  if handle ~= nil then
+    if lib and lib.ocr_simple_destroy then lib.ocr_simple_destroy(handle) end
+    handle = nil
+    model_set_name = nil
+  end
+end
+
 function M.error()
   return load_err
 end
@@ -178,6 +189,8 @@ if arg and arg[0] and arg[0]:find("wx%-ocr") then
     local t = M.text(path)
     print(t or "")
   end
+  M.close()
+  io.stdout:flush()
 end
 
 return M

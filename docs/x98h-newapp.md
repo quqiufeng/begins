@@ -810,8 +810,8 @@ tmux capture-pane -pt at | tail -20
   自检入口 `M.model_set()`）、lite `lua/ffi/ocr.lua`（`model_set()`）、`ocrsrc/ocrd.c`（`try_dir()`）。
   目录里只放 v4 的老机器行为完全不变。
 - **踩坑：字典 `cap = 8192` 是老常量**。v5 字典 18383 条 → 静默截断到 8192，识别不出字还看不出来
-  （实测丢 `NAS`、`0.37%`；日志只报 `dict 8192 chars`）。已改 `cap = 32768` + 截断时打 stderr。
-  换任何更大的字典先看这一行。
+  （实测丢 `NAS`、`0.37%`；日志只报 `dict 8192 chars`）。已改成**按需 `realloc` 扩容**
+  （日志报真数：`[ocr] dict 18383 chars, 18385 classes`）。换任何更大的字典先看这一行。
 - 实测（同一张 1520×632 中英混排图，3 次取最好）：盒 A55 **v4 14.49s → v5 13.71s（快 5%）**，
   且 v5 保住空格；x86 上 v5 略慢（0.69→0.73s），单图无所谓。
 - 部署（模型不进 git，手工推）：
@@ -825,3 +825,28 @@ tmux capture-pane -pt at | tail -20
 - 盒上 `ocrd.service` 未启用（`/run/ocrd.sock` 不存在），`ocrd.c` 已同步 v5 优先，但二进制没重编
   （盒上没有 ORT 头）；要用时先补头再 `helper/build.sh libocr_simple ocrd`。
 - **不升级 PP-OCR-VL-1.8**：PaddleOCR 3.8 默认模型，要 GPU/1.92G 权重，A55 + 3.7G 内存跑不动。
+
+### 13.1 123 上把 OCR 真开启（2026-12-17）
+
+123 之前整条 OCR 链是空的：`/opt/desktop/bin` 没有 `wx-ocr.lua`（**漏在 MANIFEST 外**，
+wx-detect 一直报「未启用」）、没有 `/opt/desktop/models`、库只在 `/opt/dist/...` 里躺着。
+
+- 落位：`/opt/desktop/models/` 放 v5 三件 + **v4 三件**（从盒上 `/opt/models/ocr` 拷过来作回落）；
+  `wx-ocr.lua` 已进 `tools/deploy-opt.sh` 清单；`libocr_simple.so` 落 `/opt/desktop/lib/`。
+- 盒上编译（gcc 14.2 + 系统 `/usr/include/onnxruntime` 头，`ORT_API_VERSION 21`）：
+  ```
+  cd /tmp && gcc -O2 -fPIC -shared -o libocr_simple.so ocr_simple.c \
+      -I/usr/include/onnxruntime -L/opt/dist/lite-linux-arm64/lib/sherpa -l:libonnxruntime.so \
+      -lm -Wl,-rpath,/opt/dist/lite-linux-arm64/lib/sherpa
+  ```
+  **别链 Debian 包的 `/usr/lib/aarch64-linux-gnu/libonnxruntime.so.1.21`**：`dlopen` 就
+  `Illegal instruction`（rc=132，A55 缺它要的指令）；sherpa 那份 1.28.2 在 123 上正常，
+  且 `GetApi(21)` 向后兼容 1.21 的头。源文件要四处一起 scp（`ocr_simple.c` + `stb_image.h` +
+  `rec.inc` + `segment.inc`，少一个就 `stb_image.h: No such file`）。
+- **退出 SIGSEGV（rc=139）**：`ocr_simple_create` 的 ORT 线程池在进程退出时还没停，
+  不 `ocr_simple_destroy` 就在静态析构里崩（老库也这样，跟 v4/v5 无关；结果早就打印完了）。
+  `wx-ocr.lua` 加了 `M.close()`，命令行入口收尾调它 + `io.stdout:flush()` → CLI 与
+  `os.exit` 都是 rc=0。常驻调用方（wx.lua/wx-detect.lua）不用管。
+- 实测：`[ocr] dict 18383 chars → 18385 classes`，`model_set()=PP-OCRv5_mobile_det.onnx`，
+  整屏 `/tmp/m1.png` 672 字约 10s，`wx-ocr.lua /tmp/m1.png 三上悠亚` 直接命中
+  `1502 464 113 44`。
