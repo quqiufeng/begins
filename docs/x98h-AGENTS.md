@@ -61,7 +61,7 @@ curl -s localhost:8765/health         # 我自己（serve）还活着吗 {queued
 | 截图 | **只用** `/root/shot.sh out.png` | 三档自动选路，别自己写 lua/ffmpeg |
 | 读写 NAS | WebDAV（`dav://`），凭据 `/root/.env` | `WEBDAV_URL/USER/PASS/MOVIES/MUSIC/SEARCH` |
 | 手机/微信派活 | `:8765`（lite serve）+ H5 `:8081` | `/api/send` 把一句话塞进本进程 |
-| 微信 | sway 合成器 + `/opt/wechat/wechat`（wayland 客户端） | 会话常驻，见 §4-1。**2026-12-17 已删自带浏览器内核 `RadiumWMPF/`（346M，`/opt/wechat` 718M→372M）**：登录/聊天/传文件正常，小程序·公众号·聊天链接·视频号打不开；删了不可恢复（重装 deb 才有，`chrome.md` §16.8）。**发新盒子的离线包**：`tools/pack-wechat.sh` → `dist/wechat-4.1.13.29-arm64-*.tar.xz`（**76M**/解包 291M，xz + 只留微信本体：不含 RadiumWMPF、不含 XEditor/XFile/ocr_model、不含个人信息；自带 `install.sh` 补依赖），`tar -xJf` 解，见 `docs/wechat.md` §15 |
+| 微信 | sway 合成器 + `/opt/wechat/wechat`（wayland 客户端） | 会话常驻，见 §4-1。**2026-12-17 已删自带浏览器内核 `RadiumWMPF/`（346M，`/opt/wechat` 718M→372M）**：登录/聊天/传文件正常，小程序·公众号·聊天链接·视频号打不开；删了不可恢复（重装 deb 才有，`chrome.md` §16.8）。**发新盒子的离线包**：`tools/pack-wechat.sh` → `dist/wechat-4.1.13.29-arm64-*.tar.xz`（**62M**/解包 233M，只留微信本体：不含 RadiumWMPF、XEditor/XFile/ocr_model、语音视频库(换空壳 so)、VLC/OCR、个人信息；自带 `install.sh` 补依赖），`tar -xJf` 解，见 `docs/wechat.md` §15 |
 | 硬解转码 | `/opt/ffmpeg-hw/ffmpeg`、`/opt/drm/v4l2hevc-aarch64` | 见 §6 |
 | 内核/系统 | 能编能装（`~/x88Prox3/install.sh`） | **先问用户**，这是不可回退动作 |
 

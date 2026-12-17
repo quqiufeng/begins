@@ -1409,16 +1409,29 @@ wx.lua dlg-cancel → cancelled      # 几何点 (1339,762)，浮窗消失
 
 ```bash
 tools/pack-wechat.sh                  # 默认从 root@192.168.1.123 打包「只要微信本体」
-# → dist/wechat-4.1.13.29-arm64-<日期>.tar.xz   (76M，解包 291M，96 个文件)
-tools/pack-wechat.sh --full           # 连 XEditor/XFile/ocr_model 一起带 → 约 120M（373M 解包）
+# → dist/wechat-4.1.13.29-arm64-<日期>.tar.xz   (62M，解包 233M，30 个文件)
+tools/pack-wechat.sh --full           # 全量（只剔 RadiumWMPF）→ 约 120M（373M 解包）
 # 换机器：tools/pack-wechat.sh --host root@IP ；自定输出：-o /tmp/x.tar.xz
 ```
 
-**体积**：gzip 165M → **xz -9 76M**（只换算法）；再剔三个按需加载的附属件
-（`XEditor/` 27M 文档编辑器、`XFile/` 30M 文件预览、`ocr_model/` 27M 图片文字识别，压缩后共 44M）
-→ 291M 解包 / **76M 压缩**。这三样主程序启动不加载（123 现役 `wechat` 进程 maps 里只有
-顶层 `lib*.so`，`wxocr`/`wxplayer`/`wxutility` 子进程也没碰 `ocr_model`/`XFile`/`XEditor`），
-只在用到对应功能时才拉 → 缺了它们：聊天图片「提取文字」、文档预览、编辑器打不开，**登录/聊天/发消息/发图/发文件不受影响**。
+**体积**：gzip 165M → xz -9 76M（只换算法）→ 再剔「盒子用不到的功能」**62M / 解包 233M**
+（官方 deb 解包 718M）：
+
+| 剔掉 | 省 | 缺了会怎样 |
+|---|---|---|
+| `RadiumWMPF/`（自带浏览器内核） | 346M | 小程序/公众号/聊天链接/视频号打不开 |
+| `XEditor/` `XFile/` `ocr_model/` | 84M | 文档编辑器、文件预览、图片提取文字不可用 |
+| `libvoipCodec/Channel/Comm`（**换成空壳 so**） | 20M | 语音/视频通话不可用（盒子没麦没摄像头） |
+| `vlc_plugins/` `wxplayer` `libvlc*/libvlccore*` | 10M | 聊天里放不了视频（**图片/文件发送不走 VLC**） |
+| `libwxocr.so` + `wxocr` | 27M | 图片提取文字（`ocr_model` 本来就不带，留着也用不了） |
+
+**登录 / 聊天 / 发文字 / 发图片 / 发文件都不受影响。**
+
+- 三个 `libvoip*` 写在主程序 `DT_NEEDED` 里，直接删 = 加载期 `cannot open shared object` 起不来；
+  所以 `pack-wechat.sh` 的 `slim_stub()` **按原库符号表生成同 soname、同符号名的空壳 so**
+  （函数空实现、数据零填充，aarch64 交叉编 32K/12K/48K 替 19M/1.5M/0.5M）。真调到语音视频才走进空实现。
+- 缺 `XEditor`/`XFile`/`ocr_model` 不影响启动：123 现役 `wechat` 进程 maps 里只有顶层 `lib*.so`，
+  `wxocr`/`wxplayer`/`wxutility` 子进程也没映射它们，属于按需加载。
 
 **装到新盒子**（两条命令）：
 
@@ -1442,7 +1455,10 @@ ssh root@<新盒子> 'mkdir -p /tmp/wxpack && tar -xJf /tmp/wechat-*.tar.xz -C /
 
 | 剔掉 | 为什么 / 后果 |
 |---|---|
-| `XEditor/` `XFile/` `ocr_model/`（84M，压缩 44M） | 三个按需加载的附属件，默认剔（`--full` 才带）。缺了只影响图片提取文字/文档预览/编辑器，主流程不受影响；dpkg 清单里的空目录也一并清掉 |
+| `XEditor/` `XFile/` `ocr_model/`（84M） | 三个按需加载的附属件，默认剔（`--full` 才带）。缺了只影响图片提取文字/文档预览/编辑器，主流程不受影响；dpkg 清单里的空目录也一并清掉 |
+| `libvoipCodec.so`/`libvoipChannel.so`/`libvoipComm.so`（20M → 空壳 92K） | 语音视频编解码。**不能直接删**（主程序 `DT_NEEDED`），换成同符号空壳 so；缺功能不影响登录/图文 |
+| `vlc_plugins/` `wxplayer` `libvlc*` `libvlccore*`（10M） | 聊天里的视频播放器（VLC 插件 + 子进程），默认剔 |
+| `libwxocr.so` + `wxocr`（27M） | 图片文字识别（`ocr_model` 不带，它也没用），默认剔 |
 | `RadiumWMPF/`（346M）+ `com.tencent.wechatappex.desktop` + `wechat-browser.png` | 微信自带浏览器内核。删了 → 登录/聊天/传文件正常，小程序·公众号·聊天链接·视频号打不开（`chrome.md` §16.8）。装完 `/opt/wechat` 372M 而不是 718M |
 | `~/.xwechat`（登录态，132M）、`~/xwechat_files`（聊天记录，210M） | 个人信息目录，本来就不在 `/opt/wechat`；脚本另有白名单，只收 `/opt/` 与 `/usr/`，并断言包里没有 `.xwechat`/`xwechat_files`/`WeChatAppEx` |
 | `/opt/wechat/bin/wx-detect.lua` | 盒上残留的旧份（11K，md5 与 `/opt/desktop/bin/wx-detect.lua` 不同）。规范份在 `/opt/desktop/bin`，由 `tools/deploy-opt.sh` 推；不在 dpkg 清单里，天然进不来 |
@@ -1453,8 +1469,10 @@ box 用户。新盒子顺序：先 `tools/pack-wechat.sh` 装 `/opt/wechat`，�
 `tools/deploy-opt.sh --host root@<IP>`（含 `--bootstrap` 自举三件套）推桌面件。
 
 **验收（2026-12-17，123 上实测）**：
-- 精简包内 `opt/wechat` 86 个文件 md5 与 123 现役 `/opt/wechat`（排除 `bin/`、`XEditor/`、`XFile/`、`ocr_model/`）逐行一致
-- tar 解到 123 的 `/var/tmp/wxpack` = 291M，`ldd` 全部 `not found` 为空；`sh install.sh` 命中「已存在 /opt/wechat」拒绝，`rc=1`
+- 精简包 62M / 30 个文件 / 解包 233M；`ldd` 扫 `wechat`、`lib*.so*`、`wxutility` **无 `not found`**（空壳 so 的 `SONAME`/导出符号数与原库一致：142/2/153）
+- **启动实测**（headless sway + 虚拟指针，`HOME` 用干净临时目录）：解出来的 `/var/tmp/wxtest4/opt/wechat/wechat` 起得来，sway 树出现
+  `app_id=wechat` 的 `Weixin` 窗，grim 抓到「Scan to log in」二维码页（与未裁剪版逐像素同尺寸/同布局）——说明空壳 `libvoip*` 与删掉的 VLC/OCR 没影响启动
+- `sh install.sh` 命中「已存在 /opt/wechat」拒绝，`rc=1`
 - 解包要 `tar -xJf`（GNU tar + xz-utils，debian 自带）
 - `/usr/bin/wechat` 软链不在 deb 文件清单里（是 deb `postinst` 里 `ln -snf` 建的），
   `pack-wechat.sh` 自己补进包（`usr/bin/wechat -> /opt/wechat/wechat`）
