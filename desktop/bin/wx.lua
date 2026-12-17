@@ -2015,10 +2015,21 @@ end
 
 -- 进会话：只点会话列表第一行，不走搜索。
 -- 会话名对得上：互相包含即可（"这就是大叔" vs "这就是大叔-吃货对接"）。
+-- 别名表：微信 UI 语言跟系统 locale 走。123 上是 en_US.UTF-8 → 置顶的
+-- 「文件传输助手」在列表和标题栏里都画成 "File Transfer"（2026-12-17 实测：
+-- wx-bridge 报「会话列表里没认出 "文件传输助手"（OCR 结果：15 行）」）。
+local NAME_ALIAS = {
+  ["文件传输助手"] = { "file transfer", "filetransfer" },
+}
 local function name_hit(text, name)
   if not text or not name or text == "" or name == "" then return false end
-  local t, n = text:lower(), name:lower()
-  return t:find(n, 1, true) ~= nil or n:find(t, 1, true) ~= nil
+  local t = text:lower()
+  local names = { name:lower() }
+  for _, a in ipairs(NAME_ALIAS[name] or {}) do names[#names + 1] = a end
+  for _, n in ipairs(names) do
+    if t:find(n, 1, true) ~= nil or n:find(t, 1, true) ~= nil then return true end
+  end
+  return false
 end
 
 -- 会话列表第一行就是目标就直接点（唯一路径）。

@@ -83,7 +83,14 @@ local HOME = env("HOME") or "/root"
 local RUNDIR = writable("/run") and "/run" or
   ((function() C.mkdir(HOME .. "/.cache", 493) return HOME .. "/.cache" end)())
 local STATE  = env("WX_STATE")  or (RUNDIR .. "/wx-detect.state")
-local EVENTS = env("WX_EVENTS") or (RUNDIR .. "/wx-newmsg.jsonl")
+-- EVENTS 的默认值必须和 wx-bridge.path/service 里的"逐字节一致"（那两处写死
+-- /home/box/.cache/wx-newmsg.jsonl）：以前这里是 RUNDIR，123 上 detect 以 root 跑
+-- （override.conf User=root）→ writable("/run") 为真 → 写 /run/wx-newmsg.jsonl，
+-- 而 inotify 盯的是 /home/box/.cache/... → 文件永远不触发、也不报错，
+-- 红点亮着、bridge 一次都没被拉起（2026-12-17 排到的）。
+local EVENTS = env("WX_EVENTS") or
+  (writable("/home/box/.cache") and "/home/box/.cache/wx-newmsg.jsonl" or
+   (RUNDIR .. "/wx-newmsg.jsonl"))
 
 -- ── 小工具 ────────────────────────────────────────────────────────────────
 local function log(fmt, ...)

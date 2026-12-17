@@ -193,6 +193,9 @@ desktop/deploy/atlas.service                    /etc/systemd/system/atlas.servic
 desktop/main.lua                                /opt/desktop/main.lua                             644
 desktop/bin/vmoused.lua                         /opt/desktop/bin/vmoused.lua                      755
 desktop/bin/vmouse.lua                          /opt/desktop/bin/vmouse.lua                       755
+# wx-bridge 取正文靠 dynamic.lua 驱动 wx.lua（漏在清单外过——2026-12-17 123 上
+# wx-bridge 报 cannot open /opt/desktop/bin/dynamic.lua，新消息取不到正文、游标不推进）
+desktop/bin/dynamic.lua                        /opt/desktop/bin/dynamic.lua                      644
 desktop/bin/wx-calib.lua                        /opt/desktop/bin/wx-calib.lua                     644
 desktop/bin/wx-login.lua                        /opt/desktop/bin/wx-login.lua                     755
 desktop/bin/wx.lua                              /opt/desktop/bin/wx.lua                           755
