@@ -803,7 +803,22 @@ function M.click(x, y, tag)
   if not click_in_range(x, y, tag) then return false end
   return vm(string.format("click %d %d", x, y))
 end
-function M.key(name)     return vm("key " .. name:upper()) end
+-- ESC 是唯一的「一按就把微信登出」的键（12-17 两次实测：ESC 打到微信主窗，
+-- 2s 后 sway 树里就挂出「Log out?」floating_con）。所以 ESC 也要过闸：
+-- 只在**真有模态浮窗**（选择文件 / 确认框）时才发，那时 ESC 的语义是「关掉这层」；
+-- 没浮窗时这一发 ESC 落在主窗上 = 退出登录，一个键都不许发。
+-- 闸必须 fail-closed：sway 树读不到（sock 不在/超时）就当「没有浮窗」拒发。
+local esc_gate  -- 在 find_dlg_rect 之后赋值（工具在那节才定义）
+
+function M.key(name)
+  local k = name:upper()
+  if k == "ESC" and esc_gate and not esc_gate() then
+    trace("ESC 被闸拦下：窗口里没有模态浮窗（ESC 打在微信主窗上就是「退出登录」）")
+    dbg("ESC 被闸拦下（无浮窗）—— 不发")
+    return false
+  end
+  return vm("key " .. k)
+end
 -- 双击走同一套 tag，默认聊天列（它只在 CLI 排错路径上用，但闸门一致）
 function M.dclick(x, y, tag)
   tag = CLICK_TAGS[tag] and tag or "chat"
@@ -2759,6 +2774,15 @@ local function find_dlg_rect(r)
   return nil, nil, true
 end
 
+-- ESC 闸的实现（M.key 里 forward 声明过）：有微信浮窗才放行。
+esc_gate = function()
+  local r = win()
+  if not r then return false end
+  local id, rect, tree_ok = find_dlg_rect(r)
+  if not tree_ok then return false end        -- 树读不到 → 当他没有浮窗
+  return id ~= nil and rect ~= nil
+end
+
 -- 点掉那扇居中确认框的「Cancel / 取消」按钮（2026-12-17 加的）。
 -- 为什么不走 cancel_exist 的 ESC：ESC 要靠焦点，焦点给不了就两发都没用；
 -- 而这个框**按整屏居中**画（屏 2560x1440 → 中心 1280,719），尺寸固定 330x231，
@@ -3354,7 +3378,8 @@ elseif sub == "type" then
 elseif sub == "key" then
   local k = argv[2] or ""
   if k == "" then die("用法: wx.lua key DOWN|ENTER|ESC|TAB|...") end
-  print(M.key(k) and ("key " .. k .. " ok") or ("key " .. k .. " 超时"))
+  print(M.key(k) and ("key " .. k .. " ok")
+        or ("key " .. k .. " 未发出（队列超时，或被按停落点闸拦下——ESC 需有浮窗）"))
 elseif sub == "clear" then
   print(M.clear() and "clear ok" or "clear 失败")
 elseif sub == "dclick" or sub == "click" then
