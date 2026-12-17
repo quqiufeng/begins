@@ -3250,6 +3250,119 @@ function M.send_file(name, path)
   return false
 end
 
+------------------------------------------------------------------ 消红点
+-- 用户 2026-12-17：最左那栏（rail 的聊天 tab）上挂着未读红点，淡红点来源是
+-- Service Accounts / Official Accounts / 群 这些会话行，不是普通消息。
+-- clear_red：抓一张窗内 PPM（win_ppm）→ 量 rail 上有没有红点 → 量会话列表
+-- 每行头像右上角的红点 → 逐行点开（row tag 左键，点开就等于把该行未读清掉）
+-- → 再量一次 rail 红点还在不在。
+-- 全程只读像素 + 发左键，**不碰键盘**（ESC 落主窗就是「退出登录」）。
+local function is_red_px(R, G, B)
+  return R and R > 165 and G and G < 105 and B and B < 105
+end
+
+-- 扫一块区域里的红色像素团：连通域（4 邻接），返回 {x0,x1,y0,y1,n,x,y}。
+-- 必须带包围盒：会话行头像**照片本身**也有成片红色（23:41 实测那一版按 y 聚类
+-- 只要 n>=8 就把头像当红点，连点了十几行会话）。真红点是 8x8 实心圆、n≈44。
+local function red_blobs(img, x0, x1, y0, y1)
+  x1 = math.min(x1, img.w - 1)
+  y1 = math.min(y1, img.h - 1)
+  local W = x1 - x0 + 1
+  if W <= 0 or y1 < y0 then return {} end
+  local Hh = y1 - y0 + 1
+  local mark = {}
+  local function isred(ix, iy)
+    local k = iy * W + ix
+    if mark[k] ~= nil then return false end
+    local R, G, B = img.px(img, x0 + ix, y0 + iy)
+    return is_red_px(R, G, B)
+  end
+  local out = {}
+  for iy = 0, Hh - 1 do
+    for ix = 0, W - 1 do
+      local k = iy * W + ix
+      if mark[k] == nil then
+        local R, G, B = img.px(img, x0 + ix, y0 + iy)
+        if is_red_px(R, G, B) then
+          local st, pts = { { ix, iy } }, 0
+          mark[k] = true
+          local bx0, bx1, by0, by1, sx, sy = ix, ix, iy, iy, 0, 0
+          while #st > 0 do
+            local q = table.remove(st)
+            local qx, qy = q[1], q[2]
+            pts = pts + 1; sx = sx + qx; sy = sy + qy
+            if qx < bx0 then bx0 = qx end; if qx > bx1 then bx1 = qx end
+            if qy < by0 then by0 = qy end; if qy > by1 then by1 = qy end
+            for _, d in ipairs({ { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }) do
+              local nx, ny = qx + d[1], qy + d[2]
+              if nx >= 0 and nx < W and ny >= 0 and ny < Hh then
+                local nk = ny * W + nx
+                if mark[nk] == nil and isred(nx, ny) then
+                  mark[nk] = true
+                  st[#st + 1] = { nx, ny }
+                end
+              end
+            end
+          end
+          out[#out + 1] = { x0 = x0 + bx0, x1 = x0 + bx1, y0 = y0 + by0, y1 = y0 + by1,
+                            n = pts, x = x0 + sx / pts, y = y0 + sy / pts,
+                            w = bx1 - bx0 + 1, h = by1 - by0 + 1 }
+        end
+      end
+    end
+  end
+  return out
+end
+
+-- rail 上的红点：最左 80px、上半段（和 click_in_range 的 rail 闸同一条）。
+-- 实测 15x15、n≈134（头像照片里偶尔的碎片 n<8 不算）。
+local function rail_red(img)
+  local tot = 0
+  for _, b in ipairs(red_blobs(img, 0, 80, 0, 900)) do
+    if b.n >= 40 and b.w >= 8 and b.w <= 24 and b.h >= 8 and b.h <= 24 then
+      tot = tot + 1
+    end
+  end
+  return tot
+end
+
+-- 返回 ok(bool), why(string)
+-- 用户 2026-12-17 23:44 给的做法（实测有效，别自己发明点会话行的办法）：
+--   ① 左栏（rail）那个红点 = 「某个功能页（订阅号/服务号/群折叠…）」的未读，
+--      双击它 = 跳进那个功能页；② 然后点**第二列搜索框下第一行**（G.ROW1_Y=113），
+--      那一行就是该功能页的聚合条，点一下这个红点就没了。
+--   早先版本去扫「会话行头像右上角的 8x8 红点」逐行点开 —— 那会点开一堆真实
+--   会话、把别人的未读全清掉（而且头像照片里的红色还会误判）。已删除。
+function M.clear_red(max_rounds)
+  max_rounds = max_rounds or 3
+  local r = win()
+  if not r then return false, "no-window" end
+  if r.trusted == false then return false, "window-untrusted" end
+  local sbm = sb_now()
+  if not sbm then return false, "no-geometry" end
+  for round = 1, max_rounds do
+    local img = win_ppm(r)
+    if not img then return false, "grab-failed" end
+    local dots = rail_red(img)
+    if dots == 0 then
+      trace("clear_red：左栏没有红点（第 %d 轮）", round)
+      return true, "clean"
+    end
+    trace("clear_red：第 %d 轮，左栏有 %d 个红点", round, dots)
+    -- ① 双击 rail 聊天 tab（红点画在它右上角，实测点 (42,107) 就跳得到）
+    M.dclick(r.x + 42, r.y + 107, "rail")
+    ffi.C.usleep(700000)
+    -- ② 点第二列搜索框下第一行 = 那个功能页的聚合条，点完红点就消
+    local ok = M.click(r.x + 150, r.y + G.ROW1_Y, "row")
+    trace("clear_red：点第 1 行 %d,%d → %s", r.x + 150, r.y + G.ROW1_Y, tostring(ok))
+    if not ok then return false, "row-click-failed" end
+    ffi.C.usleep(1200000)
+  end
+  local img = win_ppm(r)
+  if img and rail_red(img) == 0 then return true, "clean" end
+  return false, "still-red"
+end
+
 M.file = M.send_file
 M.image = M.send_file
 
@@ -3382,6 +3495,9 @@ elseif sub == "key" then
         or ("key " .. k .. " 未发出（队列超时，或被按停落点闸拦下——ESC 需有浮窗）"))
 elseif sub == "clear" then
   print(M.clear() and "clear ok" or "clear 失败")
+elseif sub == "clear-red" or sub == "clear_red" then
+  local ok, why = M.clear_red(tonumber(argv[2]) or nil)
+  print("clear_red: " .. tostring(ok) .. " (" .. tostring(why) .. ")")
 elseif sub == "dclick" or sub == "click" then
   -- 手动点击也要报语义区（chat/row/input/bar），没有「整窗放行」这一档。
   -- 2026-12-10 17:3x 之前这里是写死 tag="menu" 的调试口，四个退出登录真坐标
