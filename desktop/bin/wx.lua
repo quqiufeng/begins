@@ -3340,27 +3340,41 @@ function M.clear_red(max_rounds)
   if r.trusted == false then return false, "window-untrusted" end
   local sbm = sb_now()
   if not sbm then return false, "no-geometry" end
+  local entered = false
+  local function rail_dclick(why)
+    entered = true
+    M.dclick(r.x + 42, r.y + 107, "rail")
+    trace("clear_red：双击 rail 第一个图标（%s）", why)
+    ffi.C.usleep(800000)
+  end
+  local ok, why = true, "clean"
   for round = 1, max_rounds do
     local img = win_ppm(r)
-    if not img then return false, "grab-failed" end
+    if not img then ok, why = false, "grab-failed"; break end
     local dots = rail_red(img)
     if dots == 0 then
       trace("clear_red：左栏没有红点（第 %d 轮）", round)
-      return true, "clean"
+      ok, why = true, "clean"; break
     end
     trace("clear_red：第 %d 轮，左栏有 %d 个红点", round, dots)
-    -- ① 双击 rail 聊天 tab（红点画在它右上角，实测点 (42,107) 就跳得到）
-    M.dclick(r.x + 42, r.y + 107, "rail")
-    ffi.C.usleep(700000)
-    -- ② 点第二列搜索框下第一行 = 那个功能页的聚合条，点完红点就消
-    local ok = M.click(r.x + 150, r.y + G.ROW1_Y, "row")
-    trace("clear_red：点第 1 行 %d,%d → %s", r.x + 150, r.y + G.ROW1_Y, tostring(ok))
-    if not ok then return false, "row-click-failed" end
+    -- ① 双击 rail 第一个图标（聊天 tab，红点画在它右上角）→ 跳进那个功能页
+    rail_dclick("进功能页")
+    -- ② 点第二列搜索框下第一行 = 该功能页的聚合条，点一下红点就消
+    if not M.click(r.x + 150, r.y + G.ROW1_Y, "row") then
+      ok, why = false, "row-click-failed"; break
+    end
+    trace("clear_red：点第 1 行 %d,%d", r.x + 150, r.y + G.ROW1_Y)
     ffi.C.usleep(1200000)
+    if round == max_rounds then
+      local img2 = win_ppm(r)
+      if img2 and rail_red(img2) == 0 then ok, why = true, "clean"
+      else ok, why = false, "still-red" end
+    end
   end
-  local img = win_ppm(r)
-  if img and rail_red(img) == 0 then return true, "clean" end
-  return false, "still-red"
+  -- ③ 用户 23:45：点了第 1 行之后**再双击第一列第一个图标**回到主会话列表
+  -- （否则人停在功能页里，不是平时那个聊天界面）。
+  if entered then rail_dclick("回主会话列表") end
+  return ok, why
 end
 
 M.file = M.send_file
