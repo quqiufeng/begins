@@ -1140,3 +1140,43 @@ cd /opt/desktop/bin && luajit wx.lua image "文件传输助手" /tmp/wx-reply.pn
 ```bash
 cd /opt/desktop/bin && luajit wx-bridge.lua selftest wrap 3 | grep -c "回复别刷屏"   # 1
 ```
+
+## 13. 123 上新消息链断了三截（2026-12-17 13:0x，cf5513c）
+
+症状：手机往「文件传输助手」发消息，屏幕上微信角标亮着，但 lite 那边没反应。
+`systemctl is-active wx-detect` 一直是 active —— **不是服务没起**，是链子中间三处都断：
+
+1. **事件文件不在同一个路径**（最隐蔽，一断全链哑）
+   - `wx-detect.service.d/override.conf` 在 123 上写 `User=root`（125 的 box 账号在 123 上
+     不存在，照 125 的 Unit 跑会 217/USER），所以 `writable("/run")` 为真 →
+     `EVENTS` 落到 `/run/wx-newmsg.jsonl`。
+   - 而 `wx-bridge.path`/`wx-bridge.service` 里写死 `/home/box/.cache/wx-newmsg.jsonl`。
+   - 结果：detect 每 30s 往 `/run/...` 追加一行，inotify 盯的却是 `/home/box/.cache/...`，
+     **既不触发也不报错**，`systemctl status wx-bridge` 一直 inactive (dead)。
+   - 修：`wx-detect.lua` 里 `EVENTS` 默认值优先 `/home/box/.cache`（可写就用它），
+     跟 path/service 逐字节一致。三处路径必须肉眼核对，这坑看日志看不出来。
+
+2. **`dynamic.lua` 漏在 MANIFEST 外**
+   - `wx-bridge` 调 `/opt/desktop/bin/dynamic.lua` 取正文；该文件只在仓库 `desktop/bin/`，
+     `tools/deploy-opt.sh` 的清单里没有 → 123 上 `cannot open /opt/desktop/bin/dynamic.lua`。
+   - 日志现象：`copy_last：stdout 空（dynamic 没吐正文）`，三次重试全败后「游标停在 0，下次调起重投」。
+   - 修：`desktop/bin/dynamic.lua → /opt/desktop/bin/dynamic.lua 644` 补进清单。
+
+3. **英文界面认不出会话名**
+   - 123 `LANG=en_US.UTF-8` → 微信 UI 英文，置顶会话显示 **`File Transfer`**，
+     标题栏也是它。`wx.lua` 的 `name_hit` 拿中文 `文件传输助手` 去比 OCR 永远不中 →
+     `wx.lua: 会话列表里没认出 "文件传输助手"（OCR 结果：15 行）`。
+   - 修：`name_hit` 加 `NAME_ALIAS = { ["文件传输助手"] = { "file transfer", "filetransfer" } }`，
+     列表认名与 `header_is` / `wait_header` 都走它。
+
+验收（手工往事件文件塞一行，能看到整条链走通）：
+
+```
+13:01:37 新消息 n=1 15B：今天星期几
+13:01:46 发出 文字 → 文件传输助手：#lite: 今天是星期四（2026-12-17）。
+13:01:47 任务 20261217130137 已投出（n=1），本轮结束（单次执行，退出）
+```
+
+排错顺序（三处一起看，不要只看一处）：`/tmp/wx-detect.log`（detect 写没写事件、
+写的路径）→ `ls -l /home/box/.cache/wx-newmsg.jsonl` 与 `/run/wx-newmsg.jsonl` 谁在长
+→ `/home/box/.cache/wx-bridge.log`（bridge 有没有被 path 单元拉起、取正文报什么）。
