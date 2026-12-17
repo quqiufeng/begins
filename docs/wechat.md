@@ -1305,3 +1305,31 @@ Wayland 下 GTK/Qt 拿不到全局坐标，**非 (0,0) 的窗口报出来是窗�
 
 验收（123，2026-12-17 17:1x）：`wx.lua open 文件传输助手` → `open ok` 4.4s；
 `wx.lua send 文件传输助手 "…"` → `send ok ts=…` 6.0s；`wx.lua probe` → 常量与实测一致。
+
+### 14.10 左栏 rail（聊天/通讯录/收藏/朋友圈/视频号/搜一搜/小程序）也走结构定位
+
+之前 `wx.lua` 里**没有** rail 导航代码（要换 tab 只能手点/OCR），这次补上：
+`wx.lua rail <key>`（`chat|contacts|favorites|moments|channels|search|mini`）。
+
+AT-SPI 里七枚 tab 是 `button`，名字和矩形（123 英文 UI，2026-12-17 实测）：
+
+| key | 按钮名 | 矩形 |
+|---|---|---|
+| chat | `Weixin`（中文 UI 兜底 `微信`/`聊天`） | [1,97 60x36] |
+| contacts | `Contacts` | [1,145 60x36] |
+| favorites | `Favorites` | [1,193 60x36] |
+| moments | `Moments` | [1,241 60x36] |
+| channels | `Channels` | [1,289 60x36] |
+| search | `Search` | [1,337 60x36] |
+| mini | `Mini Programs Panel`（兜底 `Mini Programs`） | [1,385 60x36] |
+
+- `rail_pt_a11y(key)` 取的矩形必须**落在最左 80px 且宽 <= 80**（左栏以外同名按钮，
+  比如菜单里的 Contacts…，不算），否则记 trace 退回固定 y 常量（`chat=115, contacts=163,
+  favorites=211, moments=259, channels=307, search=355, mini=403`，x 取 `r.x+31`）。
+- **新增落点区 tag `rail`**（`CLICK_TAGS` 里第 5 个）：`click_in_range` 要求
+  `r.x..r.x+80` 且 `y <= r.y+900`。底部 `Mobile`(1357) 和 `More`(1405，就是 ☰) 刻意
+  不在 `RAIL_NAMES` 放行表里 —— ☰ 是「☰ → 设置 → 账号与存储 → 退出登录」的源头，
+  不给自动化开这条路（传 `rail more` 直接 die）。
+- 验收（123）：`wx.lua rail contacts` → `rail contacts ok（a11y 31,163）`，截图确认
+  切到通讯录（rail 第 2 枚高亮）；`wx.lua rail chat` → 切回；`wx.lua rail more` → 报错
+  退出 1。之后 `wx.lua open 文件传输助手` → `open ok`。

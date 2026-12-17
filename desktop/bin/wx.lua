@@ -746,7 +746,11 @@ M.trace = trace   -- trace 定义在文件前部（窗口几何那节要用）
 -- → 确认框「确定」(366,755) /「取消」(486,755)。
 -- 所以误点左栏底部本身不会直接退出，但它会开出「☰ → 设置」这条路，
 -- 退出登录就挂在路尽头 —— 后面任何一次算错的落点都能点掉它。照样一次都不许点。
-local CLICK_TAGS = { chat = true, row = true, input = true, bar = true }
+-- rail = 最左 60px 竖栏**上半段**的七个 tab（聊天/通讯录/收藏/朋友圈/视频号/
+-- 搜一搜/小程序，y 97..421）。底部 Mobile/More 那两枚（More 就是 ☰，
+-- 「☰ → 设置 → 账号与存储 → 退出登录」的源头）**故意不在 rail 里** ——
+-- click_in_range 的 rail 分支把 y 卡在 r.y+900 以内。
+local CLICK_TAGS = { chat = true, row = true, input = true, bar = true, rail = true }
 
 local function click_in_range(x, y, tag)
   local r = win()
@@ -771,6 +775,9 @@ local function click_in_range(x, y, tag)
   elseif tag == "bar" then
     ok = x >= r.x and x <= r.x + r.w
          and y >= r.y + r.h - 56 and y <= r.y + r.h
+  elseif tag == "rail" then
+    -- 左栏 tab 带：x 在最左 80px、y 在窗顶到 r.y+900（底部 Mobile/More/☰ 排除）。
+    ok = x >= r.x and x <= r.x + 80 and y >= r.y and y <= r.y + 900
   elseif tag == "input" then
     -- 输入框带：原先卡 h-72..h-24（=1368..1416）是照像素常量写的；a11y 实测输入框
     -- 是 [421,1308 842x79]（中心 1347 = h-93），落在老带外面会被闸门丢掉 → 下限放到 h-200。
@@ -1527,6 +1534,44 @@ local function bar_pt_a11y(i)
   end
   if rr.cy < r.y + r.h - 120 or rr.cy > r.y + r.h then
     trace("a11y：图标 %d「%s」不在底栏带内 (%d,%d)，不认", i, rr.name, rr.cx, rr.cy)
+    return nil
+  end
+  return rr.cx, rr.cy, rr
+end
+
+-- 左栏导航（rail）：屏幕最左那条 60px 竖栏上的七个 tab。AT-SPI 里位置：
+--   button "Weixin"     [1,97  60x36]   聊天
+--   button "Contacts"   [1,145 60x36]   通讯录
+--   button "Favorites"  [1,193 60x36]   收藏
+--   button "Moments"    [1,241 60x36]   朋友圈
+--   button "Channels"   [1,289 60x36]   视频号
+--   button "Search"     [1,337 60x36]   搜一搜
+--   button "Mini Programs Panel" [1,385 60x36]  小程序
+--   button "Mobile" [1,1339] / "More" [13,1387]  底部两枚
+-- （123 英文 UI 实测 2026-12-17；中文 UI 的名字并排当兜底）
+local RAIL_NAMES = {
+  chat     = { "Weixin", "WeChat", "微信", "聊天" },
+  contacts = { "Contacts", "通讯录" },
+  favorites= { "Favorites", "收藏" },
+  moments  = { "Moments", "朋友圈" },
+  channels = { "Channels", "视频号" },
+  search   = { "Search", "搜一搜" },
+  mini     = { "Mini Programs Panel", "Mini Programs", "小程序" },
+  mobile   = { "Mobile", "手机" },
+  more     = { "More", "更多" },
+}
+-- 用 AT-SPI 结构定位左栏 rail 上的一枚 tab，返回屏幕坐标 + 矩形；拿不到 nil。
+-- 闸：矩形必须在**最左 80px**（r.x..r.x+80）且宽 <= 80 —— 左栏以外同名按钮
+-- （菜单里的 Contacts…）不算，见 docs/wechat.md §14.9。
+local function rail_pt_a11y(key)
+  key = tostring(key or ""):lower()
+  local names = RAIL_NAMES[key] or { key }
+  local rr = a11y_rect(names, { role = "button" })
+  if not rr then return nil end
+  local r = win()
+  if not r then return nil end
+  if rr.cx < r.x or rr.cx > r.x + 80 or rr.w > 80 then
+    trace("a11y：rail「%s」不在最左 80px 内 (%d,%d %dx%d)，不认", key, rr.x, rr.y, rr.w, rr.h)
     return nil
   end
   return rr.cx, rr.cy, rr
@@ -3083,6 +3128,34 @@ elseif sub == "copy" then
     io.stderr:write("wx: 没复制到正文\n")
     os.exit(1)
   end
+elseif sub == "rail" then
+  -- wx.lua rail <chat|contacts|favorites|moments|channels|search|mini|mobile|more>
+  -- 走 AT-SPI 结构定位点左栏 tab；结构里找不到就退「最左 60px 竖栏」的固定 y 常量。
+  local key = tostring(argv[2] or ""):lower()
+  if key == "" then
+    die("用法: wx.lua rail <chat|contacts|favorites|moments|channels|search|mini|mobile|more>")
+  end
+  -- 只放行上半段七个 tab；Mobile(1357)/More(1405, 就是 ☰) 刻意不在表里：
+  -- 那两枚通向「☰ → 设置 → 账号与存储 → 退出登录」，不给自动化开这条路。
+  local RAIL_Y = { chat = 115, contacts = 163, favorites = 211, moments = 259,
+                   channels = 307, search = 355, mini = 403 }
+  if not RAIL_Y[key] then
+    die("rail 只支持 chat|contacts|favorites|moments|channels|search|mini（底部 Mobile/More/☰ 不放行）")
+  end
+  local px, py, rr = rail_pt_a11y(key)
+  local how = "a11y"
+  if not rr then
+    local r = win()
+    if not (r and RAIL_Y[key]) then
+      print("rail 失败：结构里没有 " .. key .. "，也没有固定 y 常量")
+      os.exit(1)
+    end
+    px, py, how = r.x + 31, r.y + RAIL_Y[key], "常量"
+  end
+  trace("rail %s → %d,%d（%s）", key, px, py, how)
+  local ok = M.click(px, py, "rail")
+  print(ok and ("rail " .. key .. " ok（" .. how .. " " .. px .. "," .. py .. "）")
+            or ("rail " .. key .. " 被落点守卫丢弃"))
 elseif sub == "type" then
   print(M.type(argv[2] or "") and "type ok" or "type 失败")
 elseif sub == "key" then
