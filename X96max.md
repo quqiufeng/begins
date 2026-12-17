@@ -2931,6 +2931,11 @@ MODE=$(head -1 /sys/class/graphics/fb0/modes)   # 期望 2560x1440p-0
 
 ### 22.2.1 分辨率池（vmode）：换屏/换分辨率不用改启动参数（2026-11-18 新方案）
 
+> **2026-12-17 起改用新方案，见仓库根 `display.md`**：不重建 initrd、不依赖 `uEnv.txt`/
+> `active.bin`/`/var/lib/vmode`，改内核运行期参数 `drm.edid_firmware` + `off→on` 重探 +
+> `drm-setmode` 切模式，池在 `edid-pool/pool/`（24 个主流 PC/电视分辨率）。本节保留作
+> 第一版（121）的记录。
+
 上一节是**画图那一层**的自适应（没模式就按屏算 W/H）。这一节是**更下面一层**：
 `video=` 与 `drm.edid_firmware=` 决定内核给这块屏走什么模式，原来写死 `2560x1440MR@60e`，
 换台只有 1080p 的显示器就黑屏。现在改成"**预置 EDID 池 + 一条命令切换**"。
