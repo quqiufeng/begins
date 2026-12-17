@@ -174,19 +174,50 @@ SCALE='bilinear'
 # cmdline `video=HDMI-A-1:1920x1080@60e` 把 1080p 插到表头 —— 1440p 屏上音乐
 # 只能跑 1080p，频谱被上采样；盒子上的 /usr/local/bin/drm-setmode 不存在，
 # direct-env.sh 的模式基线整段是死代码，所以这里用 mpv 自带的选项兜住。
-# 只看 status=connected 的口：断开的口 modes 是内核兜底表，挑到 1024x768 会黑。
+# 连接器不能只认 status=connected：123（X98H）有画有模式表，status 仍报
+# disconnected（DDC/HPD 假死，和 play.sh 的 drm_conn 是同一个坑）。照 connected
+# 过滤会一个口都挑不到 → MODE_ARG 空 → mpv 跟内核兜底表跑 1024x768。
+# 选法照抄 play.sh drm_conn()：先 connected 且有模式表，再退任何有模式表的口；
+# 模式表非空用 grep -q . 判（sysfs st_size 恒 4096，-s 永远为真）。
+# 候选模式优先取 /etc/display-mode.conf（display-adapt 的目标，如 2560x1440@60），
+# 它在模式表里就直接用，否则按面积挑最大（上限 MUSIC_MAX_W/H）。
 MUSIC_MAX_W=${MUSIC_MAX_W:-2560}
 MUSIC_MAX_H=${MUSIC_MAX_H:-1440}
+MUSIC_MODE_CONF=${MUSIC_MODE_CONF:-/etc/display-mode.conf}
+_music_conn() {
+	_c1=""
+	for _c in /sys/class/drm/card*-HDMI-A-* /sys/class/drm/card*-*; do
+		[ -d "$_c" ] || continue
+		[ -f "$_c/modes" ] || continue
+		grep -q . "$_c/modes" 2>/dev/null || continue
+		[ -n "$_c1" ] || _c1=$_c
+		[ "$(cat "$_c/status" 2>/dev/null)" = connected ] || continue
+		printf '%s' "$_c"; return 0
+	done
+	[ -n "$_c1" ] && printf '%s' "$_c1"
+}
 DRM_MODE=
-for _c in /sys/class/drm/card*-*/; do
-	[ "$(cat "$_c/status" 2>/dev/null)" = connected ] || continue
-	DRM_MODE=$(awk -F'x' -v cw="$MUSIC_MAX_W" -v ch="$MUSIC_MAX_H" '
+_conn=$(_music_conn)
+if [ -n "$_conn" ]; then
+	# 1) 配置里的目标模式（去掉 @刷新 尾巴）在模式表里就优先用它
+	_want=""
+	[ -r "$MUSIC_MODE_CONF" ] && _want=$(sed -e 's/#.*//' -e 's/[[:space:]]//g' "$MUSIC_MODE_CONF" \
+		| grep -m1 . | sed 's/@.*$//')
+	if [ -n "$_want" ] && grep -qx -- "$_want" "$_conn/modes" 2>/dev/null; then
+		DRM_MODE=$_want
+	fi
+	# 2) 否则按面积挑最大的（不超过上限）
+	[ -n "$DRM_MODE" ] || DRM_MODE=$(awk -F'x' -v cw="$MUSIC_MAX_W" -v ch="$MUSIC_MAX_H" '
 		$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $1 <= cw && $2 <= ch && $1 * $2 > a {
 			a = $1 * $2; w = $1; h = $2
 		}
-		END { if (w) print w "x" h }' "$_c/modes" 2>/dev/null)
-	[ -n "$DRM_MODE" ] && break
-done
+		END { if (w) print w "x" h }' "$_conn/modes" 2>/dev/null)
+fi
+# 3) 模式表里只有内核兜底表（1024x768/800x600/640x480，EDID 没挂上）时宁可
+#    不指定，让 mpv 自己取 connector 首选，也别把 1024x768 写死上去。
+case "${DRM_MODE:-}" in
+1024x768|800x600|640x480) DRM_MODE= ;;
+esac
 if [ -n "$DRM_MODE" ]; then
 	MODE_ARG="--drm-mode=$DRM_MODE"
 else
