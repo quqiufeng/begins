@@ -473,26 +473,71 @@ end
 
 --------------------------------------------------------------------- 几何
 
--- 微信窗口：app_id 是权威判据，比看像素可靠。返回 {rect=..., title=...} 或 nil。
+-- 微信窗口：app_id 是权威判据，比看像素可靠。返回
+-- {rect=..., title=..., id=..., wrect=...} 或 nil（wrect = 它所在 workspace 的矩形，
+-- 摆位要按它算「左列」所以一起带出来）。
 local function wechat_win()
   local body = sway_talk(GET_TREE)
   if not body then return nil end
   local tree = json_decode(body)
   if type(tree) ~= "table" then return nil end
-  local hit
-  local function walk(n)
+  local hit, wrect
+  local function walk(n, ws)
     if type(n) ~= "table" or hit then return end
-    if n.app_id == "wechat" or n.name == "Weixin" then hit = n end
+    if n.type == "workspace" then ws = n.rect end
+    if n.app_id == "wechat" or n.name == "Weixin" then hit, wrect = n, ws end
     if type(n.nodes) == "table" then
-      for _, c in ipairs(n.nodes) do walk(c) end
+      for _, c in ipairs(n.nodes) do walk(c, ws) end
     end
     if type(n.floating_nodes) == "table" then
-      for _, c in ipairs(n.floating_nodes) do walk(c) end
+      for _, c in ipairs(n.floating_nodes) do walk(c, ws) end
     end
   end
   walk(tree)
   if not hit then return nil end
-  return { rect = hit.rect, title = hit.name }
+  return { rect = hit.rect, title = hit.name, id = hit.id, wrect = wrect }
+end
+
+-- 摆微信窗口（2026-12-17 用户口径：登录窗要在左列正中间）。
+--
+-- 为什么只能按**窗口宽度**分：登录页和登录后的主界面是同一扇 toplevel
+-- （app_id=wechat，title=微信/Weixin 都不变），sway 的 for_window 规则认不出。
+-- 但两态的窗口尺寸差得很开：登录卡片 280x380（窄），主界面铺满左半屏
+-- （>=800）。所以「窄 → 左列正中，宽 → 左列整格」是稳的判据。
+--
+-- 只在这个窗口的矩形**真的不对**时才发 sway 命令（差 >4px），避免每轮 1s
+-- 都去动它（那是被删掉的 wx-layout.lua 的老毛病：轮询每轮 resize/move，
+-- 登录进主界面后界面自己没了）。
+local function place_win(win)
+  if not win or not win.rect or not win.id then return end
+  local w, h = win.rect.width or 0, win.rect.height or 0
+  local W = (win.wrect and win.wrect.width) or 0
+  local H = (win.wrect and win.wrect.height) or 0
+  if W < 400 or H < 400 then return end
+  local tx, ty, tw, th
+  if w <= 400 then
+    -- 登录卡片：左列（0..W/2）正中
+    tw, th = nil, nil
+    tx = math.floor(W / 4 - w / 2 + 0.5)
+    ty = math.floor(H / 2 - h / 2 + 0.5)
+  else
+    -- 主界面：左列整格（50% x 100%）
+    tw, th = math.floor(W / 2), H
+    tx, ty = 0, 0
+  end
+  local dx = math.abs((win.rect.x or 0) - tx)
+  local dy = math.abs((win.rect.y or 0) - ty)
+  local dw = tw and math.abs(w - tw) or 0
+  local dh = th and math.abs(h - th) or 0
+  if dx <= 4 and dy <= 4 and dw <= 4 and dh <= 4 then return end
+  local cmd = string.format("[con_id=%d] floating enable, border none", win.id)
+  if tw then
+    cmd = cmd .. string.format(", resize set width %d px height %d px", tw, th)
+  end
+  cmd = cmd .. string.format(", move position %d %d", tx, ty)
+  local ok = sway_cmd(cmd)
+  log("place: %dx%d@%d,%d -> %s@%d,%d %s", w, h, win.rect.x or -1, win.rect.y or -1,
+      tw and (tw .. "x" .. th) or "keep", tx, ty, ok and "ok" or "FAILED")
 end
 
 -- grim 要 WAYLAND_DISPLAY。这里只有一条规矩：**连接一次验活**，不猜顺序、
@@ -977,12 +1022,24 @@ end
 -- white=0.992 直接把 `white < 0.85` 那道闸卡死 → 判 WAIT → 一个键都不点。
 -- 判据只看几何：绿像素连成一块**实心矩形**（填充率 > 0.45、宽高比 1.5~8），
 -- 散落的绿点（在线圆点、绿头像、终端里的绿字）填充率极低，一律不算。
-local function find_green_btn(px, W, H)
+local function find_green_btn(px, W, H, rect)
   local step = W > 1600 and 2 or 1
+  -- 只在**微信窗口矩形**里找（2026-12-17 修）：全屏扫会被壁纸里的绿像素
+  -- （高达那身青绿）和右栏 lite 的绿字一起算进包围盒 → 包围盒铺满整屏 →
+  -- 「绿块尺寸不像按钮」直接返回 nil → 登录页永远判不出 LOGIN（实测
+  -- white=0.857/c_black=0.14 落到 QR 分支，一个键都不点）。
+  local rx0, ry0, rx1, ry1 = 0, 0, W - 1, H - 1
+  if rect and (rect.width or 0) >= 40 and (rect.height or 0) >= 40 then
+    rx0 = math.max(0, math.floor(rect.x or 0))
+    ry0 = math.max(0, math.floor(rect.y or 0))
+    rx1 = math.min(W - 1, rx0 + math.floor(rect.width) - 1)
+    ry1 = math.min(H - 1, ry0 + math.floor(rect.height) - 1)
+  end
+  local rw, rh = rx1 - rx0 + 1, ry1 - ry0 + 1
   local x0, y0, x1, y1, n = nil, nil, nil, nil, 0
-  for y = 0, H - 1, step do
+  for y = ry0, ry1, step do
     local row = y * W
-    for x = 0, W - 1, step do
+    for x = rx0, rx1, step do
       local p = (row + x) * 3
       local r, g, b = px[p], px[p + 1], px[p + 2]
       -- 微信绿：G 明显高，R 很低，B 中低（#07C160 = 7,193,96）
@@ -1001,7 +1058,10 @@ local function find_green_btn(px, W, H)
   local fill = n / math.max(cells, 1)
   local ratio = bw / math.max(bh, 1)
   -- 按钮尺寸随缩放变，给宽区间；纯色块所以填充率高
-  if bw < 40 or bh < 14 or bw > W * 0.5 or bh > H * 0.18 then
+  -- 上限按**窗口矩形**算（不是整屏）：登录卡片只有 280 宽，按钮就有 167
+  -- （60%），拿 rw*0.5（140）卡就把真按钮拒了 —— 2026-12-17 实测这一条
+  -- 让 find_green_btn 返回 nil、状态机停在 QR 不点。
+  if bw < 40 or bh < 14 or bw > rw or bh > rh * 0.5 then
     return nil, string.format("绿块尺寸不像按钮 %dx%d fill=%.2f", bw, bh, fill)
   end
   if fill < 0.45 then
@@ -1073,7 +1133,7 @@ local function probe_frame(W0, H0, ppm_in)
   local f = stats(buf, W, H, base, win and win.rect or nil)
   -- 绿按钮直接在**原图**上找，坐标就是屏幕坐标，不经过裁框缩放
   local px = ffi.cast("const uint8_t *", buf) + (base - 1)
-  f.btn = find_green_btn(px, W, H)
+  f.btn = find_green_btn(px, W, H, win and win.rect or nil)
   local st = classify(f, H)
   -- 找到实心绿按钮 = 登录页，这条压过一切像素占比判定（占比那套在 1440p 上
   -- 已经被窗口白底带偏过一次：white=0.992 卡住 white<0.85 的闸）
@@ -1350,6 +1410,10 @@ local function main(argv)
 
   -- 阶段一：拿到一个确定的状态（必要时点 Log In）
   while os.time() < deadline do
+    -- 摆位放在抓屏**之前**：微信登录页必须先在左列正中（浮窗 280x380），
+    -- probe_frame 才能按它的 rect 裁出小窗 → classify 才认得出 LOGIN。
+    -- 首帧若还没摆，窗口是按全屏居中的默认位置（1140,530），裁框就偏了。
+    if not ppm_in then place_win(wechat_win()) end
     local s = probe_frame(W, H, ppm_in)
     if s.state == "ERROR" then
       emit("error", { msg = s.error })
@@ -1464,6 +1528,9 @@ local function main(argv)
     emit("wait", { state = st, msg = "等手机上点确认" })
     while os.time() < deadline do
       sleep(2.0)
+      -- 登录成功那一刻窗口从 280x380 卡片变成铺满左半屏的主界面，
+      -- 尺寸变了位置还停在左列正中（500,530）→ 每轮先摆回左列整格。
+      if not ppm_in then place_win(wechat_win()) end
       local s2 = probe_frame(W, H, ppm_in)
       st = s2.state
       if st ~= last then

@@ -569,7 +569,7 @@ echo $((1536*1024*1024)) > ...          # ✅ 脚本里用算式
 [Unit]
 Description=zram swap (1.5G, zstd)
 DefaultDependencies=no
-After=local-fs.target
+After=local-fs-pre.target
 Before=swap.target
 
 [Service]
@@ -594,6 +594,7 @@ WantedBy=swap.target
 | 写法 | 为什么 |
 |---|---|
 | `Before=swap.target` + `WantedBy=swap.target` | 赶在 swap 激活前把设备建好 |
+| **`After=local-fs-pre.target`（不是 `local-fs.target`）** | fstab 里的 `tmpfs /tmp` 生成的 `tmp.mount` 自带 `After=swap.target` + `Before=local-fs.target`。若这里写 `After=local-fs.target`，就凑成环路 `tmp.mount → swap.target → zram-swap.service → local-fs.target → tmp.mount`，开机日志报 `local-fs.target: Found ordering cycle on tmp.mount/start` 并删掉 `tmp.mount` 的启动 job；`/tmp` 要等 7s 后别的单元按需拉起才挂上（且报 `Directory /tmp to mount over is not empty`，期间写到根分区 /tmp 的文件被盖住）。改 `local-fs-pre.target` 断环，`/tmp` 正常在 local-fs.target 内挂载（2026-12-17 实测） |
 | `swapoff` → `reset` → 重设 | 直接 `reset` 会 `Device or resource busy`（踩过），必须先换出 |
 | `comp_algorithm` 在 `mkswap` **之前** | 设备一旦初始化就报 `Can't change algorithm for initialized device`（dmesg 实测） |
 | `swapon -p 100` | 优先级压过任何磁盘 swap，以后再加 eMMC swap 也只会在 zram 写满后才轮到 |

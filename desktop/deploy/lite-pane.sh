@@ -45,6 +45,12 @@ else
 	say "找不到 sway socket，直接起 foot"
 fi
 
+# 侧栏背景透明度：0.7 = 70% 不透明（即透明 30%），壁纸透一点但不糊字。
+# foot 的 alpha 在 sway 下生效（sway 会给 alpha<1 的窗口做混合），"透明 30%" → 0.7。
+PANEL_ALPHA=${LITE_PANE_ALPHA:-0.7}
+# 字号：foot 默认 monospace:size=8，用户要「加大 4 个字号」→ 12。
+PANEL_FONT=${LITE_PANE_FONT:-monospace:size=12}
+
 LITE=${LITE_BIN:-/root/.local/share/lite/tools/lite}
 SERVE_PORT=${LITE_SERVE_PORT:-8765}
 ARGS=${LITE_ARGS:-}
@@ -76,7 +82,7 @@ exec env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=$(basename "$WL") HOME=/
 	LITE_MEMDB_DIR=/root/.local/share/lite/memdb \
 	LITE_MEMORY_DIR=/opt/lite \
 	LITE_ESC_QUIT=1 \
-	foot --app-id=lite -e sh -c "
+	foot --app-id=lite -o colors.alpha="$PANEL_ALPHA" -o font="$PANEL_FONT" -e sh -c "
 cd /root/.local/share/lite/ws || exit 1
 fail=0
 while :; do
