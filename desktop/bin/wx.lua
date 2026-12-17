@@ -583,8 +583,10 @@ end
 -- ── 几何：唯一真值，坐标全是**窗口内**坐标 ----------------------------------
 -- 微信被 wechat.conf 钉在左半屏（屏宽/2 x 整屏高，1280x1440），运行期没人拖、
 -- 没人缩放，所以位置是常量，不每次截图量。数字全部来自 docs/wechat.md：
---   §3   三列分隔线 x=1/61/416/1279、搜索框中心 (220,56)、首行中心 y=113、行高 65；
---   §4.4 底栏图标行中心 y=H-32、x=446/481/518/553/603、Send (1234,1408)、输入框往上 8px；
+--   §3   三列分隔线 x=1/61/401/1279、搜索框中心 (220,56)、首行中心 y=113、行高 65；
+--   §4.4 底栏图标行中心 y=H-32、x=430/466/502/538/588（2026-12-17 a11y+像素双测，
+--        旧值 446/481/518/553/603 系统性偏右 15px）、Send (1233,1408)、输入框往上 8px；
+--   这些常量现在只当**兜底**：首选是 AT-SPI 结构定位（wx-a11y.lua），见 §14。
 --   §5.1 聊天正文抓图范围（标题栏下 → 输入框上）。
 -- 旧的两套真值已删：
 --   · MAP（2560x1440 校准表）—— 其中 send=(2513,1409) 整个落在 1280 窗口外，
@@ -596,9 +598,9 @@ local G = {
   -- §3 三列
   RAIL_W   = 61,     -- 功能列宽
   LIST_X0  = 62,     -- 会话列内沿
-  LIST_X1  = 415,    -- 会话列右沿
+  LIST_X1  = 398,    -- 会话列右沿（2026-12-17 实测：侧栏线 401 - 3px 线宽）
   LIST_W   = 357,    -- 会话列宽（可拖，最小 160）
-  SB       = 418,    -- 聊天区左沿（分隔线 416 + 2px 线宽，实测 418）
+  SB       = 401,    -- 聊天区左沿（2026-12-17 实测 401；旧值 418 偏右 17px）
   -- §3 搜索框 / 首行
   SEARCH_X = 220,    -- 搜索框中心 x（窗口内）
   SEARCH_Y = 56,     -- 搜索框中心 y
@@ -610,7 +612,7 @@ local G = {
   HDR_H    = 88,     -- 标题带高
   -- §4.4 底栏（y 全部按窗口下沿算，窗口多高都对）
   ICON_DY  = 32,     -- 图标行中心 = 窗底 - 32
-  ICON_X   = { 446, 481, 518, 553, 603 },  -- 表情/收藏/文件夹/剪刀/麦克风
+  ICON_X   = { 430, 466, 502, 538, 588 },  -- 表情/收藏/文件夹/剪刀/麦克风（实测 12-17）
   BAR_N    = 5,      -- 图标个数（剪刀下拉箭头算在剪刀里）
   SEND_X   = 1234,   -- Send 按钮中心 x（1280 宽时；别直接用，见 SEND_DX）
   VOICE_X  = 1187,   -- 语音/键盘圆图标（1280 宽时）
@@ -770,8 +772,10 @@ local function click_in_range(x, y, tag)
     ok = x >= r.x and x <= r.x + r.w
          and y >= r.y + r.h - 56 and y <= r.y + r.h
   elseif tag == "input" then
+    -- 输入框带：原先卡 h-72..h-24（=1368..1416）是照像素常量写的；a11y 实测输入框
+    -- 是 [421,1308 842x79]（中心 1347 = h-93），落在老带外面会被闸门丢掉 → 下限放到 h-200。
     ok = x >= xmin and x <= xmax
-         and y >= r.y + r.h - 72 and y <= r.y + r.h - 24
+         and y >= r.y + r.h - 200 and y <= r.y + r.h - 24
   else
     ok = x >= xmin and x <= xmax
          and y >= r.y + G.HDR_H and y <= r.y + r.h - 56
@@ -934,6 +938,58 @@ local function ocr()
   OCR_MOD = (ok and type(m) == "table" and m.available()) and m or false
   trace("OCR %s\n", OCR_MOD and "就绪" or ("不可用: " .. tostring(ok and m and m.error or m)))
   return OCR_MOD or nil
+end
+
+-- ── AT-SPI 无障碍结构定位（照 lite helper/a11y.lua 搬来的 wx-a11y.lua）---------
+-- 与「截图扫像素」互补：Qt 把每个控件（底栏图标/Send/左栏 tab/按钮）以
+-- role+name+屏幕矩形挂在无障碍树上，按控件名直接拿矩形比扫像素稳得多，也不随
+-- 语言/字号/列宽漂移（123 是英文 UI：Send File / Send / Emoji 都是英文名）。
+-- 三条硬前提：微信带 QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1（wx-run.sh 导出）、
+-- 盒上有 at-spi2-core、root 侧连 box 的 at-spi 总线（wx-a11y.lua 自动指，否则
+-- apps=0）。拿不到就返回 nil，调用方**照旧回退**到像素/常量路径。
+local A11Y_MOD
+local function a11y()
+  if A11Y_MOD ~= nil then return A11Y_MOD or nil end
+  local src = debug.getinfo(1, "S").source
+  if src:sub(1, 1) == "@" then src = src:sub(2) end
+  local dir = src:match("^(.*)/[^/]*$") or "."
+  local ok, m = pcall(dofile, dir .. "/wx-a11y.lua")
+  if not ok then ok, m = pcall(dofile, "/opt/desktop/bin/wx-a11y.lua") end
+  A11Y_MOD = (ok and type(m) == "table" and m.locate) and m or false
+  trace("a11y %s\n", A11Y_MOD and "就绪" or ("不可用: " .. tostring(ok and (m and m.error or m) or m)))
+  return A11Y_MOD or nil
+end
+
+-- 按控件名查矩形（**真实屏幕像素**）：names 是候选名数组（英文/中文两套），
+-- role 是 role 子串（默认 button：Qt 上登录窗是 "button"，主窗可能是
+-- "push button"，两边都含 button）。只认 showing 的，隐藏的同名控件不参与。
+-- 返回 { x,y,w,h,cx,cy,name }；找不到返回 nil。
+-- 深度**必须给到 30**：微信 4.1 的聊天区控件（底栏 5 个图标 / Send / 输入框 /
+-- 会话标题）挂在无障碍树 13~20 层，卡在 12 层就只剩左栏 tab —— 表现是「a11y
+-- 里找不到 Send File」，然后退回像素路径（2026-12-17 实测，见 docs/wechat.md §14）。
+local function a11y_rect(names, opts)
+  local m = a11y()
+  if not m then return nil end
+  opts = opts or {}
+  if type(names) == "string" then names = { names } end
+  for _, nm in ipairs(names) do
+    local rr = m.locate({ app = opts.app or "wechat", role = opts.role or "button",
+                          name = nm, showing = true, exact = opts.exact,
+                          max = opts.max or 8000, depth = opts.depth or 30 })
+    if rr and rr.cx and rr.cx > 0 and rr.cy and rr.cy > 0 then return rr, nm end
+  end
+  return nil
+end
+
+-- 同 role 的所有 showing 节点（按屏幕区域自己筛；比如输入框的 name 是当前会话名）
+local function a11y_all(opts)
+  local m = a11y()
+  if not m or not m.locate_all then return nil end
+  opts = opts or {}
+  local list = m.locate_all({ app = opts.app or "wechat", role = opts.role,
+                              name = opts.name, exact = opts.exact, showing = true,
+                              max = opts.max or 8000, depth = opts.depth or 30 })
+  return list
 end
 
 -- 抓一块区域做 OCR，返回的框坐标已换成屏幕坐标（b.sx/b.sy 是左上角）。
@@ -1399,6 +1455,21 @@ end
 -- 关键是「在聊天区里、不在侧栏」。
 local function input_pt()
   local r = win()
+  -- ① AT-SPI：输入框是聊天区底部那条 role="text" 的节点，name 就是当前会话名
+  --    （123 实测 text "File Transfer" [421,1308 842x79] → 中心 842,1347）。
+  --    name 事先不知道，所以取全部 text 节点再按屏幕区域筛：cx 在侧栏线右侧、
+  --    cy 贴在窗底 40..200px 这条里（输入区在底栏上面）。
+  local list = a11y_all({ role = "text" })
+  if list then
+    local sbm = sb_now() or G.SB
+    for _, rr in ipairs(list) do
+      if rr.cx > r.x + sbm and rr.cx < r.x + r.w
+         and rr.cy > r.y + r.h - 200 and rr.cy < r.y + r.h - 40 then
+        trace("输入框走 a11y → %d,%d (%s)", rr.cx, rr.cy, tostring(rr.name))
+        return rr.cx, rr.cy
+      end
+    end
+  end
   local g = geo()
   if g and g.toolbar_y then
     return r.x + g.sb + math.floor((g.w - g.sb) / 2), r.y + g.toolbar_y - 8
@@ -1413,12 +1484,75 @@ end
 -- 照它点第 2 簇点中的是**收藏**（2026-12-10 用户当场指出）。
 -- 早先还按校准表比例算过，1280 窗口里算成 x=251 —— 落在会话列表里，点下去是切会话。
 -- 现在直接给常量：窗口钉死在半屏，位置恒定，一次点击到位。
+-- 底栏图标名 = Qt 无障碍树里 button 的 name，**123 上实测**（英文 UI，
+-- LANG=en_US.UTF-8；中文 UI 的候选名并排放在后面当兜底）。2026-12-17 实测原样：
+--   [417,1395 28x28] button "Send Sticker(Alt+E)"         → 中心 431,1409
+--   [453,1395 28x28] button "Send Favorites​Item"（带零宽空格）→ 467,1409
+--   [489,1395 28x28] button "Send File"                    → 503,1409
+--   [525,1395 26x28] button "Screenshot(Alt+A)"            → 538,1409
+--   [575,1395 28x28] button "Voice Input (Hold Ctrl+Super)"→ 589,1409
+-- 注意 "Screenshot" 也命中旁边那个 "Hide window screenshot"，所以候选名写全
+-- "Screenshot(Alt+A)"；"Send File" 别退化成 "File"（会命中别的）。
+local BAR_NAMES = {
+  [1] = { "Send Sticker", "Emoji", "表情" },
+  [2] = { "Send Favorites", "Favorites", "收藏" },
+  [3] = { "Send File", "发送文件", "文件" },
+  [4] = { "Screenshot(Alt", "Screenshot", "截图" },
+  [5] = { "Voice Input", "语音" },
+}
+-- Send 按钮：树上叫 "Send"（[1208,1395 51x27] → 中心 1233,1408）。必须 exact，
+-- 子串 "Send" 会先命中 "Send Sticker"。
+local SEND_NAMES = { "Send" }
+
+-- 用 AT-SPI 结构定位底栏第 i 个图标，返回**屏幕坐标**；拿不到返回 nil。
+-- 判据再加一道闸：矩形必须落在聊天区内（x > 侧栏线）且贴着窗底
+-- （cy > 窗底 - 120），免得同名控件出现在别处（比如菜单里的「Send File…」）。
+local function bar_pt_a11y(i)
+  local names = BAR_NAMES[i]
+  if not names then return nil end
+  local rr = a11y_rect(names, { role = "button" })
+  if not rr then return nil end
+  local r = win()
+  if not r then return nil end
+  local sbm = sb_now() or G.SB
+  if rr.cx <= r.x + sbm or rr.cx >= r.x + r.w then
+    trace("a11y：图标 %d「%s」落在聊天区外 (%d,%d)，不认", i, rr.name, rr.cx, rr.cy)
+    return nil
+  end
+  if rr.cy < r.y + r.h - 120 or rr.cy > r.y + r.h then
+    trace("a11y：图标 %d「%s」不在底栏带内 (%d,%d)，不认", i, rr.name, rr.cx, rr.cy)
+    return nil
+  end
+  return rr.cx, rr.cy, rr
+end
+
+-- Send 按钮：AT-SPI 结构定位（exact 名，防 "Send Sticker" 抢命中）。
+-- 现在发文字走回车、不点它，留着给 probe 与「回车失灵」时兜底。
+local function send_pt_a11y()
+  local rr = a11y_rect(SEND_NAMES, { role = "button", exact = true })
+  if not rr then return nil end
+  local r = win()
+  if not r then return nil end
+  local sbm = sb_now() or G.SB
+  if rr.cx <= r.x + sbm or rr.cx >= r.x + r.w then return nil end
+  if rr.cy < r.y + r.h - 120 or rr.cy > r.y + r.h then return nil end
+  return rr.cx, rr.cy, rr
+end
+
 local function tool_file_pt()
   local r = win()
+  -- ① AT-SPI 结构定位（首选）：按控件名拿矩形，不扫像素、不碰常量
+  local ax, ay = bar_pt_a11y(ICON_FILE)
+  if ax then
+    trace("文件夹图标走 a11y → %d,%d", ax, ay)
+    return ax, ay
+  end
+  -- ② 像素实测（win_ppm + 列聚簇）
   local g = geo()
   if g and g.toolbar_y and g.icons[ICON_FILE] then
     return r.x + g.icons[ICON_FILE], r.y + g.toolbar_y
   end
+  -- ③ 最后才用常量（窗口钉死 1280x1440 时才准）
   return r.x + G.ICON_X[ICON_FILE], r.y + r.h - G.ICON_DY
 end
 
@@ -2076,6 +2210,30 @@ local function header_rect()
 end
 
 function header_is(name)
+  -- ① AT-SPI：会话标题是聊天区顶部那条 role="label"（123 实测
+  --    label "File Transfer" [417,47 78x19]）。结构定位零截图、零 OCR，
+  --    wait_header 那种 250ms 轮询才跑得动（OCR 一次 0.6~1.2s，轮两下就超时）。
+  do
+    local list = a11y_all({ role = "label" })
+    if list then
+      local r = win()
+      local sbm = sb_now() or G.SB
+      local hit, seen = false, 0
+      for _, rr in ipairs(list) do
+        if r and rr.cy >= r.y and rr.cy <= r.y + G.HDR_Y + G.HDR_H + 24
+           and rr.cx > r.x + sbm and rr.cx < r.x + r.w then
+          seen = seen + 1
+          if name_hit(rr.name or "", name) then hit = true end
+        end
+      end
+      -- 有标题 label 就按它判（省掉一次 OCR）；一条都没扫到才退 OCR
+      if seen > 0 then
+        trace("标题走 a11y：seen=%d hit=%s", seen, tostring(hit))
+        return hit
+      end
+    end
+  end
+  -- ② 像素兜底：OCR 顶栏带
   local HR = header_rect()
   local bs = ocr_boxes(HR[1], HR[2], HR[3], HR[4], "hdr")
   if not bs then return false end
@@ -2665,19 +2823,64 @@ function M.send_file(name, path)
   end
   -- 直接粘整条绝对路径（对话框起来时 Name 框已带焦点且全选），不用 click、不用清空。
   -- 不逐字符打：自动补全会抢焦点把后半截路径吃掉，回车换来一扇不关的对话框。
-  -- 粘路径 → 回车，**要等 Name 框拿到焦点**。
-  -- 对话框「出现了」≠「能打字了」：GTK 先画窗再给 Name 框焦点，这段时间里
-  -- 粘进去的路径会落到文件列表上被丢掉，回车换来的是一扇不关的对话框。
-  -- 8 秒肯定够、0.45 秒肯定不够（2026-12-10 两头都实测过），中间靠重试兜住：
-  -- 每一轮重新粘一遍（Name 框带全选，重复粘不会叠出两条路径），回车后看窗关没关。
+  -- 粘路径 → 回车，**要 Name 框拿到焦点**。
+  -- 对话框「出现了」≠「能打字了」：GTK 先画窗、焦点却停在文件列表上 —— 2026-12-17
+  -- 实测三轮粘贴全落空（1200/2500/4000 全超时，最后 ESC 收场），就是这条：
+  -- 「Name 框自动带焦点」这个前提不成立（或焦点被列表抢走）。
+  -- 现在结构定位：AT-SPI 里那条 role="text" name="File name:" 的节点就是 Name 框
+  -- （对话框里其它 text 节点只有它和目录 label）。先 SetFocus action（不碰坐标），
+  -- 再 Ctrl+A 清空再粘 —— 实测 SetFocus 有效（action[0]=SetFocus 返回 true），
+  -- 但粘进去是**追加**的，不清会叠出 "/tmp/cur2.pnnng/tmp/cur2.png"。
+  local function dlg_name_entry()
+    local list = a11y_all({ role = "text" })
+    if not list then return nil end
+    for _, rr in ipairs(list) do
+      local nm = (rr.name or ""):lower()
+      if nm:find("file name", 1, true) or nm:find("文件名", 1, true) then return rr end
+    end
+    return nil
+  end
+  local function focus_name_box()
+    local mm = a11y()
+    local e = dlg_name_entry()
+    if not (mm and e and e.path) then return false end
+    local out = mm.run({ action = "act", app = "wechat", path = e.path,
+                         match = "SetFocus", depth = 30, max = 8000 })
+    trace("File name 框 SetFocus：%s", tostring(out))
+    if tostring(out):find("返回 true", 1, true) then return true end
+    -- action 不行才点它：a11y 给的坐标在 Wayland 下是**窗口相对**的
+    -- （dialog 节点报 [0,0 617x412]，浮窗实际在 971,514），必须加浮窗原点。
+    local _, dr, tok = find_dlg_rect(win())
+    if not (tok and dr) then return false end
+    local px, py = dr.x + e.cx, dr.y + e.cy
+    if px < dr.x or px > dr.x + dr.w or py < dr.y or py > dr.y + dr.h then return false end
+    trace("点 File name 框 %d,%d（浮窗 @%d,%d）→ 回读：%s", px, py, dr.x, dr.y,
+      tostring(mm.run({ action = "text", app = "wechat", path = e.path })))
+    vm(string.format("click %d %d", px, py))
+    return true
+  end
+  local function name_box_text()
+    local mm = a11y()
+    local e = dlg_name_entry()
+    if not (mm and e and e.path) then return nil end
+    local s = mm.run({ action = "text", app = "wechat", path = e.path })
+    if type(s) ~= "string" or s:sub(1, 4) == "a11y" then return nil end
+    return s
+  end
+  ffi.C.usleep(1200000)
+  focus_name_box()
   local closed = false
   for _, wms in ipairs({ 1200, 2500, 4000 }) do
-    ffi.C.usleep(wms * 1000)
+    ffi.C.usleep(300000)
+    M.clear()                                   -- Ctrl+A + BackSpace：不叠字
     if not M.paste(path) then M.type(path) end
     ffi.C.usleep(500000)                        -- 等自动补全吞下整条路径
+    local got = name_box_text()
+    trace("File name 框回读：%q（要 %q）", tostring(got), path)
     M.key("ENTER")
     if wait_dlg(false, 4000) then closed = true; break end
     trace("路径没吃进去（等了 %dms），重试", wms)
+    focus_name_box()
   end
   -- 判据只有一个：那扇窗关了 = 文件真挂进草稿区了。没关就是没挂上，
   -- 这时按 ENTER 会把半截路径发出去，必须先 ESC 收场再报错。
@@ -2906,13 +3109,46 @@ elseif sub == "probe" then
     (#g.icons == G.BAR_N) and "OK" or "← 偏差"))
   local ix, iy = input_pt()
   local fx, fy = tool_file_pt()
-  print(string.format("落点  输入框(%d,%d) 文件夹(%d,%d) Send(%d,%d)",
-    ix, iy, fx, fy, r.x + r.w - G.SEND_DX, r.y + r.h - G.ICON_DY))
+  local sx, sy = send_pt_a11y()
+  print(string.format("落点  输入框(%d,%d) 文件夹(%d,%d) Send(%d,%d)%s",
+    ix, iy, fx, fy, sx or (r.x + r.w - G.SEND_DX), sy or (r.y + r.h - G.ICON_DY),
+    sx and "（a11y）" or "（常量）"))
+  -- AT-SPI 结构定位逐项对一遍：有结构就不该再看像素（这里是「结构 vs 常量」的账）
+  print("--- a11y（Qt 无障碍树）---")
+  for i = 1, (G.BAR_N or 5) do
+    local ax, ay, arr = bar_pt_a11y(i)
+    if ax then
+      print(string.format("图标%d  %-28s [%d,%d %dx%d] 中心 %d,%d  Δx %+d Δy %+d",
+        i, arr.name, arr.x, arr.y, arr.w, arr.h, ax, ay,
+        ax - G.ICON_X[i], ay - (r.h - G.ICON_DY)))
+    else
+      print(string.format("图标%d  结构里没找到（BAR_NAMES[%d] 未命中）", i, i))
+    end
+  end
   local ok_in = ix > r.x + G.SB and ix < r.x + r.w
   print(string.format("输入框在聊天区=%s", ok_in and "YES" or "NO（点不到！）"))
   if not ok_in then bad = bad + 1 end
   print(bad == 0 and "probe: 常量与实测一致" or ("probe: " .. bad .. " 项偏差"))
   os.exit(bad == 0 and 0 or 1)
+elseif sub == "a11y" then
+  -- wx.lua a11y [name] —— AT-SPI 结构定位自检（只读，不点）。
+  -- 不给 name：列 wechat 树里所有 showing 的 button（看名字是什么，填 BAR_NAMES）；
+  -- 给 name：对 BAR_NAMES 里每个候选名各 locate 一次，打印矩形与是否被采用。
+  local m = a11y()
+  if not m then print("a11y: wx-a11y.lua 加载失败 / libatspi 不可用") os.exit(1) end
+  local nm = argv[2]
+  if nm then
+    local rr, hit = a11y_rect({ nm }, { role = "button" })
+    if rr then
+      print(string.format("locate %-14s → %s [%d,%d %dx%d] 中心 %d,%d",
+        nm, rr.name, rr.x, rr.y, rr.w, rr.h, rr.cx, rr.cy))
+    else
+      print("locate " .. nm .. " → 没找到")
+    end
+    os.exit(rr and 0 or 1)
+  end
+  print(m.run({ action = "find", app = "wechat", role = "button", showing = true, limit = 80 }))
+  os.exit(0)
 elseif sub == "map" then
   print("来源 docs/wechat.md §3/§4.4（窗口内坐标常量）")
   local ks = {}

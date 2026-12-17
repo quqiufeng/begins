@@ -202,6 +202,10 @@ desktop/bin/wx.lua                              /opt/desktop/bin/wx.lua         
 # OCR（PP-OCR 选择顺序 v5→v4 写在脚本 SETS 表里）。以前漏在清单外，123 上根本没这个
 # 文件，wx-detect 一直报「未启用」。模型 21M 不进 git、库要现场链盒上的 ORT，见 docs §13。
 desktop/bin/wx-ocr.lua                          /opt/desktop/bin/wx-ocr.lua                       644
+# AT-SPI 无障碍树定位（照 lite helper/a11y.lua 搬来）：wx.lua 用控件名/结构找底栏
+# 图标与 Send，不再靠像素扫簇。需要盒上 at-spi2-core 且微信带
+# QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1（wx-run.sh 里导出）。
+desktop/bin/wx-a11y.lua                         /opt/desktop/bin/wx-a11y.lua                      644
 # 新消息检测器（LuaJIT + grim 扫第一行红色未读角标，不 OCR）：125 由 box 用户跑。
 # 一份代码只放 /opt/desktop/bin，别再分裂成 /opt/wechat/bin（两份 unit 的 ExecStart
 # 已统一指到这里；盒上 /opt/wechat/bin 早清空了）。

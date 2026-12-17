@@ -1180,3 +1180,86 @@ cd /opt/desktop/bin && luajit wx-bridge.lua selftest wrap 3 | grep -c "回复别
 排错顺序（三处一起看，不要只看一处）：`/tmp/wx-detect.log`（detect 写没写事件、
 写的路径）→ `ls -l /home/box/.cache/wx-newmsg.jsonl` 与 `/run/wx-newmsg.jsonl` 谁在长
 → `/home/box/.cache/wx-bridge.log`（bridge 有没有被 path 单元拉起、取正文报什么）。
+
+## 14. 定位全面换成 Qt AT-SPI 结构定位（2026-12-17，123 实测）
+
+原状：`wx.lua` 里全是写死像素（`SB=272` 侧栏线、`BAR_Y=1410` 底栏、图标 x=430/466/502/538/588）
+和 OCR 认字。屏一换、分栏一变就全错，且「点了没反应」分不清是坐标偏了还是控件不在。
+
+现在照抄 lite 自己的 `helper/a11y.lua`（libatspi FFI，零子进程）：
+`desktop/bin/wx-a11y.lua` 是它的副本，`wx.lua` 里 `a11y()` 同目录 dofile 加载，
+新增三个导出：`M.locate{app,role,name,exact,showing}` → `{cx,cy,rectx,recty,w,h}`（逻辑像素
+× 实时 scale 换算成真实屏幕像素）、`M.locate_all` 返回全部命中、`M.run{action=...}` 直通
+`tree/find/act/text/rect`。
+
+### 14.1 必开的开关：`QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1`
+
+Qt 默认**不开**无障碍桥，控件根本不进树（`wx.lua a11y` 只能看到空 app）。
+`desktop/bin/wx-run.sh` 里 `export QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1` 是这一整套的前提，
+删掉它整棵树就没了。
+
+### 14.2 总线探测顺序（踩过两次）
+
+`wx-a11y.lua` 的 `ensure_ffi()` 逐个试：`AT_SPI_BUS_ADDRESS` 环境变量 →
+`/run/user/1000/at-spi/bus` → `$XDG_RUNTIME_DIR/at-spi/bus` → `/run/user/0/at-spi/bus`。
+两个坑：① 判存在必须用 `test -S`（`io.open` 打不开 unix socket，会把活总线当不存在）；
+② root 的 `/run/user/0` 总线**也活着但是空的**，先试它 → `apps=0`，所以 1000 必须在前。
+
+### 14.3 实测控件名（2560x1440，英文 UI，微信主窗口 0,0 1280x1440）
+
+| 控件 | role / name | 矩形（逻辑） |
+|---|---|---|
+| 底栏表情 | `push button "Send Sticker(Alt+E)"` | [417,1395 28x28] |
+| 底栏收藏 | `push button "Send Favorites​Item"`（含零宽字符） | [453,1395] |
+| 底栏文件 | `push button "Send File"` | [489,1395] |
+| 底栏截图 | `push button "Screenshot(Alt+A)"` | [525,1395] |
+| 底栏语音 | `push button "Voice Input (Hold Ctrl+Super)"` | [575,1395] |
+| 发送按钮 | `label "Send"` | [1220,1399 27x19] |
+| 左栏 | `tool bar "Navigation"`[1,1 60x1438] 内 Weixin/Contacts/Favorites/Moments/Channels/Search/Mini Programs Panel | 60x36 一格 |
+| 标题 | `label "File Transfer"` | [417,47 78x19] |
+| 输入框 | `text "File Transfer"` | [421,1308 842x79] |
+| 选择文件对话框的 Name 框 | `text "File name:"` | 对话框内 [88,347 432x24] |
+
+三个匹配陷阱：`name="Send"` 用子串会先命中 `Send Sticker` → 加 `exact`（整名相等，
+**只作用于 name**，role 仍子串）；`Screenshot` 会命中 `Hide window screenshot` → 用
+`Screenshot(Alt`；`Send Favorites` 的名字里有个零宽字符。
+
+### 14.4 深度：默认 30
+
+`traverse` 原上限 12 会切掉聊天区控件（实测 13~20 层），改成 40，`find`/`locate` 默认
+depth=30、max=8000（主窗口整棵树 49 个 button）。
+
+### 14.5 a11y 坐标在 Wayland 下是窗口相对（不要当屏幕坐标用）
+
+Wayland 下 GTK/Qt 拿不到全局坐标，**非 (0,0) 的窗口报出来是窗口相对坐标**：
+「Select File」浮窗 real 在 `971,514 617x412`，a11y 报 `dialog "Select File" [0,0 617x412]`，
+它的 `text "File name:"` 报 [88,347]。主窗口恰好贴在 0,0，所以主界面坐标=屏幕坐标，
+只有浮窗需要加原点：`find_dlg_rect(win())` 拿到浮窗 rect，`px=dr.x+e.cx, py=dr.y+e.cy`。
+
+### 14.6 选择文件对话框：SetFocus + 回读，替掉「等 8 秒」
+
+症状（2026-12-17）：`wx.lua image 文件传输助手 /tmp/cur2.png` →
+`wx: 选择文件对话框没关（路径没被接受？），已 ESC，未发送`。三轮粘贴（1200/2500/4000ms）
+全超时。真因：**对话框起来时焦点不在 Name 框**，「Name 框自动带焦点且全选」这个前提不成立，
+粘进去的路径落到文件列表上被丢掉。而且粘是**追加**的 —— 回读到的内容是
+`/tmp/cur2.pnnng/tmp/cur2.png`，不清就叠字。
+
+修法（`send_file` 第二段）：
+1. `dlg_name_entry()`：`a11y_all{role="text"}` 里挑 name 含 `file name`/`文件名` 的那条。
+2. `focus_name_box()`：先发 `SetFocus` action（不碰坐标，实测返回 true）；不行才按
+   「浮窗原点 + 节点矩形中心」点，点前校验落在浮窗内。
+3. 每轮 `M.clear()`（Ctrl+A + BackSpace）→ paste → `name_box_text()` **回读**确认 → ENTER
+   → `wait_dlg(false,4000)`。回读是结构判据，日志里直接能看出路径吃没吃进去。
+
+验收：`wx.lua image 文件传输助手 /tmp/cur2.png` → `image ok`。
+
+### 14.7 其它走 a11y 的点（都保留像素/OCR 兜底）
+
+`bar_pt_a11y(i)`（底栏五键按上表名字取，矩形闸：x 在侧栏右且在窗内、cy 在窗底 120px 内）、
+`send_pt_a11y()`（`label "Send"` exact）、`input_pt()`（role=text，cy 在 h-200..h-24）、
+`header_is()`（顶栏 role=label 扫不到才 OCR）。`a11y` 不可用（树空/FFI 失败）时全部照旧回退
+到常量像素，不 error。常量也按实测更新过：`SB=401`、`LIST_X1=398`、`ICON_X={430,466,502,538,588}`。
+
+自检：`luajit /opt/desktop/bin/wx.lua probe` 现在打 a11y 段，
+输出「落点 输入框(842,1347) 文件夹(503,1409) Send(1233,1408)（a11y）」+「常量与实测一致」；
+`wx.lua a11y` 直接列全树（`wx.lua a11y Send` 按名字过滤）。

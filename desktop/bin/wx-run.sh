@@ -16,6 +16,11 @@
 set -u
 
 WECHAT=${WECHAT:-/opt/wechat/wechat}
+# Qt 无障碍桥：不开这个，wechat 的 Qt 控件不进 AT-SPI 树，lite/wx.lua 就没法用
+# 结构定位（push button 的矩形）——只能退回写死的像素坐标，换版本/换 DPI 就点空。
+# 2026-12-17 实测：盒上装了 at-spi2-core（at-spi-bus-launcher + registryd），
+# wx-run.sh 里 export 后 wechat 才在 org.a11y.Bus 上挂出可访问对象。
+export QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1
 LOG=/tmp/wx-run.log
 try=0
 delay=2
