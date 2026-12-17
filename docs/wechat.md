@@ -1338,3 +1338,35 @@ AT-SPI 里七枚 tab 是 `button`，名字和矩形（123 英文 UI，2026-12-17
 - 验收（123）：`wx.lua rail contacts` → `rail contacts ok（a11y 31,163）`，截图确认
   切到通讯录（rail 第 2 枚高亮）；`wx.lua rail chat` → 切回；`wx.lua rail more` → 报错
   退出 1。之后 `wx.lua open 文件传输助手` → `open ok`。
+
+### 14.11 `copy`（取正文）改走 a11y 直读 + 清掉盲 ESC +
+at-spi 总线随会话起来（2026-12-17 18:1x，**修掉「每次都弹退出登录」**）
+
+三处一起改，事故链才断得干净：
+
+1. **聊天区的消息气泡在 AT-SPI 里就是 `list item`，`name` 是正文**
+   （123 实测：`list item "ping 1803"`、`list item "#lite: 杭州今天（12/17）小雨…"`、
+   `list item "Image"`）。左栏会话行也是 `list item`，用 `cx > r.x + sbm` 分开，
+   纯时间戳（`18:03`）用模式剔掉，取 `cy` 最大的那条。
+   `M.copy_last` 现在**先走快路**：`header_is(name)` 命中（已经在该会话里）→
+   `last_msg_a11y` 直接读，**零点击、零按键、零剪贴板**；读不到才落回右键复制老路。
+   实测：`wx.lua copy 文件传输助手` → `#lite: pong 1803` / `链测 1817 发消息`，
+   进程内 ~1s（树扫描），比右键那套快且一个鼠标事件都不发。
+2. **删掉 `copy_last` 重试轮里那发无条件 ESC**（原「收掉可能还挂着的右键菜单」）。
+   菜单真挂着的场合 `copy_once` 自己已经按过 ESC（`appeared` 分支）；剩下的场合
+   ESC 打在**微信主窗**上 → 微信弹「You won't be notified… Log out?」浮窗。
+   18:05 的现场（debug 账本 `vm> key ESC` 两连发 → 14s 后 `cancel_exist` 看见
+   floating_con 330x231）就是这么来的。
+3. `cancel_exist` 路 A（sway 树里有微信浮窗）不再「把焦点交给浮窗再 ESC」，
+   直接调 `M.dlg_cancel()`（几何点 (0.679,0.686)，0.9s 收掉，一个键都不按）。
+4. **at-spi 总线要随会话起**：`dbus-run-session` 起的是私有 session bus，
+   `at-spi-bus-launcher` 只有有人向 `org.a11y.Bus` 要地址时才被激活、才建出
+   `/run/user/1000/at-spi/bus`。`wx-session.sh` 现在在 `exec sway` 之前先
+   `dbus-send --session --dest=org.a11y.Bus /org/a11y/bus org.a11y.Bus.GetAddress`。
+   总线不存在时 `wx-a11y.lua` 的 `ensure_ffi` **直接抛错**（返回 nil 走回退），
+   不再落到 `atspi_init` —— libatspi 连不上会 `dbind-ERROR **` **abort 进程**
+   （不是 Lua error，pcall 兜不住；18:04 wx-bridge 三次重试全被打死、游标停 0）。
+
+验收（123，18:17）：`send` ok 5.6s、`image` ok 8.6s、`file` ok 8.7s、
+`copy` 直读正文 1s；18:16 bridge 一轮 `ping 1803` → a11y 取正文 → 回
+`#lite: pong 1803` → serve 投递，游标 `n=1` 推进。

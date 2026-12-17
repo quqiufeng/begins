@@ -103,6 +103,7 @@ local CDEFS = {
     "void g_free(void *p);",
     "void g_error_free(GError *e);",
 }
+local no_bus = false
 local function ensure_ffi()
     if ready then return end
     if REG.ready then ready, C = true, REG.C; return end
@@ -150,7 +151,7 @@ local function ensure_ffi()
             local ruid = os.getenv("XDG_RUNTIME_DIR")
             if ruid and ruid ~= "" then cand[#cand + 1] = ruid .. "/at-spi/bus" end
             cand[#cand + 1] = "/run/user/0/at-spi/bus"
-            local seen = {}
+            local seen, found = {}, nil
             for _, p in ipairs(cand) do
                 if not seen[p] then
                     seen[p] = true
@@ -161,12 +162,22 @@ local function ensure_ffi()
                     if ph then ph:close() end
                     if hit == "yes" then
                         ffi.C.setenv("AT_SPI_BUS_ADDRESS", "unix:path=" .. p, 1)
+                        found = p
                         break
                     end
                 end
             end
+            if not found then
+                -- 一条总线都没有（微信会话没起 / at-spi-bus-launcher 没被激活）：
+                -- 绝不能落到 atspi_init 上 —— libatspi 连不上会 dbind-ERROR **
+                -- 直接 abort 进程（wx-bridge 就是这么死的，不是 error 是 SIGTRAP，
+                -- pcall 兜不住）。这里直接抛错让调用方拿 nil 走回退。
+                no_bus = true
+                return
+            end
         end
     end)
+    if no_bus then error("at-spi 总线不存在（微信会话起了吗？wx-session.sh 会激活它）", 0) end
     C.atspi_init()
     ready = true
     REG.C, REG.ready = C, true

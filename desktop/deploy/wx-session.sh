@@ -51,7 +51,19 @@ say "会话启动"
 ( sleep 4; exec luajit /opt/desktop/bin/wx-login.lua --timeout 180 ) \
 	</dev/null >>/tmp/wx-login-auto.log 2>&1 9>&- &
 
-dbus-run-session -- sway -c /opt/desktop/wechat.conf 9>&-
+# at-spi 无障碍总线必须**在会话起来时**就拉起来：
+#   dbus-run-session 起的是私有 session bus（/tmp/dbus-XXXX），at-spi-bus-launcher
+#   只有有人向 org.a11y.Bus 要地址时才被 dbus 激活，随即建出
+#   /run/user/1000/at-spi/bus。不主动要一次，那条 socket 根本不存在 ——
+#   wx-a11y.lua 指不到总线，libatspi 直接 dbind-ERROR 把进程 abort
+#   （2026-12-17 18:04 wx-bridge 的 copy 三次重试全被打死、游标停在 0）。
+#   wx.lua 的定位（rail/bar/send/header/open/copy）全走 AT-SPI，所以这里起手先
+#   问一次地址，把 launcher 激活，再 exec sway（keep PID 不变）。
+dbus-run-session -- sh -c '
+	dbus-send --session --print-reply --dest=org.a11y.Bus /org/a11y/bus \
+		org.a11y.Bus.GetAddress >/dev/null 2>&1 || true
+	exec sway -c /opt/desktop/wechat.conf
+' 9>&-
 RC=$?
 say "sway 已退出 (rc=$RC)；不做 kill，wechat=$(pgrep -c -x wechat) wxl=$(pgrep -cf "wx-layout[.]lua")"
 say "会话结束"

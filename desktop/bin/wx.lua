@@ -2193,12 +2193,29 @@ end
 -- header_is / name_hit 定义在下面（第一个要用它的地方是 open），但 copy_last
 -- 比它们早：Lua 的 local 必须先声明后使用，所以这里先把名字占住，下面改成赋值。
 local header_is
+local last_msg_a11y
 
 function M.copy_last(name)
   -- copy 不再要求调用方先 open：文件传输助手常驻第一行，自己进去就行。
   -- 已经在里面时 open 只做一次标题 OCR 就返回（header_is 命中），
   -- 不会重复点行把右侧重新载入 —— send 那条「点了行→空窗」的坑就是这么来的。
   if not name or name == "" then name = DEFAULT_CHAT end
+
+  -- 快路（2026-12-17）：人已经在目标会话里时，AT-SPI 直接读聊天区最后一条
+  -- 气泡的 name —— 一次树扫描，零点击、零按键、零剪贴板，也不会把右键菜单
+  -- 那一串 right/DOWN/ESC 打进微信本体。读不到（总线没起/树里没气泡）才落回
+  -- 下面那条右键复制的老路，老路只做兜底。
+  if header_is(name) then
+    for i = 1, 2 do
+      local t = last_msg_a11y(name)
+      if t and t ~= "" then
+        trace("copy a11y 直读（%dB）：%s", #t, t:gsub("[\r\n]", " "):sub(1, 60))
+        return t
+      end
+      if i < 2 then ffi.C.usleep(500000) end
+    end
+    trace("copy a11y 没读到气泡，落回右键复制")
+  end
 
   -- 12-11 用户要求：复制前先拆弹。挂着的「退出登录」确认框是独立浮窗
   -- （floating_con 330x214 @1115,613），后面 open 点第一行、copy 右键/左键
@@ -2236,7 +2253,10 @@ function M.copy_last(name)
       return t
     end
     if i < 2 then
-      M.key("ESC")            -- 收掉可能还挂着的右键菜单
+      -- 这里原先无条件补一发 ESC 去收右键菜单。菜单真挂着的场合 copy_once 自己
+      -- 已经按过 ESC（appeared 分支）；剩下的场合 ESC 打在微信主窗上，把微信
+      -- 弹成「Log out?」确认框（2026-12-17 18:05 事故）。宁可留着残影让下一轮
+      -- 的右键顺手清掉，也不盲按键。
       ffi.C.usleep(400000)
       trace("取正文第 %d 次失败，重试", i)
     end
@@ -2284,6 +2304,32 @@ local function list_item_a11y(name)
     end
   end
   return nil
+end
+
+-- 聊天区的消息气泡在 AT-SPI 里也是 `list item`，name 就是消息正文
+-- （123 实测：list item "ping 1803"、list item "#lite: 杭州今天（12/17）小雨…"、
+--  list item "Image"；左栏会话行的 cx < 侧栏，用 cx 区分）。
+-- 这就是 copy 的**快路**：零点击、零按键、零剪贴板 —— 早先右键菜单那条路
+-- 要发 right/DOWN/ENTER，菜单认不出来还会补发 ESC，ESC 打到主窗上把微信
+-- 弹成「Log out?」确认框（2026-12-17 18:05 实测：菜单那条盲 ESC 之后
+-- floating_con 330x231 就挂上来了）。结构里有正文就别再碰键鼠。
+last_msg_a11y = function(name)
+  local list = a11y_all({ role = "list item", depth = 30, max = 8000 })
+  if not list then return nil end
+  local r = win()
+  if not r then return nil end
+  local sbm = sb_now() or G.SB
+  local best, besty
+  for _, rr in ipairs(list) do
+    -- 只要聊天区（右半边）的气泡；跳过纯时间戳（"18:03" / "昨天 13:35"）
+    if rr.cx > r.x + sbm and rr.cy > r.y + 70 and rr.cy < r.y + r.h then
+      local t = tostring(rr.name or "")
+      if t ~= "" and not t:match("^%s*[%d:：%s%dAPMapm昨天星期周年月日%.]+%s*$") then
+        if not besty or rr.cy >= besty then best, besty = t, rr.cy end
+      end
+    end
+  end
+  return best
 end
 
 local function name_hit(text, name)
@@ -2706,19 +2752,18 @@ function M.cancel_exist()
   -- 路 A：树里有微信小浮窗 = 确认框在。焦点必须给**它**，给主窗等于没给。
   local dlg, tree_ok = find_dlg_con(r)
   if dlg then
-    dbg("cancel_exist：sway 浮窗 con_id=%d → 焦点交给它再 ESC", dlg)
-    if not focus_con(dlg) then return nil end
-    for i = 1, 2 do
-      M.key("ESC")
-      ffi.C.usleep(500000)
-      if not find_dlg_con(r) then
-        dbg("cancel_exist：第 %d 发 ESC 后浮窗消失 → 取消成功", i)
-        return "cancelled"
-      end
-      trace("cancel_exist：第 %d 发 ESC 后浮窗还在，再试一次", i)
+    -- 改走几何点 Cancel（dlg_cancel）：框按整屏居中画、尺寸固定，Cancel 就在
+    -- 框内 (0.679,0.686)，一次点击 0.9s 就收掉（12-17 18:12 实测 cancelled）。
+    -- 原先那套「把焦点交给浮窗再 ESC」两发 ESC 常常收不掉，而且 ESC 落到主窗
+    -- 上会把微信又弹出一个 Log out? 框 —— 现在这条路一个键都不按。
+    dbg("cancel_exist：sway 浮窗 con_id=%d → 几何点 Cancel（不发 ESC）", dlg)
+    local res = M.dlg_cancel()
+    if res == "cancelled" then
+      dbg("cancel_exist：dlg_cancel 收掉了确认框")
+      return "cancelled"
     end
-    dbg("cancel_exist：浮窗两发 ESC 都没收掉 → 不点鼠标，交调用方")
-    return "failed"
+    dbg("cancel_exist：dlg_cancel 返回 %s（浮窗还在？）", tostring(res))
+    return res and res ~= "absent" and "failed" or nil
   end
 
   -- 树读到了、里面就是没有微信浮窗 → 没框，直接返回。
