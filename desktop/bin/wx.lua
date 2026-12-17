@@ -379,8 +379,28 @@ local function dlg_up(app)
   -- 以前这里写 `if #names >= 2 then return true end`，把「多一扇窗」直接当对话框。
   -- 微信 4.x 常驻一扇同名的空白 toplevel（见 win_rect 的注释），于是对话框判定
   -- 恒为真 —— 所以只能按标题认，不能数窗口个数。
+  -- ⚠ 123 盒是英文 UI（LANG=en_US.UTF-8），对话框标题是 "Select File"，
+  -- 只认中文名会永远判「没弹出来」——13:49 实测：对话框明明开着（sway 树里
+  -- floating_con 'Select File' wechat 617x412），dlg_up 却恒 false，四个底栏图标
+  -- 全点一遍然后报「选择文件对话框没起来」。中文/英文标题都认。
   for _, nm in ipairs(names) do
-    if nm:find("选择文件", 1, true) or nm:find("打开文件", 1, true) or nm:find("另存为", 1, true) then
+    if nm:find("选择文件", 1, true) or nm:find("打开文件", 1, true) or nm:find("另存为", 1, true)
+      or nm:find("Select File", 1, true) or nm:find("Open File", 1, true) or nm:find("Save As", 1, true) then
+      return true
+    end
+  end
+  -- 名字都不认识时的形状判据（跟 dlg_cancel 的 find_dlg_rect 同一套）：
+  -- sway 里对话框是 floating_con、app_id=wechat、比主窗小。
+  local sk = sway_sock()
+  if not sk then return false end
+  local p = io.popen(string.format("SWAYSOCK=%s timeout 3 swaymsg -t get_tree 2>/dev/null", sk))
+  local j = p:read("*a") or ""
+  p:close()
+  for id in j:gmatch('"id":%s*(%d+),%s*"type":%s*"floating_con"') do
+    local at = j:find('"id":%s*' .. id, 1)
+    local seg = at and j:sub(at, at + 2000) or ""
+    local w, h = seg:match('"rect":%s*{%s*"x":%s*-?%d+,%s*"y":%s*-?%d+,%s*"width":%s*(%d+),%s*"height":%s*(%d+)')
+    if w and seg:find('"app_id":%s*"wechat"') and tonumber(w) < math.floor(PANE_W * 0.9) then
       return true
     end
   end
