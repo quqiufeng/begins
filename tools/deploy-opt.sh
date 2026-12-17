@@ -153,6 +153,11 @@ desktop/deploy/lite-serve-instructions.conf     /etc/systemd/system/lite-serve.s
 # cma-guard 缺 → 2560x1440 全屏偶尔 ENOMEM 直接退出。二维码 qr.png 两张都已不入库
 # （现取，见 core/qr.lua），所以目录项只带 *.png 里仓库真有的那些。
 desktop/assets/icons/                           /opt/desktop/assets/icons/                        644 *.png
+# 默认壁纸（2560x1440）。以前只在盒上手工放过，换台盒子/重装就没了：桌面空档
+# （fbwall 贴 /dev/fb0）读 wallpaper.bgra，微信 sway 的 swaybg 读 wallpaper.png。
+# 两份必须同图（同一张源图，bgra 是 png 的裸像素），改壁纸两张一起换。
+desktop/assets/wallpaper.bgra                   /opt/desktop/assets/wallpaper.bgra                644
+desktop/assets/wallpaper.png                    /opt/desktop/assets/wallpaper.png                 644
 desktop/deploy/cma-guard.sh                     /opt/desktop/cma-guard.sh                         755
 desktop/wechat.conf                             /opt/desktop/wechat.conf                          644
 
