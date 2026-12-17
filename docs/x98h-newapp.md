@@ -596,6 +596,9 @@ local MENU = { ["连接代理"]=1, ["节点列表"]=2, ["测速"]=3, ["IPv6 代�
    所以 `atlas.service` 里 **不再有 `Environment=ATLAS_TUN=no`**（删了就是选「是」）；
    真机证据：`atlas-state` 里 `TUN=开启`、`ip link` 出现 `atlas_tun`（mtu 9000）、
    裸 `curl https://ipinfo.io/country`（不带 `-x`）→ `HK`、google 302 0.5s。
+   **内核 install / 清模块之后要重做的收尾（四步 + 验收）写在 `x98h.md` §9.11**（不改内核，
+   只补 `tun.ko` 那一样）；本轮实测：`lsmod` 有 tun、`/dev/net/tun` 10:200、`atlas_tun` mtu 9000、
+   `TUN=开启`、裸 `curl ipinfo.io/country` → HK。
    若哪天重建 `/lib/modules` 把 `tun.ko` 冲掉，加回 `Environment=ATLAS_TUN=no` 退回系统代理口
    `127.0.0.1:2080`（此时 `config.lua` 会自动把 `--proxy-server=M.proxy` 加回浏览器的 cmd，见上面
    `exists("/sys/class/net/atlas_tun")`；有 TUN 时不加，浏览器直连由 TUN 接管）。
