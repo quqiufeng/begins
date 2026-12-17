@@ -27,6 +27,9 @@ curl -s localhost:8765/health         # 我自己（serve）还活着吗 {queued
 `/api/box` 的 `backends.<name>.online=false` **不等于坏了**（见 §14 懒起）。
 判断「用户现在看到什么」只信 `desktop.state.item`，别信截图猜、更别信 HPD。
 
+**用户已点明症状 → 先改代码再验证**：别先铺开取证（翻 `/tmp` 日志、反复 `state`、`sed` 读上千行注释）。
+定位一次 `grep -n`，改动 ≤30 行，验证只 tail 一条关键日志 + 一条实测命令。
+
 ## 1 这台机器
 
 | 项 | 值 |
@@ -61,13 +64,12 @@ curl -s localhost:8765/health         # 我自己（serve）还活着吗 {queued
 | 截图 | **只用** `/root/shot.sh out.png` | 三档自动选路，别自己写 lua/ffmpeg |
 | 读写 NAS | WebDAV（`dav://`），凭据 `/root/.env` | `WEBDAV_URL/USER/PASS/MOVIES/MUSIC/SEARCH` |
 | 手机/微信派活 | `:8765`（lite serve）+ H5 `:8081` | `/api/send` 把一句话塞进本进程 |
-| 微信 | sway 合成器 + `/opt/wechat/wechat`（wayland 客户端） | 会话常驻，见 §4-1。**2026-12-17 已删自带浏览器内核 `RadiumWMPF/`（346M，`/opt/wechat` 718M→372M）**：登录/聊天/传文件正常，小程序·公众号·聊天链接·视频号打不开；删了不可恢复（重装 deb 才有，`chrome.md` §16.8）。**发新盒子的离线包**：`tools/pack-wechat.sh` → `dist/wechat-4.1.13.29-arm64-*.tar.xz`（**62M**/解包 233M，只留微信本体：不含 RadiumWMPF、XEditor/XFile/ocr_model、语音视频库(换空壳 so)、VLC/OCR、个人信息；自带 `install.sh` 补依赖），`tar -xJf` 解，见 `docs/wechat.md` §15 |
+| 微信 | sway 合成器 + `/opt/wechat/wechat`（wayland 客户端） | 会话常驻，见 §4-1。**2026-12-17 已删自带浏览器内核 `RadiumWMPF/`（346M，`/opt/wechat` 718M→372M）**：登录/聊天/传文件正常，小程序·公众号·聊天链接·视频号打不开（重装 deb 才有）。**新盒子离线包**：`tools/pack-wechat.sh` → `dist/wechat-4.1.13.29-arm64-*.tar.xz`（62M，自带 `install.sh`），见 `docs/wechat.md` §15 |
 | 硬解转码 | `/opt/ffmpeg-hw/ffmpeg`、`/opt/drm/v4l2hevc-aarch64` | 见 §6 |
 | 内核/系统 | 能编能装（`~/x88Prox3/install.sh`） | **先问用户**，这是不可回退动作 |
 
-给用户看的一屏：桌面书架首格是**遥控**（二维码）。顺序只认 `config.lua` 每项的 `order`，**不是注册先后**：
-遥控 5 / lite 10 / 音乐 20 / 微信 30 / 设置 40 / 浏览器 50 / 本机 60 / NAS 70；`last=true` 钉整行最右（现无人用）。
-放不下时末位自动让给「更多」（`fs.lua`，`goto=apps:` 伪格子），**少一格不是被人改过**。
+给用户看的一屏：桌面书架首格是**遥控**（二维码）。顺序只认 `config.lua` 每项的 `order`，**不是注册先后**；
+放不下时末位自动让给「更多」（`goto=apps:` 伪格子），**少一格不是被人改过**。
 注册表 11 项，`/root/.config/desktop/apps.hidden` 里 `- hello` `- 游戏`；该不该在查 `config.lua` 的 `exists()`。
 
 ## 3 一个 socket 一个 app（全机唯一 IPC 协议）
@@ -108,8 +110,8 @@ curl -s -X POST localhost:8080/api/desktop/call -d '{"fn":"app.goto","args":{"di
   `screen.{app,busy}`（谁占屏）、`book.{book,page}`、`window.{w,h,driver}`（`driver=KMSDRM|wayland`）、`roots[]`。
 - 虚拟条目（`kind`）：`nas host term music ebook wechat qr qr_remote more`；`lite` 是 `kind=term` 的**虚拟条目**
   （`cmd=/opt/desktop/deploy/lite.sh`，`keep_kbd=true`），只在 `home:` 层。
-- 两个码格（`qr`=8080 设置 / `qr_remote`=8081 遥控）**不预生成、不入库**：图标与弹窗都用 `core/qr.lua`
-  现问本机 openresty（nginx `qr.lua` 用 getifaddrs+`ip_rank` 挑 IPv4，丢 fake-ip/CGNAT）→ `/tmp/desktop-qr*.png`。
+- 两个码格（`qr`=8080 设置 / `qr_remote`=8081 遥控）**不预生成、不入库**：`core/qr.lua` 现问
+  openresty（`qr.lua` 挑 IPv4）→ `/tmp/desktop-qr*.png`。
 - 起停一律 `systemctl restart desktop`；改了 openresty/bridge 配置用 `reload openresty`（不是 restart）。
 
 ### 4-1 微信会话（sway 合成器，唯一常驻的第二屏栈）
@@ -117,12 +119,12 @@ curl -s -X POST localhost:8080/api/desktop/call -d '{"fn":"app.goto","args":{"di
 - 点「微信」格 → `open_item` 判 `wx_alive()`：活着只 `wx.show`（`swaymsg workspace 1`），死了才
   `runuser -u box -- dbus-run-session -- sway -c /opt/desktop/wechat.conf`。该 conf 里判窗口只用标题
   `[title="^desktop$"]`（SDL 的 `app_id` 恒为 `luajit`），并发 `exec /opt/desktop/bin/wx-run.sh`。
-- `wx-run.sh` = 微信常驻外壳：退了**就地重拉**（退避 2→30s 封顶），**不带 sway 退**（sway 持 master）。
-  跑满 60s 的正常退出清零计数，连续 10 次秒退才 `swaymsg exit` 把屏还给桌面。
+- `wx-run.sh` = 微信常驻外壳：退了**就地重拉**（退避 2→30s 封顶），**不带 sway 退**（sway 持 master）；
+  跑满 60s 的正常退出清零计数，连续 10 次秒退才 `swaymsg exit` 还屏。
 - 会话里桌面是 **sway 客户端**（`window.driver=wayland`，不碰 `card0`），`box shot`（DRM plane）此时拍的是滞后帧，
   **验收只认** `runuser -u box -- env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1 grim`。
-- 会话里还有 `lite` 侧栏（`lite-pane.service` 的 foot 窗）：微信开屏时桌面被挂起，收消息时唯一看得见的就是它；
-  它挂了 sway 报 `failed to read events from the Wayland socket`，别急着拆 sway。
+- 会话里还有 `lite` 侧栏（`lite-pane.service` 的 foot 窗）；它挂了 sway 报 `failed to read events from
+  the Wayland socket`，别急着拆 sway。
 
 ## 5 keybd（遥控键闸门，别停）
 
@@ -146,12 +148,11 @@ P.play{ src = "/path/a.mkv" }       -- 或 dav:/…；返回 0 成功
 P.state()  P.ctl("status")  P.stop()  P.wait(ms)  P.pos_ms()  P.au()
 ```
 
-- 配置面是**环境变量**，逃生口 `pl_cfg.extras`；控制面复用 `pctl.c:handle_line()`（`pctl_call_line()` 走
-  socketpair），**没新开协议**。命令行等价 `/opt/player/play.sh <file>`（`BIN=/opt/drm/v4l2hevc-aarch64`）。
+- 配置面是**环境变量**，逃生口 `pl_cfg.extras`；控制面复用 `pctl.c:handle_line()`（**没新开协议**）。
+  命令行等价 `/opt/player/play.sh <file>`（`BIN=/opt/drm/v4l2hevc-aarch64`）。
 - 解码协议**问驱动**（`ENUM_FMT` + `device_caps`），不靠 `CODEC=` 猜；本机实测 stateful 多平面 NV12M → v4l2hevc。
 - 花屏**早已修好**（`cap_fill_black()` memset vdec dmabuf）；`H264FIX` 默认开，别再当未完成任务。
-- **别在播放中抢屏截图**：播放时 crtc 切到片源分辨率，grabplane 落的 PNG 是 rgba 且 `alpha=0`，
-  不 `format=rgb24` 丢 alpha 就是一张纯白（细则 `docs/playback.md` §9）。
+- **别在播放中抢屏截图**：crtc 切到片源分辨率，grabplane 落的 PNG `alpha=0`，不丢 alpha 就是纯白。
 
 ## 7 音乐（mpv 单例）
 
@@ -160,8 +161,7 @@ P.state()  P.ctl("status")  P.stop()  P.wait(ms)  P.pos_ms()  P.au()
   `MUSIC_PICK=0`/`MUSIC_DIR` 可跳过；键位复用 `music-select`。
 - 控制走 `/tmp/m.sock`：`set_property pause/volume/playlist-pos`、`playlist-next/prev`、`script-message
   music-select/music-lyric`；keybd 的 `apps/music.lua` 是键位真相。
-- 曲库靠 `.env` 的 `WEBDAV_MUSIC`/`WEBDAV_SEARCH`，设置页可改（留空=不改）。**凭据只从环境读**，
-  不 print、不进 argv。老歌单 `/opt/player/music.m3u`（`%XX` 别解开）。
+- 曲库靠 `.env` 的 `WEBDAV_MUSIC`/`WEBDAV_SEARCH`（留空=不改）。**凭据只从环境读**，不 print、不进 argv。
 
 ## 8 阅读器（懒起，进书架/开书都归它）
 
@@ -241,8 +241,7 @@ maximize/dual/eye/back/quit shelf.up/down/pageup/pagedown select.open app.ok`（
 | mpv/player 常驻 | 都是懒起，`online:false` 是常态 |
 | 4K H.264 60p | 硅片上限 4K@30（H.264）/ 4K@60（HEVC）；超了不是「调参能救」 |
 
-型号混淆警告：**121**=X96Max/S905X2、**123**=X98H/H618（经常连不上）、**125**=本机。三台的屏和内核不一样，
-老笔记里的 `2560x1440`/`/boot/zImage`/`cedrus` 都是别人的。
+型号混淆：**121**=X96Max/S905X2、**123**=X98H/H618、**125**=本机；老笔记里的 `2560x1440`/`/boot/zImage`/`cedrus` 都是别人的。
 
 ## 14 懒起是常态（别把「没在跑」当故障）
 
