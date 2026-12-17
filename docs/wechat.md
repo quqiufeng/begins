@@ -1401,3 +1401,53 @@ wx.lua dlg-cancel → cancelled      # 几何点 (1339,762)，浮窗消失
 | `send_file` 路径没被接受 | 无条件 ESC | 门禁：`wait_dlg(true,800)` 框**还在**才 ESC |
 
 验收（18:19）：`copy` 直读正常、`image` ok、sway 树 `floating_con []`（无退出框）。
+
+## 15. 打包发到新盒子（离线安装包，2026-12-17）
+
+微信本体不再靠 `curl … WeChatLinux_arm64.deb && apt install`（203M deb → 解得 718M，
+还得再手动砍 346M 的 `RadiumWMPF/`）。现在从装好的盒子直接打成一个**解包即装**的 tarball：
+
+```bash
+tools/pack-wechat.sh                  # 默认从 root@192.168.1.123 打包
+# → dist/wechat-4.1.13.29-arm64-nobrowser-<日期>.tar.gz   (165M，解包 373M，117 个文件)
+# 换机器：tools/pack-wechat.sh --host root@IP ；自定输出：-o /tmp/x.tar.gz
+```
+
+**装到新盒子**（两条命令）：
+
+```bash
+scp dist/wechat-4.1.13.29-arm64-nobrowser-<日期>.tar.gz root@<新盒子>:/tmp/
+ssh root@<新盒子> 'mkdir -p /tmp/wxpack && tar -xzf /tmp/wechat-*.tar.gz -C /tmp/wxpack && sh /tmp/wxpack/install.sh'
+```
+
+`install.sh`（`desktop/deploy/wechat-install.sh`，打包时塞进 tar 根部）做的事：
+- 校验 `uname -m` = aarch64，缺 `opt/wechat/wechat` 就退出
+- `apt-get install` 逐包补依赖：`fonts-noto-cjk`（deb 里的硬依赖，缺了界面方块）、
+  以及 `ldd /opt/wechat` 实测出来的 26 个包（libnss3/libnspr4/libdbus-1-3/libglib2.0/
+  libfontconfig1/libfreetype6/libbrotli1/libpcre2-8-0/libpng16/libcap2/libsystemd0/…）。
+  t64 与旧名各给候选（`libglib2.0-0t64`/`libglib2.0-0`、`libpng16-16t64`/`libpng16-16`），
+  装不上先跳过，最后 `ldd` 复查找真缺的
+- 把 tar 里的 `opt/` 和 `usr/` 解到 `/`（`/opt/wechat`、`/usr/bin/wechat` 软链、
+  `wechat.desktop`、7 张图标、`changelog.gz`），最后再 `ldd` 扫一遍 `not found`
+- 已有 `/opt/wechat` 时**拒绝**（要覆盖重装加 `--force`）
+
+**包里没有 / 故意剔掉的**（`pack-wechat.sh` 走 `dpkg -L wechat` 清单，再过滤）：
+
+| 剔掉 | 为什么 / 后果 |
+|---|---|
+| `RadiumWMPF/`（346M）+ `com.tencent.wechatappex.desktop` + `wechat-browser.png` | 微信自带浏览器内核。删了 → 登录/聊天/传文件正常，小程序·公众号·聊天链接·视频号打不开（`chrome.md` §16.8）。装完 `/opt/wechat` 372M 而不是 718M |
+| `~/.xwechat`（登录态，132M）、`~/xwechat_files`（聊天记录，210M） | 个人信息目录，本来就不在 `/opt/wechat`；脚本另有白名单，只收 `/opt/` 与 `/usr/`，并断言包里没有 `.xwechat`/`xwechat_files`/`WeChatAppEx` |
+| `/opt/wechat/bin/wx-detect.lua` | 盒上残留的旧份（11K，md5 与 `/opt/desktop/bin/wx-detect.lua` 不同）。规范份在 `/opt/desktop/bin`，由 `tools/deploy-opt.sh` 推；不在 dpkg 清单里，天然进不来 |
+
+**包里还缺的东西（不是 wechat 安装包的活，归 `tools/deploy-opt.sh`）**：
+sway/foot/at-spi2-core 等桌面依赖、`/opt/desktop/wechat.conf`、`wx-*.lua`、`wx-run.sh`、
+box 用户。新盒子顺序：先 `tools/pack-wechat.sh` 装 `/opt/wechat`，再
+`tools/deploy-opt.sh --host root@<IP>`（含 `--bootstrap` 自举三件套）推桌面件。
+
+**验收（2026-12-17，123 上实测）**：
+- 包内 `opt/wechat` 107 个文件 md5 与 123 现役 `/opt/wechat`（排除 `bin/`）逐行一致
+- tar 解到 123 的 `/var/tmp/wxpack` = 373M；`sh install.sh` 命中「已存在 /opt/wechat」拒绝，`rc=1`
+- `/usr/bin/wechat` 软链不在 deb 文件清单里（是 deb `postinst` 里 `ln -snf` 建的），
+  `pack-wechat.sh` 自己补进包（`usr/bin/wechat -> /opt/wechat/wechat`）
+
+需要小程序/视频号的那种盒子：别用这个包，照 `chrome.md` §16.3 拉官方 deb（会带回 718M 含浏览器内核）。
