@@ -61,7 +61,7 @@ curl -s localhost:8765/health         # 我自己（serve）还活着吗 {queued
 | 截图 | **只用** `/root/shot.sh out.png` | 三档自动选路，别自己写 lua/ffmpeg |
 | 读写 NAS | WebDAV（`dav://`），凭据 `/root/.env` | `WEBDAV_URL/USER/PASS/MOVIES/MUSIC/SEARCH` |
 | 手机/微信派活 | `:8765`（lite serve）+ H5 `:8081` | `/api/send` 把一句话塞进本进程 |
-| 微信 | sway 合成器 + `/opt/wechat/wechat`（wayland 客户端） | 会话常驻，见 §4-1 |
+| 微信 | sway 合成器 + `/opt/wechat/wechat`（wayland 客户端） | 会话常驻，见 §4-1。**2026-12-17 已删自带浏览器内核 `RadiumWMPF/`（346M，`/opt/wechat` 718M→372M）**：登录/聊天/传文件正常，小程序·公众号·聊天链接·视频号打不开；删了不可恢复（重装 deb 才有，`chrome.md` §16.8） |
 | 硬解转码 | `/opt/ffmpeg-hw/ffmpeg`、`/opt/drm/v4l2hevc-aarch64` | 见 §6 |
 | 内核/系统 | 能编能装（`~/x88Prox3/install.sh`） | **先问用户**，这是不可回退动作 |
 

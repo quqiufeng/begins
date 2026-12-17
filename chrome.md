@@ -10,7 +10,7 @@
 > ③ **x96(121)** `cog -P drm -O renderer=gles --device-scale=2`（61 包，**4K 3840x2160@60 直出已跑通**，
 >    动态页无长跑压测数据，第 15 节：分辨率链路 / 崩溃处置 / 装包清单）；
 > ④ **x98h(123)** `sway 1.10.1 + 微信 4.1.13.29 arm64`（**Chromium 内核的非浏览器 app**，
->    718M，独占直出 2560x1440 已跑通，第 16 节：装机 / 直出原理 / 输入现状）。
+>    718M（2026-12-17 裁掉自带浏览器内核 `RadiumWMPF/` 后 372M，§16.8），独占直出 2560x1440 已跑通，第 16 节：装机 / 直出原理 / 输入现状）。
 >    **合成器 2026-11-27 从 cage 换成 sway**（cage 只留作回退，见 16.3 的包清单）。
 >
 > **前置条件（第 10 节）**：123 能出画靠的是**内核侧的 H616/DE33 显示补丁集**（13 个 drm 补丁 + 2 处 DT），
@@ -1108,9 +1108,10 @@ Description: wechat from Tencent
   `fonts-noto-cjk:arm64 (…, automatic)`）。
 - **不需要**：X11、桌面、`chromium`、Node.js、Python 运行时、任何额外 .so。
 - 入口：`/usr/bin/wechat` → `/opt/wechat/wechat`，ELF 64-bit LSB pie / ARM aarch64。
+- **2026-12-17 已删 `RadiumWMPF/`（346M，微信自带内置浏览器内核）→ `/opt/wechat` 372M**，见 §16.8。
 - 用户数据不在 `/opt`：`/root/.xwechat/`（配置 + mmkv 库）、`/root/xwechat_files/`（聊天文件）。
 
-空间提醒：`/opt/wechat` 718M + deb 203M，`/root` 要留出 1G 以上；`/tmp` 是 tmpfs（2G），别往那儿解包。
+空间提醒：`/opt/wechat` 718M（裁掉 `RadiumWMPF/` 后 372M，§16.8）+ deb 203M，`/root` 要留出 1G 以上；`/tmp` 是 tmpfs（2G），别往那儿解包。
 
 #### 16.3.1 合成器 sway：要装的包（2026-11-27 换掉 cage，**这条最容易漏**）
 
@@ -1267,7 +1268,34 @@ ffmpeg -f rawvideo -pix_fmt bgr0 -s 2560x1440 -i plane.raw -frames:v 1 wx.png
    systemctl unmask --runtime desktop && systemctl start desktop
    systemctl is-active desktop    # 必须是 active
    ```
-6. 磁盘/内存水位：718M 程序 + 546M 常驻，`/` 与 `/root` 余量低于 500M 时先清 `/root/media`、`/tmp/cogtest`。
+6. 磁盘/内存水位：718M 程序（裁掉 `RadiumWMPF/` 后 372M，§16.8）+ 546M 常驻，`/` 与 `/root` 余量低于 500M 时先清 `/root/media`、`/tmp/cogtest`。
+
+### 16.8 裁掉微信自带浏览器内核 `RadiumWMPF`（346M，2026-12-17 实测）
+
+**`/opt/wechat/RadiumWMPF/` 是微信自带的内置浏览器运行时（不是系统 `chromium`）**，346M / 29 个文件：
+
+```text
+runtime/WeChatAppEx      229M   ← 套壳 Chromium 内核本体（--ozone-platform=wayland 那个）
+runtime/libvk_swiftshader.so 19M · libliteavsdk.so 15M · libilink2.so 12M
+runtime/icudtl.dat 11M · wmpf_resources.pak 28M · libWXAMSDK.so 7.7M · libGLESv2.so 6.7M
+runtime/libtxffmpeg.so 4.7M · crashpad_handler 3.9M · libffmpeg.so 2.5M · libowl.so 2.2M
+host/ 4M（wmpf_100/200_*.pak、locales 等）
+```
+
+- **删得掉，登录页/主界面都不需要它**：把它改名成 `RadiumWMPF.off` 再点桌面「微信」，
+  `wx-run.sh` 照常拉起 `wechat`（`/opt/wechat/wechat --no-sandbox --ozone-platform=wayland …`），
+  `grim` 抓图逐字节对照**与有它时一致**（二维码登录页 + 壁纸，4703989 B vs 4704268 B），
+  `WeChatAppEx` 进程数 **0**。已 `rm -rf`，`/opt/wechat` **718M → 372M**，`/` 7.3G → 7.0G 用量。
+- **代价（明确）**：依赖内嵌浏览器的功能**全部打不开** —— 小程序、公众号文章、聊天里的网页链接、视频号。
+  扫码登录、聊天列表、文字消息、传文件、语音/视频通话（`libvoip*`/`libvlc*` 在主目录）不受影响。
+- **不可恢复**：盒上没有安装包备份（`find / -name '*wechat*'` 里只有 `/opt/wechat` 本体），
+  要用回来只能重下载 `WeChatLinux_arm64.deb` 重装（§16.3）。
+- 排查时的两个假象（别误判成「删了才崩」）：
+  1. `wx-run.log` 里 `rc=134 (Aborted)` + `opendir .../.xwechat/crashinfo/attachments/... No such file` 是
+     **sway 会话没起来**（旧 `wayland-1.lock` / `sway-ipc.*.sock` / `wechat-session.lock` 残留导致
+     `wx-session.sh` 立刻退 `sway 已退出 (rc=1)`）造成的，跟 RadiumWMPF 无关；清掉
+     `/run/user/1000/{wayland-1*,sway-ipc.*,wechat-session.lock}` 后正常。
+  2. 会话里 `wx-login.lua` 会一直占着抓屏，恢复验证前先 `pkill -f "wx-login[.]lua"`。
 
 ## 17. YouTube 登录态直出 + 视频播放实测（2026-11-27，123）
 
