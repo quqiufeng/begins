@@ -210,6 +210,10 @@ desktop/deploy/lite-pane.sh                     /opt/desktop/bin/lite-pane.sh   
 desktop/deploy/lite-pane.service                /etc/systemd/system/lite-pane.service             644
 # 微信会话唯一入口：只做单实例 + 起 sway（登录态掉了扫码，不在本地维护快照）
 desktop/deploy/wx-session.sh                    /opt/desktop/bin/wx-session.sh                    755
+# 微信进程常驻外壳：wechat.conf 里 `exec /opt/desktop/bin/wx-run.sh`。**漏在清单外过**
+# —— 2026-12-17 123 上微信起不来就是这么来的（sway 起来了，exec 的脚本不存在，
+# /tmp/wx.log 只有一行 [exit 1]，桌面日志是空的，看上去像「点了没反应」）。
+desktop/bin/wx-run.sh                           /opt/desktop/bin/wx-run.sh                        755
 # 合成器是 sway（不是 cage）：cage 0.1.4 缺 buffer_age，焦点框在两张 buffer
 # 之间逐帧交替。sway-run.sh 同时用 swaybg 背景层顶掉 splash.c/kick.lua。
 desktop/deploy/sway-run.sh                      /opt/desktop/bin/sway-run.sh                      755
@@ -388,6 +392,7 @@ deploy() {
 		ensure_fbwall
 		ensure_home_splash
 		ensure_local_dirs
+		ensure_box_user
 		ensure_vim
 		ensure_ocr
 	fi
@@ -878,6 +883,31 @@ ensure_local_dirs() {
 				printf "  失败  /root/%s 建不出来（/root 只读？）\n" "$d"
 			fi
 		done') || true
+	printf '%s\n' "$out"
+	case "$out" in *失败*) FAILED=$((FAILED + 1));; esac
+}
+
+# 合成器跑在 box 用户下（cage/sway 拒绝以 root 起，见 config.lua 的 AS_BOX）。
+# 123 上**没有这个用户**（2026-12-17 现场：点微信 1 秒退出，桌面日志里只有
+# `install: invalid user 'box'` / `runuser: user box does not exist`）。
+# 老盒子是从 125 拷过来的所以有；新盒子/重刷就缺，光推文件补不出来 —— 所以入库。
+ensure_box_user() {
+	local out
+	out=$(ssh -n "$HOST" '
+		if id box >/dev/null 2>&1; then
+			echo "  存在  用户 box（$(id -u box)）"
+		else
+			useradd -m -d /home/box -s /usr/sbin/nologin box && echo "  新建  用户 box（$(id -u box)）"
+		fi
+		# video/render/input：sway 要 DRM + input；audio：走 USB 声卡
+		usermod -aG video,render,input,audio box 2>/dev/null
+		mkdir -p /home/box/.cache
+		chown -R box:box /home/box 2>/dev/null
+		# 微信库/登录态原来可能在 /root（以 root 跑过），搬一份给 box
+		if [ -d /root/xwechat_files ] && [ ! -d /home/box/xwechat_files ]; then
+			cp -a /root/xwechat_files /home/box/ && chown -R box:box /home/box/xwechat_files &&
+				echo "  复制  /root/xwechat_files → /home/box/（box 的微信库根目录）"
+		fi') || { echo "  失败 建用户 box"; FAILED=$((FAILED + 1)); return 1; }
 	printf '%s\n' "$out"
 	case "$out" in *失败*) FAILED=$((FAILED + 1));; esac
 }
