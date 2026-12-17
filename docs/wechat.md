@@ -1370,3 +1370,34 @@ at-spi 总线随会话起来（2026-12-17 18:1x，**修掉「每次都弹退出�
 验收（123，18:17）：`send` ok 5.6s、`image` ok 8.6s、`file` ok 8.7s、
 `copy` 直读正文 1s；18:16 bridge 一轮 `ping 1803` → a11y 取正文 → 回
 `#lite: pong 1803` → serve 投递，游标 `n=1` 推进。
+
+
+### 14.12 「每次都弹退出登录」的根因实锤（2026-12-17 18:18，123 实验）
+
+**ESC 在微信主窗上就是「退出登录」**，不是「关菜单/关面板」：
+
+```
+floating_con []                    # 发之前
+wx.lua key ESC                     # 只发这一条键，主窗无任何菜单
+floating_con [('wechat', 330x231 @1115,604)]   # 2s 后：You won't be notified… Log out?
+wx.lua dlg-cancel → cancelled      # 几何点 (1339,762)，浮窗消失
+```
+
+所以只要有任何一发 ESC 落到主窗，屏上就多一个退出确认框（且它盖住聊天区，
+后续点击还有落进同色绿钮的风险）。18:05 的 debug 账本完全对得上：
+`18:05:02 菜单弹了但不认 → ESC` → `18:05:03 又一发 ESC（copy_last 重试轮那句
+无条件 ESC，菜单没弹也照发）` → `18:05:14 cancel_exist 看见 floating_con con_id=8`。
+`copy` 是每条新消息的必经步骤，当时右键菜单那条路 100% 失败、每次都补 ESC
+→ 「每次都弹」。
+
+**ESC 审计（改完只剩 1 处，且带门禁）**：
+| 位置 | 原状态 | 现在 |
+|---|---|---|
+| `copy_last` 重试轮 | 无条件 ESC | 删（不按键） |
+| `copy_once` appeared 分支 | 菜单弹了但不认就 ESC | 删（一个键都不按，残影留给下次点击） |
+| `cancel_exist` 路 A（sway 树有浮窗） | 焦点给浮窗 + ESC×2 | 改 `dlg_cancel()` 几何点 |
+| `cancel_exist` 路 B（OCR 兜底） | `focus_wx()` 后 ESC×2 | 同上，改 `dlg_cancel()` |
+| `send_file` 底栏候选点击 | 点完没起框就 ESC | 删（对话框没起，焦点在主窗 → 不发键） |
+| `send_file` 路径没被接受 | 无条件 ESC | 门禁：`wait_dlg(true,800)` 框**还在**才 ESC |
+
+验收（18:19）：`copy` 直读正常、`image` ok、sway 树 `floating_con []`（无退出框）。

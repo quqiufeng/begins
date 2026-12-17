@@ -2146,10 +2146,13 @@ local function copy_once()
     -- 现在只有「菜单确实弹过」才按；没弹就一个键都不发，留着的那点残影由
     -- 下一轮的右键顺手清掉（比盲按 ESC 便宜得多）。
     if appeared then
-      trace("菜单弹了但不认（无高亮条／形状不对），ESC 收场，本轮不按 ENTER")
-      dbg("copy 收：菜单弹了但不认 → ESC（见 /tmp/wx-dbg-menu-*）")
+      -- 2026-12-17 18:18 实测：ESC 打在微信主窗上就是「退出登录」——
+      -- 单发一条 `wx.lua key ESC`，2s 后 sway 树里就挂出 floating_con
+      -- 330x231 @1115,604（You won't be notified… Log out?）。所以这里
+      -- **一个键都不按**：菜单残影留给下一次点击/右键顺手收掉，绝不拿 ESC 收场。
+      trace("菜单弹了但不认（无高亮条／形状不对），不按 ENTER、也不发 ESC，本轮不做")
+      dbg("copy 收：菜单弹了但不认 → 不按任何键（ESC 会触发退出登录框，见 /tmp/wx-dbg-menu-*）")
       dbg_shot("copy-unrecog", x - 420, y - 640, 1060, 1060)
-      M.key("ESC")
     else
       trace("菜单没弹出（画面没变），一个键都不按：不 ESC、不 ENTER，本轮不做")
       dbg("copy 收：菜单没弹出（画面没变）→ 一个键都不按")
@@ -2787,25 +2790,18 @@ function M.cancel_exist()
     dbg("cancel_exist：没认出「退出登录」问句 → 一个键都不发")
     return "absent"
   end
-  dbg("cancel_exist：认出确认框（%s）→ 要焦点发 ESC", hit)
+  dbg("cancel_exist：认出确认框（%s）→ 走几何点 Cancel（不发 ESC）", hit)
 
-  if not focus_wx() then
-    trace("cancel_exist：拿不到微信 con_id/焦点，ESC 会打到别的窗口，放弃")
-    return nil
+  -- 路 B 也不发 ESC：ESC 打在微信主窗上正是「弹出退出登录框」的那个键
+  -- （12-17 18:18 实测）。dlg_cancel 的几何点不依赖 sway 树也能算——
+  -- 框按整屏居中画、330x231 固定尺寸，所以这条兜底路一样能收。
+  local res = M.dlg_cancel()
+  if res == "cancelled" then
+    dbg("cancel_exist：dlg_cancel 收掉了确认框（路 B）")
+    return "cancelled"
   end
-
-  for i = 1, 2 do
-    M.key("ESC")
-    ffi.C.usleep(400000)
-    local still = exist_hit(r, true, "exist_after" .. i)
-    if not still then
-      dbg("cancel_exist：第 %d 发 ESC 后确认框已收 → 取消成功", i)
-      return "cancelled"
-    end
-    trace("cancel_exist：第 %d 发 ESC 后框还在（%s），再试一次", i, still)
-  end
-  dbg("cancel_exist：ESC 两发都没收掉 → 交给调用方处置（不点鼠标）")
-  return "failed"
+  dbg("cancel_exist：dlg_cancel 返回 %s（路 B）", tostring(res))
+  return res and res ~= "absent" and "failed" or nil
 end
 
 function M.open(name)
@@ -3000,7 +2996,10 @@ function M.send_file(name, path)
       opened = true
       break
     end
-    if i < #cand then M.key("ESC") end                -- 万一点开的是别的小面板，收掉
+    -- 这里原先补一发 ESC 去收「万一点开的是别的小面板」。ESC 打在微信主窗上
+    -- 就是「退出登录」（12-17 18:18 实测：单发一条 key ESC → 2s 后浮窗
+    -- 330x231 @1115,604 挂上来）。对话框没起来时焦点就在主窗 → 一个键都不按，
+    -- 直接试下一个图标；残影由下一击点击收掉。
   end
   if not opened then
     die("选择文件对话框没起来（底栏 " .. #cand .. " 个图标全试过），什么都没发")
@@ -3071,8 +3070,13 @@ function M.send_file(name, path)
   -- 判据只有一个：那扇窗关了 = 文件真挂进草稿区了。没关就是没挂上，
   -- 这时按 ENTER 会把半截路径发出去，必须先 ESC 收场再报错。
   if not closed then
-    M.key("ESC")
-    die("选择文件对话框没关（路径没被接受？），已 ESC，未发送")
+    -- 只有那扇对话框**确实还在**才发 ESC（收的是对话框，不是主窗）。
+    -- 对话框已经没了还发 ESC = 打到微信主窗 = 弹退出登录确认框。
+    if wait_dlg(true, 800) then
+      M.key("ESC")
+      die("选择文件对话框没关（路径没被接受？），已 ESC，未发送")
+    end
+    die("选择文件对话框已不在（路径可能已吃进去？），不发 ESC，未发送")
   end
   ffi.C.usleep(600000)                          -- 缩略图挂进输入框、Send 变绿
 
