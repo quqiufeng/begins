@@ -3,7 +3,27 @@
 set -u
 exec 9>/run/display-adapt.lock
 flock -n 9 || { printf '%s %s\n' "$(date +%T)" "另一实例在跑，退出" >>/run/display-adapt.log; exit 0; }
-CONN=/sys/class/drm/card0-HDMI-A-1
+# 连接器目录不写死 card0-HDMI-A-1（H616 上模拟 codec 会先占 card0，HDMI 可能
+# 是 card1）：优先第一个 connected 且有模式表的 HDMI-A-*，退任何 connected 的
+drm_conn(){
+  # connected 只作优先级，不作门：盒上实测有画有模式表却报 disconnected。
+  # 模式表非空用 grep -q . 判（sysfs 的 st_size 恒 4096，-s 永远为真）。
+  local d
+  for d in /sys/class/drm/card*-HDMI-A-*; do
+    [ "$(cat "$d/status" 2>/dev/null)" = connected ] || continue
+    grep -q . "$d/modes" 2>/dev/null && { echo "$d"; return 0; }
+  done
+  for d in /sys/class/drm/card*-HDMI-A-*; do
+    grep -q . "$d/modes" 2>/dev/null && { echo "$d"; return 0; }
+  done
+  for d in /sys/class/drm/card*-*; do
+    grep -q . "$d/modes" 2>/dev/null && { echo "$d"; return 0; }
+  done
+  # 一个模式表都没有（真没插屏/EDID 还没起来）也要有落点，nmodes 才能报 0
+  for d in /sys/class/drm/card*-HDMI-A-*; do [ -d "$d" ] && { echo "$d"; return 0; }; done
+  echo /sys/class/drm/card0-HDMI-A-1
+}
+CONN=$(drm_conn)
 LOG=/run/display-adapt.log
 TRIED=/run/display-adapt.tried
 WAIT=${1:-10}
@@ -17,7 +37,7 @@ nmodes(){ local n; n=$(wc -l 2>/dev/null < "$CONN/modes"); echo "${n:-0}"; }
 cur_mode(){
   # 返回 "宽x高@刷新"（刷新率能拿到才带），只比 宽x高 会把 4K30 误判成 4K60
   local l m r
-  l=$(grep -m1 'mode:' /sys/kernel/debug/dri/0/state 2>/dev/null)
+  l=$(grep -m1 'mode:' /sys/kernel/debug/dri/*/state 2>/dev/null | head -1)
   m=$(printf '%s' "$l" | grep -oE '"[0-9]+x[0-9]+"' | tr -d '"' | head -1)
   r=$(printf '%s' "$l" | sed -n 's/.*": *\([0-9][0-9]*\).*/\1/p' | head -1)
   if [ -z "$m" ]; then

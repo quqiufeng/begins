@@ -1003,6 +1003,30 @@ card0_holders() {
 	sed -n 's#^.* /proc/\([0-9][0-9]*\)/fd/[0-9][0-9]* -> /dev/dri/card0$#\1#p' |
 	sort -un
 }
+# 输出连接器的 sysfs 目录（唯一来源，别再写死 card0-HDMI-A-1）。
+# 为什么不写死：x98h 上 H616 的模拟 codec 会先占 card0、HDMI 落到 card1
+# （见本文件前面的 realcard 探测），换盒子/换口名以后写死的路径静默失效 ——
+# SCREEN_W/H 读成 0，后面「切到 1920x1080 走 1:1」整段就跳过，表现为
+# 「分辨率没跟着片源走 / 整屏 GL 卡顿」而日志里不报错。
+# 选法：先第一个 connected 且有模式表的 HDMI-A-*，再退任何 connected 有模式表的。
+drm_conn() {
+	# 1) 先挑 connected 的 HDMI-A-*；2) 再退「只要有非空模式表」。
+	# 为什么不能把 connected 当门：123 这台 HDMI-A-1 有画有模式表，
+	# status 仍报 disconnected（DDC/HPD 假死），照 connected 过滤会得到
+	# 空路径 → SCREEN_W/H=0 →「切到 1920x1080 走 1:1」整段静默跳过。
+	# 模式表非空用 grep -q . 判：sysfs 的 st_size 恒为 4096，-s 永远为真。
+	for _dc in /sys/class/drm/card*-HDMI-A-*; do
+		[ "$(cat "$_dc/status" 2>/dev/null)" = connected ] || continue
+		grep -q . "$_dc/modes" 2>/dev/null && { printf '%s' "$_dc"; return 0; }
+	done
+	for _dc in /sys/class/drm/card*-HDMI-A-*; do
+		grep -q . "$_dc/modes" 2>/dev/null && { printf '%s' "$_dc"; return 0; }
+	done
+	for _dc in /sys/class/drm/card*-*; do
+		grep -q . "$_dc/modes" 2>/dev/null && { printf '%s' "$_dc"; return 0; }
+	done
+	return 1
+}
 # 扫 /proc/*/fd 找**真的握着 /dev/dri/card0** 的进程，认识的（桌面/播放器/
 # 浏览器 KMS 壳）收掉，不认识的只报一声不动。kill_players 只看 comm，管不到
 # 「main.lua 挂了但还握着 master」「weston/cage 残留」这类 —— 那个状态就是
@@ -1589,7 +1613,11 @@ do_play() {
 				# preferred 上屏会让 Mesa 去给 4K 目标分 scanout 资源（33MB
 				# 连续 CMA，实测 ENOMEM → eglSwapBuffers BAD_ALLOC，第 2 帧
 				# 就断）。gl 路径只按屏尺寸分 back buffer，跑得通。
-				VOUT_MODE=gl; export VOUT_MODE
+				# 4K 不跟随切模式（下面「输出模式跟着片源走」整段跳过）。
+				# 以前拿 VOUT_MODE=gl 兼职表达这个意思 —— 可 VOUT_MODE 是
+				# vout_mode.c 的模式协商入参，'gl' 在里面是非法语法，播放器
+				# 每次都要走一遍「语法不认识 → 降级」的弯路。拆出独立开关。
+				VOUT_NOFOLLOW=1; export VOUT_NOFOLLOW
 			fi
 			# 1080p 这档**不强制** gl：留给下面「输出模式跟着片源走」把屏
 			# 切到 1920x1080、plane 走 1:1。实测（123 H618，1080p@29.97，
@@ -1622,12 +1650,13 @@ do_play() {
 	# VOUT_FOLLOW=0 可显式关（比如屏切模式会黑屏太久的场合），但那只
 	# 在 GL 自己整屏放大（g.up=0）时才安全，绝不能落到 DPU 缩放上。
 	# 4K 源（面积 ≥ 屏）无论开关都不触发这一段。
-	SCREEN_GEO=$(awk 'NR==1{print $1; exit}' /sys/class/drm/card0-HDMI-A-1/modes 2>/dev/null)
+	_CONN=$(drm_conn)
+	SCREEN_GEO=$(awk 'NR==1{print $1; exit}' ${_CONN:-/dev/null}/modes 2>/dev/null)
 	SCREEN_W=${SCREEN_GEO%%x*}
 	SCREEN_H=${SCREEN_GEO#*x}
 	case "$SCREEN_W" in ''|*[!0-9]*) SCREEN_W=0 ;; esac
 	case "$SCREEN_H" in ''|*[!0-9]*) SCREEN_H=0 ;; esac
-	if [ "${VOUT_FOLLOW:-1}" != 0 ]; then
+	if [ "${VOUT_FOLLOW:-1}" != 0 ] && [ "${VOUT_NOFOLLOW:-0}" != 1 ]; then
 		case "${VOUT_MODE:-}" in
 		preferred|auto|"")
 			# 宽高探测不到（VW/VH 空）时不能就此跳过：跳过 = 屏保持原生
@@ -1683,7 +1712,7 @@ do_play() {
 				# 于是永远退回整屏渲染 = 卡顿）。sysfs 的 modes 列表就是
 				# 屏当前 EDID 认得的模式，够判存在性。
 				_1to1=""
-				if grep -qx "$_fwm" /sys/class/drm/card0-HDMI-A-1/modes 2>/dev/null; then
+				if [ -n "${_CONN:-}" ] && grep -qx "$_fwm" "$_CONN/modes" 2>/dev/null; then
 					_1to1=$_fwm
 				else
 					_1to1=$("$BIN" -M "$_fwm" 2>/dev/null | tail -1)
