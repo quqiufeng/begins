@@ -2900,7 +2900,9 @@ function M.send_file(name, path)
   -- 再 Ctrl+A 清空再粘 —— 实测 SetFocus 有效（action[0]=SetFocus 返回 true），
   -- 但粘进去是**追加**的，不清会叠出 "/tmp/cur2.pnnng/tmp/cur2.png"。
   local function dlg_name_entry()
-    local list = a11y_all({ role = "text" })
+    -- ttl 4s：对话框开着的时候小部件不变，而 focus/回读每轮都问它 ——
+    -- 用 1s 默认值每轮都要重扫整棵树（2.2s/轮，17:17 实测三轮 = 60s 才发出去）。
+    local list = a11y_all({ role = "text", ttl_ms = 4000 })
     if not list then return nil end
     for _, rr in ipairs(list) do
       local nm = (rr.name or ""):lower()
