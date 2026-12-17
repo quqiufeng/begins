@@ -81,12 +81,16 @@ default_border none
 hide_edge_borders both
 xwayland disable
 # 不建 bar —— bar 会吃掉顶部 33px，工作区变 y=33 h=1407
-for_window [app_id="wechat"] floating disable, border none, move left
+for_window [app_id="wechat" title="^(微信|Weixin)$"] floating disable, border none, move left
 for_window [app_id="lite"]   border none,              move right
 ```
 
 关键三条：
 
+0. **`title="^(微信|Weixin)$"`（不能只写 `^微信$`）**：主界面标题随 locale 变——123 是
+   `LANG=en_US.UTF-8`，标题报 `Weixin`；中文 locale 下才是 `微信`。只匹配中文名时规则不生效，
+   微信落回 `floating enable`（上一条 `app_id=wechat`）里**浮成 2560x1440 盖住右栏**，
+   观感是「lite 侧栏不见了、微信满屏」（2026-12-17 实测复现并修）。
 1. **`floating disable`（微信）**：微信登录页是 dialog 类窗口，sway 默认把 dialog 弹成 floating
    （实测就是 280x380 悬在 1130,530）。不显式按平铺接管，左栏根本不存在。
 2. **`default_orientation horizontal` + `workspace 1`**：工作区在任何窗口 map 之前就是横向两格，

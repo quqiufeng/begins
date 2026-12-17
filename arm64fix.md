@@ -75,6 +75,7 @@ apt-get install -y \
   build-essential cmake pkg-config gdb git curl strace vim fzf universal-ctags file zstd \
   fonts-wqy-zenhei fonts-wqy-microhei fonts-dejavu-core fonts-hack fonts-jetbrains-mono \
   sway cage seatd grim wtype wl-clipboard wayland-utils xdg-desktop-portal xdg-desktop-portal-wlr \
+  foot \
   zenity dbus-x11 dconf-cli ibus ibus-libpinyin ibus-gtk3 \
   ffmpeg v4l-utils pulseaudio-utils alsa-utils adb bluez \
   python3-pip python3-dbus-next python3-libgpiod python3-cffi-backend \
