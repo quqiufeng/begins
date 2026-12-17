@@ -478,7 +478,7 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 				-- 这些在盒子上全走 mihomo 代理。**实测收益≈0**：同口径「点图标→
 				-- 首页 target 可读」4196ms（关前）/ 4047ms（关后），噪声内；慢的是
 				-- A55 上 chromium 自身初始化那 3.4s，不是网络。留着只为少几个后台请求，
-				-- 别指望它提速。--proxy-server 原样保留；也不加
+				-- 别指望它提速。是否加 --proxy-server 见下面（走 TUN 时就不加）；也别加
 				-- --disable-component-update：Widevine 等 DRM 组件靠它装，Youtube 要用。
 				.. "--disable-background-networking --disable-sync "
 				.. "--disable-breakpad --disable-domain-reliability "
