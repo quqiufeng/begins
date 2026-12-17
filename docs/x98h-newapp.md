@@ -586,6 +586,13 @@ local MENU = { ["连接代理"]=1, ["节点列表"]=2, ["测速"]=3, ["IPv6 代�
 
 1. 必须先「刷新订阅」，否则「连接代理」报 `❌ 没有缓存的节点`；
 2. 「连接代理」→ TUN 询问答「是」→ 规则模式；
+   但 **123 的 7.2.12-x98 选「是」起不来**：`CONFIG_TUN=m` 而盒上 `/lib/modules` 整个不存在，
+   `modprobe tun` 找不到模块 → 没有 `/dev/net/tun`。`atlas.service` 里钉了
+   `Environment=ATLAS_TUN=no`，答「否」走系统代理口 `127.0.0.1:2080`（chromium 的
+   `--proxy-server` 本来就是这个口，见 `/opt/desktop/config.lua` 的 `M.proxy`）。
+   另：`atlas-cli proxy-port` 恒 rc=1、不写 `.proxy-port`，端口看 `atlas-state` 或 `ss -lntp`。
+   盒上还有个**旧的 `mihomo.service`**（`/opt/mihomo/mihomo-arm64`，7890/9090，enabled）——
+   12-17 已 `disable --now`，别再让它和 atlas 的 mihomo 抢口；
 3. **别选「自动选择（测速选最快）」**：实测全超时后回退到垃圾节点「官网：cooc.wiki」。
    默认点名 `ATLAS_NODE=香港 A｜家宽`，在列表里搜关键词。
 

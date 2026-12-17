@@ -1,14 +1,20 @@
 [Unit]
-Description=digilink 梯子（先用 .env 帐号密码登录，再自动选站点 + TUN 透明代理）
+Description=digilink 梯子（先用 .env 帐号密码登录，再自动选站点 + 系统代理）
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+# TUN 模式（12-17 实测）：123 自编内核 7.2.12-x98 是 CONFIG_TUN=m，但盒上
+# /lib/modules 整个目录不存在，modprobe tun 找不到模块 → 没有 /dev/net/tun，
+# 选「是」时引擎起不来。改成不透明 TUN、走系统代理口 2080（chromium 的
+# --proxy-server 就是 127.0.0.1:2080，见 /opt/desktop/config.lua M.proxy）。
+# 以后盒上真装了 tun.ko 再去掉这行。
+Environment=ATLAS_TUN=no
 # 两步，顺序不能换：
 #   ① login.lua --login-only --force-login  读 /root/.env 的 ATLAS_USER/ATLAS_PASS 真登录一次
-#   ② connect.lua（**不带** --no-refresh）    刷新订阅 + TUN + 选站点 + 校验引擎
+#   ② connect.lua（**不带** --no-refresh）    刷新订阅 + 选站点 + 校验引擎
 # 少了 ①，atlas-cli 会拿 /root/.atlas-cli 里的磁盘缓存会话当「已登录」——
 # 12-13 就是这样：.env 两个键已经清空，服务却照样连上外网。
 # --force-login 是 12-13 追加的：光加 ① 还不够，缓存会话还在时 atlas-cli 直接
