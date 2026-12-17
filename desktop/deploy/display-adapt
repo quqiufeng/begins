@@ -93,7 +93,27 @@ pick_pool(){
   return 1
 }
 
-# 0) 先摘掉固件 EDID 覆盖，看 DDC 能不能读到真实 EDID（能读就不用池，屏自己说了算）
+# 放片期间一个字都不许动：下面每一步都有可能 reprobe（connector off→on = 黑屏再恢复）。
+# 这个判断必须排在最前面 —— 原来放在第 2 步（选模式）之前，结果每 120 s 的 timer
+# 照样先把 connector 关掉再打开，播放中每 2 分钟黑一次（2026-12-17 用户报障）。
+if pgrep -x v4l2hevc-aarch6 >/dev/null 2>&1 || pgrep -x v4l2hevc >/dev/null 2>&1 \
+   || pgrep -x mpv >/dev/null 2>&1 || pgrep -x hevcplay >/dev/null 2>&1; then
+  log "播放器在跑，跳过本次显示适配（不抢 DRM master、不 reprobe）"
+  exit 0
+fi
+
+# 0a) 稳态短路：EDID 已经可用（真实或池里的固件）、首选模式与当前模式一致 → 不 reprobe。
+# 以前是每轮都 off→on 去「测 DDC」，等于开机后每 2 分钟黑一次屏；DDC 坏是常态，
+# 只有模式表空 / 模式对不上才值得动 connector。
+if real_edid; then
+  _pref=$(pref)
+  if [ -n "$_pref" ] && same_mode "$(cur_mode)" "$_pref"; then
+    log "稳态：EDID $(edid_bytes) 字节 / 首选 $_pref，当前 $(cur_mode) 已一致 → 不动显示"
+    exit 0
+  fi
+fi
+
+# 0b) 先摘掉固件 EDID 覆盖，看 DDC 能不能读到真实 EDID（能读就不用池，屏自己说了算）
 cur_fw=$(fw_get)
 if [ -n "$cur_fw" ] && [ "$cur_fw" != "0" ]; then
   if fw_clear; then
