@@ -380,6 +380,7 @@ deploy() {
 		ensure_home_splash
 		ensure_local_dirs
 		ensure_vim
+		ensure_ocr
 	fi
 	[ "$MODE" = deploy ] && [ "$BOOT" = 0 ] && ensure_units
 }
@@ -998,6 +999,82 @@ ensure_units() {
 		echo 单元已加载:$(echo $units | tr ' ' ',')"
 }
 
+# OCR —— 默认就部署 PP-OCRv5：
+#   /opt/desktop/models/  v5 三件（必须齐）+ v4 三件（回落，wx-ocr.lua 的 SETS 表
+#                         里 v5 缺件才轮到它）
+#   /opt/desktop/lib/libocr_simple.so  盒上 gcc 现场编（20s）
+# 模型 21M 不进 git，源默认在开发机 ${OCR_MODELS:-/data/models/ocr}（六件都在），
+# 像 reader 字体那样推；库的源码是 lite 仓的 helper/ocrsrc（不在这仓库里）。
+# 库不能链 Debian 包的 libonnxruntime.so.1.21 —— 在 A55 上 dlopen 就 SIGILL（rc=132），
+# 得链盒上 sherpa 那份 1.28.2（GetApi(21) 向后兼容 1.21 的头）。见 docs §13/§13.1。
+OCR_MODELS=${OCR_MODELS:-/data/models/ocr}
+OCR_SRC=${OCR_SRC:-$HOME/Desktop/lite/helper/ocrsrc}
+OCR_V5="PP-OCRv5_mobile_det.onnx PP-OCRv5_mobile_rec.onnx ppocr_keys_ocrv5.txt"
+OCR_V4="ch_PP-OCRv4_det_infer.onnx ch_PP-OCRv4_rec_infer.onnx ppocr_keys_v1.txt"
+ensure_ocr() {
+	# ---- 模型 ----
+	for _f in $OCR_V5; do
+		if [ ! -f "$OCR_MODELS/$_f" ]; then
+			echo "  缺失  OCR v5 模型 $_f（源目录 $OCR_MODELS 里没有）"
+			FAILED=$((FAILED + 1))
+			continue
+		fi
+		push_one "$OCR_MODELS/$_f" "/opt/desktop/models/$_f" 644 "/opt/desktop/models/$_f" || true
+	done
+	# v4 只当回落：盒上已经有就不动它（123 上的 v4 是另一份导出，跟本机 /data
+	# 里那两份 md5/大小都不同，但跑得通；拿没验过的换掉它没意义）。缺了才补。
+	for _f in $OCR_V4; do
+		_dst=/opt/desktop/models/$_f
+		if ssh -n "$HOST" "[ -s $_dst ]"; then
+			echo "  保留  $_dst（v4 回落件，盒上已有）"
+			continue
+		fi
+		if [ ! -f "$OCR_MODELS/$_f" ]; then
+			echo "  跳过  OCR v4 回落 $_f（盒上没有、$OCR_MODELS 里也没有；v5 齐了就不影响）"
+			continue
+		fi
+		push_one "$OCR_MODELS/$_f" "$_dst" 644 "$_dst" || true
+	done
+	# ---- 库：源 md5 没变且盒上那份在，就不重编 ----
+	for _s in ocr_simple.c stb_image.h rec.inc segment.inc; do
+		if [ ! -f "$OCR_SRC/$_s" ]; then
+			echo "  跳过 libocr_simple.so（本地没有 $OCR_SRC/$_s，OCR_SRC 可覆盖）"
+			return 0
+		fi
+	done
+	_smd5=$(md5sum "$OCR_SRC/ocr_simple.c" | cut -d' ' -f1)
+	_r=$(ssh -n "$HOST" 'printf "%s %s" "$(cat /opt/desktop/lib/.ocr-src.md5 2>/dev/null)" "$([ -f /opt/desktop/lib/libocr_simple.so ] && echo y)"')
+	if [ "$_r" = "$_smd5 y" ]; then
+		echo "  一致  /opt/desktop/lib/libocr_simple.so"
+		return 0
+	fi
+	if [ "$MODE" = check ]; then
+		echo "  待编译 libocr_simple.so（盒上 gcc 现场编，源 $OCR_SRC）"
+		return 0
+	fi
+	# 四个源文件一起送（少 stb_image.h 会 "No such file"）；tar 走管道，别加 -n
+	ssh -n "$HOST" 'rm -rf /tmp/ocr-build && mkdir -p /tmp/ocr-build'
+	if ! tar cf - -C "$OCR_SRC" ocr_simple.c stb_image.h rec.inc segment.inc |
+		ssh "$HOST" 'tar xf - -C /tmp/ocr-build'; then
+		echo "  失败 libocr_simple.so（源文件送不到盒上）"
+		FAILED=$((FAILED + 1)); return 1
+	fi
+	if ! ssh -n "$HOST" 'set -e
+cd /tmp/ocr-build
+gcc -O2 -fPIC -shared -o libocr_simple.so ocr_simple.c \
+	-I/usr/include/onnxruntime \
+	-L/opt/dist/lite-linux-arm64/lib/sherpa -l:libonnxruntime.so \
+	-lm -Wl,-rpath,/opt/dist/lite-linux-arm64/lib/sherpa
+install -m755 libocr_simple.so /opt/desktop/lib/libocr_simple.so
+rm -rf /tmp/ocr-build'; then
+		echo "  失败 libocr_simple.so（盒上 gcc 编不出来：缺 gcc 或 /usr/include/onnxruntime）"
+		FAILED=$((FAILED + 1)); return 1
+	fi
+	printf '%s\n' "$_smd5" | ssh "$HOST" 'cat > /opt/desktop/lib/.ocr-src.md5'
+	echo "  编译  /opt/desktop/lib/libocr_simple.so（盒上 gcc，源 ocr_simple.c $_smd5）"
+	CHANGED=$((CHANGED + 1))
+}
+
 verify() {
 	echo "== 校验 $HOST =="
 	bad=0
@@ -1087,6 +1164,24 @@ verify() {
 	if [ -n "$lnk" ]; then
 		echo "  警告 play.sh 存在手工符号链接，应删掉并靠清单发布："
 		echo "$lnk" | sed 's/^/        /'
+		bad=$((bad + 1))
+	fi
+	# 4c) OCR：默认走 PP-OCRv5（三件模型在 /opt/desktop/models + 盒上现编的
+	#     libocr_simple.so）。缺模型 = 识别直接不可用，算异常；v4 回落件缺了只提示。
+	_ocr_missing=
+	for _f in $OCR_V5; do
+		ssh -n "$HOST" "[ -s /opt/desktop/models/$_f ]" || _ocr_missing="$_ocr_missing $_f"
+	done
+	if [ -n "$_ocr_missing" ]; then
+		echo "  失败 OCR  v5 模型缺:${_ocr_missing}（/opt/desktop/models）"
+		bad=$((bad + 1))
+	else
+		echo "  OCR        v5 模型齐（/opt/desktop/models）"
+	fi
+	if ssh -n "$HOST" '[ -f /opt/desktop/lib/libocr_simple.so ]'; then
+		echo "  OCR 库     /opt/desktop/lib/libocr_simple.so（$(ssh -n "$HOST" 'md5sum /opt/desktop/lib/libocr_simple.so' | cut -d' ' -f1)）"
+	else
+		echo "  失败 OCR 库  /opt/desktop/lib/libocr_simple.so 缺失（wx-ocr.lua 起不来）"
 		bad=$((bad + 1))
 	fi
 	# 5) lite 上岗自举三件套：截图入口、抓主平面后端、工作区说明书。

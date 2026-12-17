@@ -850,3 +850,12 @@ wx-detect 一直报「未启用」）、没有 `/opt/desktop/models`、库只在
 - 实测：`[ocr] dict 18383 chars → 18385 classes`，`model_set()=PP-OCRv5_mobile_det.onnx`，
   整屏 `/tmp/m1.png` 672 字约 10s，`wx-ocr.lua /tmp/m1.png 三上悠亚` 直接命中
   `1502 464 113 44`。
+- **现在不用手敲了**：`tools/deploy-opt.sh` 的 `ensure_ocr()`（`BOOT=0` 的 `ensure_*`
+  链里，`--check` 只报「待编译」）默认就铺 **v5**：
+  - v5 三件模型从 `${OCR_MODELS:-/data/models/ocr}` 推（**缺一件就算失败**，21M 不进 git）；
+  - v4 三件只当回落，**盒上已有就 `保留`**（123 的 v4 是另一份导出，md5/大小跟本机
+    `/data/models` 那两份都不同但跑得通，别拿没验过的换掉它），盒上没有才补；
+  - `libocr_simple.so` 由盒上 gcc 现场编，源取自 `${OCR_SRC:-$HOME/Desktop/lite/helper/ocrsrc}`
+    四个文件，编完把 `ocr_simple.c` 的 md5 写进 `/opt/desktop/lib/.ocr-src.md5`，下次源没改
+    就不重编（重复跑 0 变更）；
+  - `verify()` 里加两条：v5 模型齐不齐、`libocr_simple.so` 在不在（缺任一条算异常）。
