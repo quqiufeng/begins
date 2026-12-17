@@ -109,7 +109,7 @@ desktop/deploy/wx-bridge.service                /etc/systemd/system/wx-bridge.se
 desktop/deploy/wx-bridge.path                   /etc/systemd/system/wx-bridge.path                 644
 desktop/deploy/display-adapt.service            /etc/systemd/system/display-adapt.service          644
 # 单元 + 它真正的可执行文件要一起推，否则 ExecStart 找不到 → 203/EXEC → failed。
-# （display-adapt 还依赖 /usr/local/bin/drm-setmode，那个仓库里没有，见 ensure_units 的跳过逻辑）
+# （display-adapt 还依赖 /usr/local/bin/drm-setmode，由 ensure_drmsetmode 从 hevcdec/drmsetmode.c 编出来推）
 desktop/deploy/display-adapt                    /usr/local/bin/display-adapt                       755
 desktop/deploy/display-adapt.timer              /etc/systemd/system/display-adapt.timer            644
 # 遥控派发底座：desktop/automation 全靠它拿键。单元以前只在盒上手写过一份
@@ -366,6 +366,7 @@ deploy() {
 		ensure_reader
 		ensure_reader_assets
 		ensure_libpctl
+		ensure_drmsetmode
 		ensure_kmsflip
 		ensure_fbwall
 		ensure_home_splash
@@ -696,6 +697,48 @@ ensure_libpctl() {
 	push_one "$_bin" /opt/desktop/bin/libpctl.so 755
 }
 
+# drm-setmode + EDID 分辨率池 —— display-adapt 的两块料：
+#   /usr/local/bin/drm-setmode         改分辨率（legacy SetCrtc + dumb fb）
+#   /lib/firmware/edid/pool/*.bin      主流 PC 显示器/电视分辨率 EDID 池
+# 以前这两样只在某台盒子上手工 scp，换盒子 display-adapt 就直接被跳过。
+ensure_drmsetmode() {
+	_src=$ROOT/hevcdec/drmsetmode.c
+	_bin=$ROOT/hevcdec/drm-setmode-aarch64
+	[ -f "$_src" ] || return 0
+	if [ ! -x "$_bin" ] || [ "$_src" -nt "$_bin" ]; then
+		if ! command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+			echo "  跳过 drm-setmode（本机没有 aarch64-linux-gnu-gcc）"
+			return 0
+		fi
+		if ! (cd "$ROOT/hevcdec" && make drmmode CROSS=1 >/tmp/deploy-drmsetmode.log 2>&1); then
+			echo "  失败 drm-setmode 编译（见 /tmp/deploy-drmsetmode.log）"
+			FAILED=$((FAILED + 1))
+			return 1
+		fi
+		echo "  编译 hevcdec/drm-setmode-aarch64（$(wc -c < "$_bin") B）"
+	fi
+	push_one "$_bin" /usr/local/bin/drm-setmode 755
+	# EDID 池：按文件名 WxH@R.bin，display-adapt 按 /etc/display-mode.conf 挑
+	if [ -d "$ROOT/edid-pool/pool" ]; then
+		_need=$(ssh -n "$HOST" 'mkdir -p /lib/firmware/edid/pool && ls /lib/firmware/edid/pool 2>/dev/null | wc -l')
+		_lcnt=$(find "$ROOT/edid-pool/pool" -maxdepth 1 -name '*.bin' | wc -l)
+		if [ "$_need" != "$_lcnt" ] || [ "$MODE" = check ]; then
+			if [ "$MODE" = deploy ]; then
+				tar cf - -C "$ROOT/edid-pool/pool" . |
+					ssh -n "$HOST" 'tar xf - -C /lib/firmware/edid/pool && chmod 644 /lib/firmware/edid/pool/*.bin' &&
+					{ echo "  更新  /lib/firmware/edid/pool（$_lcnt 个分辨率 EDID）"; CHANGED=$((CHANGED + 1)); } ||
+					{ echo "  失败  /lib/firmware/edid/pool"; FAILED=$((FAILED + 1)); }
+			else
+				echo "  待推  /lib/firmware/edid/pool（$_need -> $_lcnt 个）"
+			fi
+		else
+			echo "  一致  /lib/firmware/edid/pool（$_lcnt 个）"
+		fi
+	fi
+	# 默认配置只在缺失时落：已有 /etc/display-mode.conf 的盒子（如 123=2560x1440@60）不动
+	ssh -n "$HOST" "[ -e /etc/display-mode.conf ] || echo 1920x1080@60 > /etc/display-mode.conf"
+}
+
 # kmsflip.so —— LD_PRELOAD 的 KMS 翻页补丁（direct-env.sh 在 KMSFLIP=1 时挂上）。
 # 以前只活在某次 dist 包里，换了盒子就等于没有补丁。源在 desktop/tools/kmsflip.c。
 ensure_kmsflip() {
@@ -910,9 +953,9 @@ ensure_units() {
 		echo "  跳过 lite-serve（盒上缺 /root/.local/share/lite/tools/serve_up.sh 或 tools/lite）"
 		[ -n "$units" ] || { ssh -n "$HOST" "systemctl daemon-reload"; return 0; }
 	fi
-	# display-adapt 除了自己的脚本，还要 /usr/local/bin/drm-setmode（改分辨率用，仓库里
-	# 一直没有这份源码）。缺它硬 enable 就是每 120s 产一条 failed —— 直接从名单摘掉，
-	# 脚本和 timer 照样落盘，等哪个盒子真有 drm-setmode 时再启用。
+	# display-adapt 除了自己的脚本，还要 /usr/local/bin/drm-setmode（改分辨率用，
+	# ensure_drmsetmode 从 hevcdec/drmsetmode.c 交叉编）。缺它硬 enable 就是每 120s
+	# 产一条 failed —— 直接从名单摘掉，脚本和 timer 照样落盘。
 	if ! ssh -n "$HOST" "[ -x /usr/local/bin/drm-setmode ]"; then
 		units=$(echo " $units " | sed 's/ display-adapt / /' | sed 's/^ *//;s/ *$//')
 		echo "  跳过 display-adapt（盒上没有 /usr/local/bin/drm-setmode）"

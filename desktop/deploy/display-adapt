@@ -28,9 +28,13 @@ LOG=/run/display-adapt.log
 TRIED=/run/display-adapt.tried
 WAIT=${1:-10}
 SM=/usr/local/bin/drm-setmode
-# 兜底固件 EDID（只有 DDC 完全读不到时才用）
-FALLBACK_FW=${FALLBACK_FW:-edid/active.bin}
-FW_BIN=/lib/firmware/$FALLBACK_FW
+# 兜底 EDID 池（只有 DDC 完全读不到时才用）：/lib/firmware/edid/pool/<宽x高@刷新>.bin
+# 目标分辨率配置 /etc/display-mode.conf（一行，如 "2560x1440@60"；缺省 1920x1080@60，
+# 1080p@60 是 PC 显示器和电视机都认的公共底线）
+POOL_DIR=/lib/firmware/edid/pool
+MODE_CONF=/etc/display-mode.conf
+FALLBACK_MODE=${FALLBACK_MODE:-1920x1080@60}
+CONN_NAME=$(basename "$CONN" | sed 's/^card[0-9]*-//')
 
 log(){ printf '%s %s\n' "$(date +%T)" "$*" >>"$LOG"; }
 nmodes(){ local n; n=$(wc -l 2>/dev/null < "$CONN/modes"); echo "${n:-0}"; }
@@ -65,41 +69,54 @@ pref(){
   [ -z "$p" ] && p=$(head -1 "$CONN/modes" 2>/dev/null | tr -d ' \r')
   echo "$p"
 }
-reprobe(){ echo detect > "$CONN/status" 2>/dev/null; sleep 2; }
-# 等模式表出现（DDC 有热身延迟）
-wait_modes(){
-  local dl=$(( $(date +%s) + ${1:-10} ))
-  while [ "$(nmodes)" -eq 0 ] && [ "$(date +%s)" -lt "$dl" ]; do reprobe; done
-  nmodes
+# 强制重读 EDID：只写 "on" 时连接器本来是 on，内核不会重新 probe，模式表还是旧的；
+# 要 off→on 走一遍断开/重连才会重新 request_firmware（实测：写 on 无效，off+on 生效）
+reprobe(){ echo off > "$CONN/status" 2>/dev/null; sleep 1; echo on > "$CONN/status" 2>/dev/null; sleep 2; }
+# DDC 读得到真实 EDID 时 sysfs edid 有 128/256 字节；读不到时是 0 字节。
+# 注意此时 modes 仍然非空（1024x768/800x600/640x480 是内核内置兜底表，不是屏的能力），
+# 所以判据必须看 edid 字节数，不能看 nmodes -gt 0。
+edid_bytes(){ wc -c < "$CONN/edid" 2>/dev/null || echo 0; }
+real_edid(){ [ "$(edid_bytes)" -ge 128 ] && [ "$(nmodes)" -gt 0 ]; }
+
+# 挑兜底 EDID：/etc/display-mode.conf 指定 > 默认 1080p@60；文件不存在时按 config 找
+pick_pool(){
+  local m="" f
+  if [ -r "$MODE_CONF" ]; then
+    m=$(sed -e 's/#.*//' -e 's/[[:space:]]//g' "$MODE_CONF" | grep -m1 .)
+  fi
+  [ -z "$m" ] && m="$FALLBACK_MODE"
+  f="$POOL_DIR/$m.bin"
+  if [ -s "$f" ]; then echo "edid/pool/$m.bin"; return 0; fi
+  log "池里没有 $m（$f），回退默认 $FALLBACK_MODE"
+  f="$POOL_DIR/$FALLBACK_MODE.bin"
+  if [ -s "$f" ]; then echo "edid/pool/$FALLBACK_MODE.bin"; return 0; fi
+  return 1
 }
 
-# 0) 摘掉固件 EDID 覆盖，改用显示器真实 EDID；真读不到再挂回兜底
+# 0) 先摘掉固件 EDID 覆盖，看 DDC 能不能读到真实 EDID（能读就不用池，屏自己说了算）
 cur_fw=$(fw_get)
 if [ -n "$cur_fw" ] && [ "$cur_fw" != "0" ]; then
   if fw_clear; then
-    log "摘掉 EDID 固件覆盖（原 $cur_fw）→ 试真实 EDID"
+    log "摘掉 EDID 固件覆盖（原 $cur_fw）→ 测真实 EDID"
     reprobe
-    if [ "$(nmodes)" -gt 0 ]; then
-      log "真实 EDID 可用：$(nmodes) 项模式，首选 $(pref)"
-    else
-      log "摘掉覆盖后仍无模式 → 挂回兜底 $FALLBACK_FW"
-      if [ -s "$FW_BIN" ] && fw_set "$FALLBACK_FW"; then
-        reprobe
-        log "已挂回 $FALLBACK_FW（$(nmodes) 项模式，首选 $(pref)）"
-      fi
-    fi
   else
     log "清 EDID 覆盖失败（写 edid_firmware 被拒）"
   fi
 else
-  log "EDID 用真实显示器数据（无固件覆盖）"
+  reprobe
 fi
 
-# 1) 还是没有模式表 = EDID 彻底读不到，挂兜底固件
-if [ "$(wait_modes "$WAIT")" -eq 0 ]; then
-  if [ -s "$FW_BIN" ] && fw_set "$FALLBACK_FW"; then
-    log "无 EDID（DDC 失败）→ 挂兜底 $FALLBACK_FW"
+# 1) DDC 读不到 = 用池里的分辨率文件兜底（这台盒子 HDMI DDC 两条 i2c 都挂）
+if real_edid; then
+  log "真实 EDID 可用（$(edid_bytes) 字节）：$(nmodes) 项模式，首选 $(pref)"
+else
+  log "DDC 无 EDID（edid=$(edid_bytes) 字节，只有内核兜底表）→ 按 $MODE_CONF 挂 EDID 池"
+  if pool_fw=$(pick_pool); then
+    fw_set "$CONN_NAME:$pool_fw"
     reprobe
+    log "挂 $CONN_NAME:$pool_fw → $(edid_bytes) 字节 / $(nmodes) 项模式，首选 $(pref)"
+  else
+    log "EDID 池为空（$POOL_DIR），无法兜底"
   fi
 fi
 if [ "$(nmodes)" -eq 0 ]; then
@@ -135,12 +152,15 @@ if [ -f "$TRIED" ] && [ "$(cat "$TRIED")" = "$PREF" ]; then
 fi
 echo "$PREF" > "$TRIED"
 log "首选 $PREF，当前 $CUR 不一致 → 停桌面 + 直接 modeset + 起桌面"
+# 停桌面期间挡住 resident-heal（每 10s 会把 desktop 拉起来抢 master，和这里打架）
+touch /run/desktop-hold
 systemctl stop desktop 2>/dev/null
 sleep 1
 "$SM" "$PREF" >>"$LOG" 2>&1 || log "drm-setmode $PREF 失败"
 sleep 1
 systemctl --no-block start desktop 2>/dev/null
 sleep 5
+rm -f /run/desktop-hold
 AFTER=$(cur_mode)
 log "修正后当前 $AFTER"
 if same_mode "$AFTER" "$PREF"; then

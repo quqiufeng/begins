@@ -43,7 +43,7 @@ PLAY_SRC := v4l2hevc.c h264fix.c spscolor.c render.c render_drm.c render_gl.c vo
 BIN_SRC  := $(PLAY_SRC) player_cli.c
 PLAY_HDR := h264fix.h render.h vout.h vout_mode.h hdrcolor.inc csig.h spscolor.h aout.h pctl.h rcmap.h osd.h sub.h
 
-.PHONY: all clean lib modetest probe pctlffi drm gl vout voutprobe glselftest aout aoutprobe hdrselftest mpvctl rcd
+.PHONY: all clean lib modetest probe pctlffi drmmode drm gl vout voutprobe glselftest aout aoutprobe hdrselftest mpvctl rcd
 
 all: $(BIN)
 
@@ -133,6 +133,15 @@ RC_BIN     := rcinputd$(if $(filter 1,$(CROSS)),-aarch64,)
 mpvctl: $(MPVCTL_BIN)
 $(MPVCTL_BIN): mpvctl.c
 	$(CC) -O2 -Wall -static -o $@ $<
+
+# drm-setmode：独立小工具（legacy drmModeSetCrtc + dumb fb），
+# display-adapt 用它把当前 CRTC 切到 EDID 首选模式；--list 打印连接器模式表
+DRMSET_BIN := drm-setmode$(if $(filter 1,$(CROSS)),-aarch64,)
+
+drmmode: $(DRMSET_BIN)
+$(DRMSET_BIN): drmsetmode.c
+	$(CC) -O2 -Wall -o $@ $< -idirafter /usr/include/libdrm -L$(CROSSLIB) \
+	  -l:libdrm.so.2 -Wl,-rpath-link,$(CROSSLIB)
 
 # 遥控器守护：evdev → /tmp/play.sh key <动作>
 rcd: $(RC_BIN)
