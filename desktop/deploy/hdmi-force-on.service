@@ -1,0 +1,22 @@
+# 开机极早期把 HDMI 连接器 force=ON（DRM_FORCE_ON），让 DRM fbdev 能拿到
+# drm.edid_firmware 的 EDID → /dev/fb0 一开始就是 2560x1440。
+#
+# 为什么不用 udev 规则：连接器 1.3s 就注册了（那时还没有 systemd-udevd），
+# 而 systemd-udev-trigger 的冷插重放实测并没把 add 事件喂到这条规则上
+# （脚本一次没跑），所以改成 sysinit 阶段的 oneshot，直接写 sysfs。
+# 脚本自己带 `[ -e /sys/class/graphics/fb0 ] && exit 0` 守卫：
+# fb0 已经在就什么都不做，绝不和 display-adapt 的 off→on 重探抢 force。
+[Unit]
+Description=Force HDMI connector on early (EDID firmware for DRM fbdev)
+DefaultDependencies=no
+After=systemd-remount-fs.service
+Before=sysinit.target basic.target
+ConditionPathExists=!/sys/class/graphics/fb0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/desktop/deploy/hdmi-force-on.sh
+
+[Install]
+WantedBy=sysinit.target

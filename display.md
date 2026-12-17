@@ -56,6 +56,43 @@ DDC 两条 i2c 都读不到真实 EDID（123/X98H 实测：`/dev/i2c-0` errno 6�
 - 切模式时若 `SetCrtc` 报 `Permission denied`：是别的进程握着 `/dev/dri/card0`
   （mpv / 播放器 / 桌面），先停掉它。
 
+## 第三个坑：fb0 停在 1024x768 → 壁纸糊/变形（已根治）
+
+现象：CRTC 明明 2560x1440，屏幕上的壁纸（桌面空档、`fbwall` 铺的那张）却糊、
+还被非等比拉伸。`fbset` 看 `/dev/fb0` 是 `1024x768`（虚拟高 2304），
+`FBIOPUT_VSCREENINFO` 改它返回 `EINVAL`。
+
+链条（读内核源码得到的，别猜）：
+
+1. `drm_edid_read_ddc()`（`drivers/gpu/drm/drm_edid.c`）在
+   `connector->force == DRM_FORCE_UNSPECIFIED` 时**先 `drm_probe_ddc()`**，
+   探不到就直接 `return NULL` —— **根本走不到 `drm_edid_load_firmware()`**。
+   123 的 DDC 两条 i2c 都读不到（errno6 / errno5），`drm.edid_firmware=` 白给。
+2. 于是 1.3s 连接器注册时模式表是空的：`sun4i-drm: [drm] Cannot find any crtc or sizes`。
+   DRM fbdev 模拟落到兜底 1024x768 建 fb0。
+3. 之后 `display-adapt` 把 CRTC 切到 2560x1440，fb0 **不会**跟着变大
+   （`drm_fb_helper_hotplug_event` 只按现有 fb 尺寸 probe，永不重建 fb），
+   1024x768 的图被扫描放大 2.5 倍 → 糊 + 变形。
+
+根治：**开机 sysinit 阶段把 `card*-HDMI-A-*/status` 写 `on`**（`DRM_FORCE_ON`）。
+force 一旦非 UNSPECIFIED，`drm_edid_read_ddc()` 跳过 DDC 探测，直接用
+`drm.edid_firmware` 的 EDID → fb0 一开始就是 2560x1440，`wallpaper.bgra`
+与 fb0 首屏 md5 逐字节相等（真 1:1，没有放大）。
+
+- 落地点：`desktop/deploy/hdmi-force-on.sh` + `hdmi-force-on.service`
+  （`WantedBy=sysinit.target`，`ConditionPathExists=!/sys/class/graphics/fb0`，
+  enable 由 `deploy-opt.sh` 的 `ensure_units` 负责）。
+- **别用 udev 规则**：连接器 1.3s 就注册完了，systemd-udevd ~5s 才起；
+  `systemd-udev-trigger` 的冷插重放实测**没**把 add 事件送到这条规则上
+  （脚本一次都没跑，`udevadm trigger --action=add --sysname-match=...` 手动来才跑）。
+- 脚本自带 `[ -e /sys/class/graphics/fb0 ] && exit 0` 守卫：fb0 已在就 no-op，
+  免得和 `display-adapt` 的 `off` → `on` 重探抢 `force`。
+- side effect：force=ON 后 `status` 恒为 `connected`，`modes` 只有固件 EDID 的
+  14 项（不是 DDC 真读到的 41 项）；`display-adapt` 换模式走的是
+  `/lib/firmware/edid/pool/`，不受影响。
+- `fbwall` 的预补偿（把 fb 像素当屏幕采样点）在这种环境下会自动退化：
+  fb0 == CRTC == 源三者一致时走整块直拷，不再拉伸。
+
 ## 123（X98H）现场
 
 - `/boot/armbianEnv.txt`：`extraargs=rw rootwait cma=512M drm.edid_firmware=HDMI-A-1:edid/benq-qhd.bin plymouth.enable=0`

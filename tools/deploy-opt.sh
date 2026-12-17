@@ -84,6 +84,10 @@ desktop/deploy/audio-dev.sh                      /opt/player/audio-dev.sh       
 desktop/deploy/audio-unmute.sh                   /opt/player/audio-unmute.sh                       755
 desktop/deploy/audio-ensure.sh                   /opt/player/audio-ensure.sh                       755
 desktop/deploy/95-usb-audio-unmute.rules         /etc/udev/rules.d/95-usb-audio-unmute.rules       644
+# HDMI 连接器开机 early force=ON：DDC 读不到 EDID 时 drm_edid_read_ddc 会连
+# drm.edid_firmware 都不看，fb0 落 1024x768（壁纸糊）。见脚本头注释。
+desktop/deploy/hdmi-force-on.sh                  /opt/desktop/deploy/hdmi-force-on.sh              755
+desktop/deploy/hdmi-force-on.service             /etc/systemd/system/hdmi-force-on.service         644
 desktop/deploy/usb-audio-reset.sh                /opt/player/usb-audio-reset.sh                    755
 desktop/deploy/pl-osd.lua                       /opt/player/pl-osd.lua                            644
 desktop/tools/gen-music-playlist.lua            /opt/player/gen-music-playlist.lua                644
@@ -928,7 +932,7 @@ ensure_vim() {
 # 用户桌面掀掉；其余三个守护进程（鼠标/微信检测/分辨率适配）没跑就直接拉起来。
 ensure_units() {
 	units=""
-	for u in desktop vmoused keybd wx-detect wx-bridge wx-bridge.path display-adapt usb-audio-reset lite-serve resident-heal.timer; do
+	for u in hdmi-force-on desktop vmoused keybd wx-detect wx-bridge wx-bridge.path display-adapt usb-audio-reset lite-serve resident-heal.timer; do
 		f=/etc/systemd/system/$u
 		# 名字自带后缀（wx-bridge.path / resident-heal.timer）就按原样查，
 		# 否则补 .service。以前只特判 .path，加 .timer 会被拼成 .timer.service。
