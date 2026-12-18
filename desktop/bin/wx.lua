@@ -3396,32 +3396,43 @@ function M.sweep(max_rounds)
   local row_y0 = G.ROW1_Y - math.floor(G.ROW_H / 2)   -- 首行顶（113-32=81）
   local entered = false
   local info = { target_red = false, cleared = 0, rail = 0 }
+
   local function rail_dclick(why)
+    -- 落点：AT-SPI 结构定位「Weixin」那枚 tab（盒上实测 rect [1,97 60x36]，中心
+    -- 31,115 落在图标墨迹里：y=115 ink=26，y=141 只有 6 = 背景）。别再自己拿像素
+    -- 扫「跳过头像的下一条带」：1280 窗里头像和微信图标粘成一条（45..145），逐带法
+    -- 会取到 cy=210 = 收藏 → 点错 tab（lite 的 rail_point 在它自己的几何上才行）。
+    local px, py = rail_pt_a11y("chat")
+    local how = "a11y"
+    if not px then px, py, how = r.x + 37, r.y + 115, "const" end
+    if not M.dclick(px, py, "rail") then
+      trace("sweep：双击 rail 被闸拦下（%s，%d,%d via %s）", why, px, py, how)
+      return false
+    end
     entered = true
-    M.dclick(r.x + 42, r.y + 107, "rail")
-    trace("sweep：双击 rail 第一个图标（%s）", why)
-    ffi.C.usleep(800000)
+    trace("sweep：双击 rail 第一个图标（%s，%d,%d via %s）", why, px, py, how)
+    ffi.C.usleep(900000)
+    return true
   end
+
   local ok, why = true, "clean"
   for round = 1, max_rounds do
-    local img = win_ppm(r)
-    if not img then ok, why = false, "grab-failed"; break end
-    local dots = rail_red(img)
-    info.rail = dots
-    if dots == 0 then
+    local img0 = win_ppm(r)
+    if not img0 then ok, why = false, "grab-failed"; break end
+    info.rail = rail_red(img0)
+    if info.rail == 0 then
       trace("sweep：左栏没有红点（第 %d 轮）", round)
       ok, why = true, "clean"; break
     end
-    trace("sweep：第 %d 轮，左栏有 %d 个红点", round, dots)
-    -- ① 双击 rail 第一个图标（聊天 tab，红点画在它右上角）→ 回到会话列表
-    rail_dclick("进会话列表")
-    img = win_ppm(r)
+    trace("sweep：第 %d 轮，左栏有 %d 个红点", round, info.rail)
+    -- ① 双击 rail 第一个图标（聊天 tab，红点画在它右上角）→ 最新会话顶到第二列首行
+    if not rail_dclick("进会话列表") then ok, why = false, "dclick-blocked"; break end
+    local img = win_ppm(r)
     if not img then ok, why = false, "grab-failed"; break end
-    -- ② OCR 会话列（名字+时间戳在上半行，右边预览/时间不参与组名）
+    -- ② OCR 会话列名字（只取行上半部，别被消息预览里的「文件传输助手」骗了）
+    -- 第 1 行按用户口径优先判；整列 ≤20 行是兜底（lite 实测服务通知能排到第 13 行，
+    -- 只看第 1 行会永远扫不到它那份红角标 → rail 红消不掉 → 死循环 still-red）。
     local nrows = math.max(1, math.min(20, math.floor((img.h - row_y0) / G.ROW_H)))
-    -- 23:54 踩过：以前从 LIST_X0+70 起 OCR，把「File Transfer」的头两个字符
-    -- 切掉 → 认成 "ansfe"/"e Transfer"，is_target 不中 → 被当噪音点掉，
-    -- 目标行的红直接清没了，bridge 永远等不到。名字从头像右边起（≈ +44）。
     local ocr_x = G.LIST_X0 + 44
     local bs = ocr_boxes(r.x + ocr_x, r.y + row_y0,
                          (G.LIST_X1 - G.LIST_X0 - 44), G.ROW_H * nrows, "sweep")
@@ -3437,60 +3448,97 @@ function M.sweep(max_rounds)
         end
       end
     end
-    -- 目标行认法放宽到「任何一段还在就算」：OCR 可能切头/切尾，但只要
-    -- 还剩 file / transfer / 文件 / 传输 就知道是文件传输助手。
+    -- 目标行认法：名字里任何一段关键词还在就算；OCR 认不出时用头像像素兜底
     local function is_target(i)
       local n = names[i] or ""
       for _, k in ipairs({ "文件", "file", "transfer", "传输" }) do
         if n:find(k, 1, true) then return true end
       end
-      -- OCR 认不出时用头像像素兜底（绿头像 = 文件传输助手）
       if row_is_filetransfer(img, row_y0 + i * G.ROW_H) == true then return true end
       return false
     end
-    -- ③ 逐行扫红角标：噪音行（非文件传输助手）先点掉消数字；全消完只剩
-    --    目标行带红时再交 bridge 进对话框（红底白字没有的逻辑才结束）
-    local trow, tn, pick, pn
-    for i = 0, nrows - 1 do
-      local has, n = row_badge(img, row_y0 + i * G.ROW_H)
-      if has then
-        if is_target(i) then
-          if not trow then trow, tn = i, n end
-        elseif not pick then pick, pn = i, n end
+    -- 这一行是不是当前已打开的会话（微信给选中行铺绿底）——已打开的会话没有红角标
+    local function row_open(i)
+      local ry0 = row_y0 + i * G.ROW_H
+      local cy = ry0 + math.floor(G.ROW_H / 2)
+      for _, f in ipairs({ 0.45, 0.6, 0.75 }) do
+        local cx = G.LIST_X0 + math.floor((G.LIST_X1 - G.LIST_X0) * f)
+        local R, Gc, B = img.px(img, cx, cy)
+        if R and Gc and B and Gc > 140 and (Gc - R) > 50 and (Gc - B) > 40 then
+          return true
+        end
       end
+      return false
     end
-    if pick then
-      -- 噪音行：点它一下去掉数字（OCR 不到名字也点 —— 用户口径是「噪音
-      -- 必须点掉」，不点 rail 红底白字永远消不掉；只有目标是文件传输助手，
-      -- 名字认不出的行肯定不是它，只进会话不影响指令链）
+    local function click_row(i)
       local cx = r.x + math.floor((G.LIST_X0 + G.LIST_X1) / 2)
-      local cy = r.y + row_y0 + pick * G.ROW_H + math.floor(G.ROW_H / 2)
-      if not M.click(cx, cy, "row") then
-        ok, why = false, "row-click-failed"; break
+      local cy = r.y + row_y0 + i * G.ROW_H + math.floor(G.ROW_H / 2)
+      return M.click(cx, cy, "row")
+    end
+
+    -- ③ 第 1 行（搜索框下第一格）按用户口径优先判
+    local has1, n1 = row_badge(img, row_y0)
+    local acted = false
+    if is_target(0) then
+      if has1 then
+        info.target_red = true
+        ok, why = true, string.format("target-red row=1 n=%d", n1)
+        trace("sweep：第 %d 轮 第 1 行「%s」是文件传输助手且带红 n=%d -> 进对话框",
+              round, names[0] or "?", n1)
+        break
+      elseif row_open(0) then
+        info.target_red = true
+        ok, why = true, "target-open row=1"
+        trace("sweep：第 %d 轮 第 1 行「%s」是文件传输助手且已是当前会话 -> 交 bridge",
+              round, names[0] or "?")
+        break
       end
+      -- 是目标但没红也没打开：往下扫整列，看别的会话有没有红角标
+    elseif has1 then
+      -- 不是目标又带数字：点一下消掉一个数字，再双击左栏「微信」看新的首行
+      if not click_row(0) then ok, why = false, "row-click-failed"; break end
       info.cleared = info.cleared + 1
-      trace("sweep：第 %d 轮点第 %d 行「%s」消一个噪音数字 n=%d（共消 %d）",
-            round, pick + 1, names[pick] or "?", pn, info.cleared)
-      ffi.C.usleep(1000000)
-    elseif trow then
-      info.target_red, why = true, string.format("target-red row=%d n=%d", trow + 1, tn)
-      ok = true
-      trace("sweep：第 %d 轮 目标行「%s」有红角标 n=%d -> 进对话框", round,
-            names[trow] or "?", tn)
-      break
-    else
-      -- 列内没有红：看 rail 还剩几个
-      local img2 = win_ppm(r)
-      info.rail = img2 and rail_red(img2) or 0
-      if info.rail == 0 then ok, why = true, "clean"; break end
-      trace("sweep：第 %d 轮列内无红但 rail 还挂 %d 个，下一轮再双击", round, info.rail)
-      if round == max_rounds then ok, why = false, "still-red" end
-      ffi.C.usleep(400000)
+      acted = true
+      trace("sweep：第 %d 轮点第 1 行「%s」消一个噪音数字 n=%d（共消 %d）",
+            round, names[0] or "?", n1, info.cleared)
+      ffi.C.usleep(900000)
+    end
+
+    -- ④ 首行没结论 → 扫整列：目标行优先（别漏真消息），其次噪音行（点掉消数字）
+    if not acted then
+      local pick, pickn, trow, tn = nil, 0, nil, 0
+      for i = 0, nrows - 1 do
+        local has, n = row_badge(img, row_y0 + i * G.ROW_H)
+        if has then
+          if is_target(i) and not trow then trow, tn = i, n
+          elseif not pick then pick, pickn = i, n end
+        end
+      end
+      if pick then
+        if not click_row(pick) then ok, why = false, "row-click-failed"; break end
+        info.cleared = info.cleared + 1
+        trace("sweep：第 %d 轮（首行无结论）点第 %d 行「%s」消一个噪音数字 n=%d（共消 %d）",
+              round, pick + 1, names[pick] or "?", pickn, info.cleared)
+        ffi.C.usleep(900000)
+      elseif trow then
+        info.target_red = true
+        ok, why = true, string.format("target-red row=%d n=%d", trow + 1, tn)
+        trace("sweep：第 %d 轮 目标行（第 %d 行「%s」）带红 n=%d -> 进对话框", round,
+              trow + 1, names[trow] or "?", tn)
+        break
+      else
+        local img2 = win_ppm(r)
+        info.rail = img2 and rail_red(img2) or 0
+        if info.rail == 0 then ok, why = true, "clean"; break end
+        trace("sweep：第 %d 轮列内无红但 rail 还挂 %d 个，再双击一轮", round, info.rail)
+        if round == max_rounds then ok, why = false, "still-red" end
+        ffi.C.usleep(400000)
+      end
     end
   end
-  -- ④ 消完（或停在目标行）都双击第一列第一个图标回到主会话列表，
-  --    别把人停在刚点开的那条别人的会话里。
-  if entered then rail_dclick("回主会话列表") end
+  -- ⑤ 消完噪音后回到主会话列表，别把人停在刚点开的别人的会话里；
+  --    命中目标行时停在原地（bridge 直接读，红角标不白消）。
+  if entered and not info.target_red then rail_dclick("回主会话列表") end
   return ok, why, info
 end
 
