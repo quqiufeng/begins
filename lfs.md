@@ -47,7 +47,7 @@ zram0         1.5G  swap
 | `/var` | 393（log.hdd 110 / cache 97 / tmp 85 / lib 99） | ~20 |
 | `/opt` 应用 | 1.4 G | 见 §5 |
 | `/root` | 517（.config 200 / xwechat_files 130 / .local/share/lite 113 / .xwechat 42） | 数据，不算系统 |
-| dpkg 包总数 | **907 个 = 3288 MB** | **167 包 = 341 MB**（去掉 Mesa/LLVM 后 **161 包 = 164 MB**） |
+| dpkg 包总数 | **907 个 = 3288 MB** | **164 包 = 341 MB**（去掉 Mesa/LLVM 后 **161 包 = 164 MB**） |
 
 `/usr/share` 大头：locale 189 · fonts 159 · **ibus 130** · doc 82 · vim 45 · unicode 39 · man 25 · perl 23。
 
@@ -64,8 +64,23 @@ dpkg-query -Wf '${Installed-Size}\t${Package}\n' $(cut -f1 /tmp/lib_pkg.txt | so
   | sort -rn > /tmp/min_sz.txt
 ```
 
-产物仍在盒上：`/tmp/libs_all.txt`（320 库）、`/tmp/lib_pkg.txt`、`/tmp/min_sz.txt`（167 包，按大小排序）、
-`/tmp/pkg_summary.txt`（库→包归属）。**做 LFS 前先重跑一遍上面四步，以当天的读数为准。**
+产物仍在盒上：`/tmp/libs_all.txt`（320 库）、`/tmp/lib_pkg.txt`、`/tmp/min_sz.txt`（164 包，按大小排序）、
+`/tmp/pkg_summary.txt`（库→包归属）。**已抄回本仓库存档（2026-12-18，盒上 /tmp 重启即失）：**
+
+| 文件 | 内容 | 行数 |
+|---|---|---|
+| `data/lfs/libs_all.txt` | 全系统进程实际映射的 .so 绝对路径 | 320 |
+| `data/lfs/lib_pkg.txt` | 与上逐行对应的属主包名（`(未归属)` = 非 dpkg 管理的库） | 320 |
+| `data/lfs/min_sz.txt` | `Installed-Size(KB)\t包名`，闭包合计 **341 MB / 164 包** | 164 |
+
+剔掉图谱三巨头（`libllvm19`/`mesa-libgallium`/`libz3-4`，见 §4）得到 161 包 ≈ 164 MB：
+
+```sh
+grep -v -E 'libllvm19|mesa-libgallium|libz3-4' data/lfs/min_sz.txt | wc -l   # 161
+grep -v -E 'libllvm19|mesa-libgallium|libz3-4' data/lfs/min_sz.txt | awk '{s+=$1}END{print s/1024" MB"}'  # 164.3
+```
+
+**做 LFS 前先重跑一遍上面四步，以当天的读数为准，再与本目录存档对账。**
 
 ## 3 反推出来的 161 包（164 MB）—— 这就是"系统运行时"
 
