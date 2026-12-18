@@ -3326,21 +3326,41 @@ local function rail_red(img)
   return tot
 end
 
--- 返回 ok(bool), why(string)
--- 用户 2026-12-17 23:44 给的做法（实测有效，别自己发明点会话行的办法）：
---   ① 左栏（rail）那个红点 = 「某个功能页（订阅号/服务号/群折叠…）」的未读，
---      双击它 = 跳进那个功能页；② 然后点**第二列搜索框下第一行**（G.ROW1_Y=113），
---      那一行就是该功能页的聚合条，点一下这个红点就没了。
---   早先版本去扫「会话行头像右上角的 8x8 红点」逐行点开 —— 那会点开一堆真实
---   会话、把别人的未读全清掉（而且头像照片里的红色还会误判）。已删除。
+-- 一行的红角标（头像右上角 15x15 红底白字，和 rail 上那个同色）。
+-- 只认「紧凑小块」：n>=40 且 w<=40 h<=26（头像照片里的大片红色被尺寸筛掉）。
+-- 面积占比照 wx-detect.lua 的实测阈值：>=60 px 且 >=0.4%（行区 354x65）。
+local function row_badge(img, ry0)
+  local rx0 = G.LIST_X0
+  local rx1 = math.min(G.LIST_X0 + 353, img.w - 1)
+  local ry1 = math.min(ry0 + G.ROW_H - 1, img.h - 1)
+  if ry1 <= ry0 or rx1 <= rx0 then return false, 0 end
+  local nb = 0
+  for _, b in ipairs(red_blobs(img, rx0, rx1, ry0, ry1)) do
+    if b.n >= 40 and b.w <= 40 and b.h <= 26 then nb = nb + b.n end
+  end
+  local area = (rx1 - rx0 + 1) * G.ROW_H
+  return (nb >= 60 and nb / area >= 0.004), nb
+end
+
+-- 返回 ok(bool), why(string), info{table}
+-- 用户 2026-12-18 口径：参考 lite helper/lib/wx_watch_daemon.lua:open_chat
+--   · 左栏（rail）第一个「微信」图标上的红点 = 还有没读的数字，必须**循环消**
+--     until 全消（不是只看第一行）；
+--   · 每轮：OCR 会话列各行名字（上半行，名字+时间戳不混）、逐行扫红角标；
+--     · 目标行（文件传输助手）有红 → 停，info.target_red=true（bridge 去开它）；
+--     · 别的行有红 → 点它一下消掉（一轮一个）；
+--     · 列内无红但 rail 还挂 → 再双击 rail 第一个图标进下一层。
+-- 点行前 OCR 到名字才点（未知行不碰），避免老版本「盲点头像红点清掉一堆会话」。
 function M.clear_red(max_rounds)
-  max_rounds = max_rounds or 3
+  max_rounds = tonumber(max_rounds) or 10
   local r = win()
   if not r then return false, "no-window" end
   if r.trusted == false then return false, "window-untrusted" end
   local sbm = sb_now()
   if not sbm then return false, "no-geometry" end
+  local row_y0 = G.ROW1_Y - math.floor(G.ROW_H / 2)   -- 首行顶（113-32=81）
   local entered = false
+  local info = { target_red = false, cleared = 0, rail = 0 }
   local function rail_dclick(why)
     entered = true
     M.dclick(r.x + 42, r.y + 107, "rail")
@@ -3352,29 +3372,81 @@ function M.clear_red(max_rounds)
     local img = win_ppm(r)
     if not img then ok, why = false, "grab-failed"; break end
     local dots = rail_red(img)
+    info.rail = dots
     if dots == 0 then
       trace("clear_red：左栏没有红点（第 %d 轮）", round)
       ok, why = true, "clean"; break
     end
     trace("clear_red：第 %d 轮，左栏有 %d 个红点", round, dots)
-    -- ① 双击 rail 第一个图标（聊天 tab，红点画在它右上角）→ 跳进那个功能页
-    rail_dclick("进功能页")
-    -- ② 点第二列搜索框下第一行 = 该功能页的聚合条，点一下红点就消
-    if not M.click(r.x + 150, r.y + G.ROW1_Y, "row") then
-      ok, why = false, "row-click-failed"; break
+    -- ① 双击 rail 第一个图标（聊天 tab，红点画在它右上角）→ 回到会话列表
+    rail_dclick("进会话列表")
+    img = win_ppm(r)
+    if not img then ok, why = false, "grab-failed"; break end
+    -- ② OCR 会话列（名字+时间戳在上半行，右边预览/时间不参与组名）
+    local nrows = math.max(1, math.min(20, math.floor((img.h - row_y0) / G.ROW_H)))
+    local ocr_x = G.LIST_X0 + 70
+    local bs = ocr_boxes(r.x + ocr_x, r.y + row_y0,
+                         (G.LIST_X1 - G.LIST_X0 - 70), G.ROW_H * nrows, "sweep")
+    if not bs then ok, why = false, "no-ocr"; break end
+    local names = {}
+    for _, b in ipairs(bs) do
+      if b.sx >= r.x + ocr_x then
+        local rel = b.sy - (r.y + row_y0)
+        local i = math.floor(rel / G.ROW_H)
+        local t = (b.text or ""):lower():gsub("%s+", "")
+        if t ~= "" and i >= 0 and i < nrows and (rel % G.ROW_H) < G.ROW_H * 0.55 then
+          names[i] = (names[i] or "") .. t
+        end
+      end
     end
-    trace("clear_red：点第 1 行 %d,%d", r.x + 150, r.y + G.ROW1_Y)
-    ffi.C.usleep(1200000)
-    if round == max_rounds then
+    local function is_target(i)
+      local n = names[i] or ""
+      return n:find("文件", 1, true) ~= nil or n:find("file", 1, true) ~= nil
+    end
+    -- ③ 逐行扫红角标：目标行有红就停；否则挑一个非目标红行点掉（一轮一个）
+    local trow, tn, pick, pn
+    for i = 0, nrows - 1 do
+      local has, n = row_badge(img, row_y0 + i * G.ROW_H)
+      if has then
+        if is_target(i) then trow, tn = i, n
+        elseif not pick then pick, pn = i, n end
+      end
+    end
+    if trow then
+      info.target_red, why = true, string.format("target-red row=%d n=%d", trow + 1, tn)
+      ok = true
+      trace("clear_red：第 %d 轮 目标行「%s」有红角标 n=%d -> 新消息", round,
+            names[trow] or "?", tn)
+      break
+    end
+    if pick then
+      -- 名字都 OCR 不到的行不点（宁可留着红点，也不乱开会话）
+      if (names[pick] or "") == "" then
+        ok, why = false, "row-name-missing"; break
+      end
+      local cx = r.x + math.floor((G.LIST_X0 + G.LIST_X1) / 2)
+      local cy = r.y + row_y0 + pick * G.ROW_H + math.floor(G.ROW_H / 2)
+      if not M.click(cx, cy, "row") then
+        ok, why = false, "row-click-failed"; break
+      end
+      info.cleared = info.cleared + 1
+      trace("clear_red：第 %d 轮点第 %d 行「%s」消一个数字 n=%d（共消 %d）",
+            round, pick + 1, names[pick], pn, info.cleared)
+      ffi.C.usleep(1000000)
+    else
+      -- 列内没有红：看 rail 还剩几个
       local img2 = win_ppm(r)
-      if img2 and rail_red(img2) == 0 then ok, why = true, "clean"
-      else ok, why = false, "still-red" end
+      info.rail = img2 and rail_red(img2) or 0
+      if info.rail == 0 then ok, why = true, "clean"; break end
+      trace("clear_red：第 %d 轮列内无红但 rail 还挂 %d 个，下一轮再双击", round, info.rail)
+      if round == max_rounds then ok, why = false, "still-red" end
+      ffi.C.usleep(400000)
     end
   end
-  -- ③ 用户 23:45：点了第 1 行之后**再双击第一列第一个图标**回到主会话列表
-  -- （否则人停在功能页里，不是平时那个聊天界面）。
+  -- ④ 消完（或停在目标行）都双击第一列第一个图标回到主会话列表，
+  --    别把人停在刚点开的那条别人的会话里。
   if entered then rail_dclick("回主会话列表") end
-  return ok, why
+  return ok, why, info
 end
 
 M.file = M.send_file
@@ -3509,9 +3581,12 @@ elseif sub == "key" then
         or ("key " .. k .. " 未发出（队列超时，或被按停落点闸拦下——ESC 需有浮窗）"))
 elseif sub == "clear" then
   print(M.clear() and "clear ok" or "clear 失败")
-elseif sub == "clear-red" or sub == "clear_red" then
-  local ok, why = M.clear_red(tonumber(argv[2]) or nil)
-  print("clear_red: " .. tostring(ok) .. " (" .. tostring(why) .. ")")
+elseif sub == "clear-red" or sub == "clear_red" or sub == "sweep" then
+  local ok, why, info = M.clear_red(tonumber(argv[2]) or nil)
+  info = info or {}
+  print(string.format("clear_red: %s (%s) target_red=%d cleared=%d rail=%d",
+    tostring(ok), tostring(why), info.target_red and 1 or 0,
+    info.cleared or 0, info.rail or 0))
 elseif sub == "dclick" or sub == "click" then
   -- 手动点击也要报语义区（chat/row/input/bar），没有「整窗放行」这一档。
   -- 2026-12-10 17:3x 之前这里是写死 tag="menu" 的调试口，四个退出登录真坐标

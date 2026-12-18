@@ -6,10 +6,13 @@
 -- 几十秒」全是误报（2026-12-10 实测：#123/#124 是空的，屏幕上根本没新消息，bridge
 -- 照样 open -> 右键 -> 复制）。帧数/salt 那套也只能压窄，压不死。
 --
--- 现在的判据就是眼睛能看到的那一个：会话列表**第一行**右侧有没有**红色未读角标**
--- （微信红底白字 #FA5151）。有红 = 真有未读；没有 = 什么都没有。
---   · 只扫第一行（x 62..415, y 81..145）：文件传输助手常驻第一行（置顶）
---   · 只看行右端 25%：红点贴行右边缘，头像/名字里的红色一律不在这个带里
+-- 判据（2026-12-18 用户口径，照 lite helper/lib/wx_watch_daemon.lua:open_chat）：
+--   一级门 = 左栏第一列第一个「微信」图标上的未读红点（rail，盒子没托盘可闪）。
+--   红点连续两次采样都在后，调 `wx.lua sweep` 跑一遍：
+--     双击 rail 第一个图标 → OCR 会话列各行名字 → 逐行扫红角标
+--       · 目标行（文件传输助手 / File Transfer）带红 → 停，报一条新消息
+--       · 别的会话带红 → 点它一下消掉一个数字（循环，直到 rail 红点全消）
+--   sweep 不可用（OCR 挂了等）时退回第一行名字门兜底。
 --   · 上升沿（无红 -> 有红）才报一条，红点一直在不重复报；消失后重新武装
 --   · 红点要连续两次采样都在才认（防半帧/重绘瞬间的噪声）
 --
@@ -479,6 +482,44 @@ local function row_is_wanted(way, d)
   return false
 end
 
+-- ── 消数字 / 认目标行：交给 wx.lua sweep（lite open_chat 口径）──────────────
+-- 用户 2026-12-18 口径：参考 lite helper/lib/wx_watch_daemon.lua:open_chat，
+--   「左栏红点数字 = 未读总数字，必须循环消 until 全消；目标行带红才报」。
+-- 这里不再自己做名字门：调用 `wx.lua sweep [rounds]` 一次跑完
+--   （双击 rail → OCR 会话列 → 目标行带红即停 / 别的红行点掉 → 重复到 rail 无红），
+-- 输出一行 `clear_red: <ok> (<why>) target_red=0|1 cleared=N rail=N`。
+-- sweep 不可用（OCR 挂了/抓图失败/窗口不可信）时返回 scanned=false，
+-- 调用方退回老的第一行名字门，绝不因为认不出而把真消息丢掉。
+local SWEEP_TIMEOUT = tonumber(env("WX_SWEEP_TIMEOUT")) or 90
+local SWEEP_ROUNDS  = tonumber(env("WX_SWEEP_ROUNDS")) or 10
+-- 两次 sweep 的最小间隔：sweep 自己已经循环消完（rail=0）或停在目标行；
+-- 它没消干净（rail>0）时隔这么久再试一次，别每 2s 点一遍微信。
+local SWEEP_GAP     = tonumber(env("WX_SWEEP_GAP")) or RETRY_SEC
+
+local function sweep(way)
+  local src = debug.getinfo(1, "S").source
+  if src:sub(1, 1) == "@" then src = src:sub(2) end
+  local dir = src:match("^(.*)/[^/]*$") or "."
+  local cmd = string.format("%s timeout %d luajit %s sweep %d 2>/dev/null",
+      way or "", SWEEP_TIMEOUT, shq(dir .. "/wx.lua"), SWEEP_ROUNDS)
+  local p = io.popen(cmd)
+  if not p then return { scanned = false, why = "popen-failed" } end
+  local out = p:read("*a") or ""
+  p:close()
+  local ok = out:match("clear_red:%s*(%a+)")
+  if not ok then
+    return { scanned = false, why = "no-output: " .. (out:gsub("%s+", " "):sub(1, 60)) }
+  end
+  return {
+    scanned = true,
+    ok = ok == "true",
+    why = out:match("clear_red:%s*%a+%s*%(([^)]*)%)") or "?",
+    target_red = out:match("target_red=(%d)") == "1",
+    cleared = tonumber(out:match("cleared=(%d+)") or "0") or 0,
+    rail = tonumber(out:match("rail=(%d+)") or "0") or 0,
+  }
+end
+
 -- ── 虚拟屏提示（装了才发） ────────────────────────────────────────────────
 local panel_seen = nil
 local function panel(n)
@@ -593,14 +634,24 @@ local function startup_reconcile(way, st)
         .. "左栏「微信」无红点 -> 对得上，不动", cn, verdict, when, bn, bs)
     return
   end
-  local rowdata = ""
-  if grab(way, ROW_X, ROW_Y, ROW_W, ROW_H, TMP) then
-    rowdata = read_file(TMP) or ""
-    os.remove(TMP)
+  -- 红点还在：跑一遍 sweep（lite 口径，循环消数字；别的会话的红点顺手清掉）
+  local sw = sweep(way)
+  local gate
+  if sw.scanned and sw.why ~= "no-ocr" then
+    log("对账: sweep ok=%s why=%s target_red=%s cleared=%d rail=%d",
+        tostring(sw.ok), tostring(sw.why), tostring(sw.target_red), sw.cleared, sw.rail)
+    gate = sw.target_red and true or false
+  else
+    log("对账: sweep 不可用（%s）-> 退回第一行名字门", tostring(sw.why))
+    local rowdata = ""
+    if grab(way, ROW_X, ROW_Y, ROW_W, ROW_H, TMP) then
+      rowdata = read_file(TMP) or ""
+      os.remove(TMP)
+    end
+    gate = row_is_wanted(way, rowdata)
   end
-  local gate = row_is_wanted(way, rowdata)
   if gate == false then
-    log("对账: 左栏有 %d 个红点，但第一行不是%s -> 不报（lite 最后处理 n=%d %s @%s）",
+    log("对账: 左栏有 %d 个红点，但目标行（%s）没有红角标 -> 不报（lite 最后处理 n=%d %s @%s）",
         dots, WANT_NAME, cn, verdict, when)
     return
   end
@@ -634,6 +685,8 @@ local function main()
   local way, red_run, said_noway, gate, warmed = nil, 0, false, nil, false
   -- 名字门只在 red 上升沿做一次（要抓会话第一行），红点一直亮就复用缓存。
   local last_dots = 0
+  -- sweep（消数字+认目标行）上次跑的 epoch 秒；节流用。
+  local last_sweep = 0
   -- 启动对账只做一次（wayland 出现 + OCR 预热之后）。做完置 true，
   -- 之后完全交给红点上升沿，不重复打扰 bridge。
   local reconciled = false
@@ -680,7 +733,21 @@ local function main()
           red_run = red_run + 1
           if red_run >= CONFIRM then
             if not st.unread then
-              -- 上升沿候选：先过名字门（这时才抓会话第一行；结果缓存在 gate）
+              -- 上升沿候选：先跑 sweep（lite 口径：循环消数字到 rail 无红，或
+              -- 目标行带红就停）。节流 SWEEP_GAP，别每 2s 点一遍微信。
+              if gate ~= true and os.time() - last_sweep >= SWEEP_GAP then
+                last_sweep = os.time()
+                local sw = sweep(way)
+                if sw.scanned and sw.why ~= "no-ocr" then
+                  gate = sw.target_red and true or false
+                  log("sweep: ok=%s why=%s target_red=%s cleared=%d rail=%d",
+                      tostring(sw.ok), tostring(sw.why), tostring(sw.target_red),
+                      sw.cleared, sw.rail)
+                else
+                  log("sweep 不可用（%s）-> 退回第一行名字门", tostring(sw.why))
+                end
+              end
+              -- sweep 没跑到（刚跑过/不可用）：老的第一行名字门兜底
               if gate == nil then
                 local rowdata = ""
                 if grab(way, ROW_X, ROW_Y, ROW_W, ROW_H, TMP) then
