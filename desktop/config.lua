@@ -429,7 +429,7 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 	-- WLR_XWAYLAND=/bin/true：盒上没有 /usr/bin/Xwayland，cage 不设它会起不来。
 	local AS_BOX = "install -d -m 700 -o box -g box /run/user/1000; "
 		.. "exec runuser -u box -- env HOME=/home/box "
-		.. "XDG_RUNTIME_DIR=/run/user/1000 WLR_XWAYLAND=/bin/true "
+		.. "XDG_RUNTIME_DIR=/run/user/1000 WLR_XWAYLAND=/bin/true WLR_RENDERER=pixman "
 	-- 浏览器：sway 独占 DRM + chromium kiosk（原先是 cage，2026-12-13 换掉，
 	-- 原因见下面 sway-run.sh 那段注释）。cog/WPE 早就撤了：dpkg 无 cog、
 	-- 全盘无 cog 二进制，chromium 是这条直出路线上唯一的引擎。
@@ -464,7 +464,21 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 				-- 这两个开关是官方给「被遮挡也别降速」准备的
 				.. "--disable-backgrounding-occluded-windows "
 				.. "--disable-renderer-backgrounding "
+				-- 渲染器全走 CPU 自带实现，不碰系统 Mesa（178M 可裁：libllvm19 +
+				-- mesa-libgallium + libz3-4）：sway 用 pixman（wlroots 的纯 CPU
+				-- 渲染器），chromium 用自带的 SwiftShader（libvk_swiftshader.so）。
+				-- 2026-12-18 123 实测 A/B（同口径，open.浏览器 → CDP 就绪 / 首页
+				-- 静置 10s 的 sway+chromium CPU / 抓屏 md5）：
+				--   基线（默认 swrast→libgallium→libLLVM + 默认 GL）：
+				--     cdp_up 5267ms，CPU 317 ticks，sway maps 有 8 处 dri/gallium/LLVM
+				--   改动（WLR_RENDERER=pixman + --use-angle=swiftshader）：
+				--     cdp_up 3680ms，CPU 197 ticks（-38%），sway maps 0 处，
+				--     chromium 加载 libvk_swiftshader.so，首页抓屏 md5 与基线一致
+				--   焦点：RIGHT/RIGHT/LEFT/LEFT 的 DOM focus_idx 0→1→2→1→0，
+				--     换页后抓屏 md5 变了（de39687d→a59edbf9），不卡旧帧
+				-- 结论：留。合成器与浏览器都不再需要系统 Mesa/LLVM。
 				.. "--disable-dev-shm-usage --ozone-platform=wayland "
+				.. "--use-angle=swiftshader "
 				-- **这条是「按左却选中右边」的真解**（2026-12-13 实测）：
 				-- chromium 走 GPU 合成时提交的是带 modifier 的 dmabuf，sway 的
 				-- DRM 后端 import 不进 scanout（本次会话 /tmp/sway.log 里
