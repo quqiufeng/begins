@@ -49,6 +49,13 @@ local VFD    = env("WX_VFD")    or "/run/x98h-vfd.sock"
 -- 窗口被 wechat.conf 钉在左半屏 1280x1440，用户不拖不缩放 -> 常量，不每次量。
 local ROW_X, ROW_Y, ROW_W, ROW_H = 62, 81, 354, 65
 
+-- ── 一级门：左栏第一列第一个「微信」图标上的未读红点（2026-12-18，用户口径）──
+-- 盒子没有底部状态栏（没有托盘可闪），所以不抄 lite 的 SNI/tray 门，直接从
+-- 左栏 rail 第一个图标的未读角标开始 —— 判据和 lite helper/lib/wxgeom.lua:rail_red
+-- （也就是 wx.lua:rail_red）逐字一致：最左 80px、上半段 y<900，真红点 15x15 实心
+-- n≈134；8..24px 且 n>=40 才算，照片里的碎片一律不算。
+local RAIL_X, RAIL_Y, RAIL_W, RAIL_H = 0, 0, 81, 901
+
 -- ── 一级判据：头像槽像素占比（2026-12-13，用户口径「先是用像素占比的」）──────
 -- 文件传输助手是**纯微信绿方块头像**（#07C160），照片头像里没有那块绿。
 -- 同一张图（125 / 2560x1440，行区 62,81 354x65）实测：
@@ -309,6 +316,20 @@ local function has_badge(st)
   return false
 end
 
+-- rail 上的红点数：判据照 lite wxgeom.lua:rail_red（= wx.lua:rail_red）。
+-- 真红点 15x15 n≈134；8..24px 且 n>=40 才算，照片/图标碎片不算。
+local function rail_red(st)
+  if not st then return 0 end
+  local tot = 0
+  for _, b in ipairs(st.dots) do
+    local bw, bh = b.x1 - b.x0 + 1, b.y1 - b.y0 + 1
+    if b.n >= 40 and bw >= 8 and bw <= 24 and bh >= 8 and bh <= 24 then
+      tot = tot + 1
+    end
+  end
+  return tot
+end
+
 -- ── 状态 ──────────────────────────────────────────────────────────────────
 -- 只存 { n = 已报条数, unread = 上次采样是否红 }
 -- 兼容旧格式：以前存的是 JSON {"day":..,"n":124,"hashes":{..}}，
@@ -499,24 +520,31 @@ local function probe(path)
     way = pick_wayland()
     if not way then log("probe: 找不到 wayland socket（sway/微信没起？）") return 1 end
     local out = "/tmp/wx-probe" .. tostring(os.time()) .. ".ppm"
-    local ok = grab(way, ROW_X, ROW_Y, ROW_W, ROW_H, out)
+    local ok = grab(way, RAIL_X, RAIL_Y, RAIL_W, RAIL_H, out)
     if not ok then log("probe: grim 抓图失败") return 1 end
-    log("probe: %s", out)
+    log("probe: %s（左栏 rail 0,%d %dx%d）", out, RAIL_Y, RAIL_W, RAIL_H)
     d = read_file(out)
   end
   if not d then log("probe: 读不到图") return 1 end
   local w, h = ppm_header(d)
   local st = scan_red(d)
   if not st then log("probe: 不是 P6 ppm") return 1 end
-  log("probe: %dx%d 红色像素=%d 连通块=%d -> 未读=%s",
-      w, h, st.red, #st.dots, has_badge(st) and "YES" or "no")
-  for k, d in ipairs(st.dots) do
-    log("  dot#%d x%d..%d y%d..%d %dx%d 像素=%d%s", k, d.x0, d.x1, d.y0, d.y1,
-        d.x1 - d.x0 + 1, d.y1 - d.y0 + 1, d.n, is_dot(d) and " <- 角标" or "")
+  log("probe: %dx%d 红色像素=%d 连通块=%d -> 左栏「微信」红点=%d",
+      w, h, st.red, #st.dots, rail_red(st))
+  for k, dd in ipairs(st.dots) do
+    log("  dot#%d x%d..%d y%d..%d %dx%d 像素=%d%s", k, dd.x0, dd.x1, dd.y0, dd.y1,
+        dd.x1 - dd.x0 + 1, dd.y1 - dd.y0 + 1, dd.n, is_dot(dd) and " <- 角标" or "")
   end
   -- 名字门：只对现场抓的图做（给了一个 ppm 路径时没有 wayland env，抓不了）
   if way then
-    local g = row_is_wanted(way, d)
+    -- 名字门看的是会话第一行，rail 图里没有 -> 单抓一张行区
+    local rowdata = ""
+    local outp = "/tmp/wx-probe-row" .. tostring(os.time()) .. ".ppm"
+    if grab(way, ROW_X, ROW_Y, ROW_W, ROW_H, outp) then
+      rowdata = read_file(outp) or ""
+      os.remove(outp)
+    end
+    local g = row_is_wanted(way, rowdata)
     log("probe: 名字门 = %s", g == true and "是文件传输助手 -> 会报"
         or g == false and "明确不是 -> 不报" or "判不出 -> 放行")
   else
@@ -552,23 +580,28 @@ end
 local function startup_reconcile(way, st)
   local bn, bs, cepoch, cn, verdict = bridge_last_processed()
   local when = (cepoch > 0) and os.date("%Y-%m-%d %H:%M:%S", cepoch) or "从未"
-  if not grab(way, ROW_X, ROW_Y, ROW_W, ROW_H, TMP) then
+  if not grab(way, RAIL_X, RAIL_Y, RAIL_W, RAIL_H, TMP) then
     log("对账: grim 失败，跳过（不影响正常轮询；lite 最后处理 n=%d %s @%s）",
         cn, verdict, when)
     return
   end
-  local rowdata = read_file(TMP) or ""
-  local red = has_badge(scan_red(rowdata))
+  local raildata = read_file(TMP) or ""
+  local dots = rail_red(scan_red(raildata))
   os.remove(TMP)
-  if not red then
+  if dots == 0 then
     log("对账: lite 最后处理 n=%d（%s @%s），bridge 游标 n=%d seq=%d；"
-        .. "屏幕无未读红点 -> 对得上，不动", cn, verdict, when, bn, bs)
+        .. "左栏「微信」无红点 -> 对得上，不动", cn, verdict, when, bn, bs)
     return
+  end
+  local rowdata = ""
+  if grab(way, ROW_X, ROW_Y, ROW_W, ROW_H, TMP) then
+    rowdata = read_file(TMP) or ""
+    os.remove(TMP)
   end
   local gate = row_is_wanted(way, rowdata)
   if gate == false then
-    log("对账: 屏幕有未读，但第一行不是%s -> 不报（lite 最后处理 n=%d %s @%s）",
-        WANT_NAME, cn, verdict, when)
+    log("对账: 左栏有 %d 个红点，但第一行不是%s -> 不报（lite 最后处理 n=%d %s @%s）",
+        dots, WANT_NAME, cn, verdict, when)
     return
   end
   st.n = st.n + 1
@@ -599,6 +632,8 @@ local function main()
   -- 文件时也快（两进程共享只读页）。
   -- 名字门不是必需的（判不出就放行），所以预热失败也不退出，只记一行。
   local way, red_run, said_noway, gate, warmed = nil, 0, false, nil, false
+  -- 名字门只在 red 上升沿做一次（要抓会话第一行），红点一直亮就复用缓存。
+  local last_dots = 0
   -- 启动对账只做一次（wayland 出现 + OCR 预热之后）。做完置 true，
   -- 之后完全交给红点上升沿，不重复打扰 bridge。
   local reconciled = false
@@ -632,19 +667,28 @@ local function main()
     end
 
     if way then
-      if not grab(way, ROW_X, ROW_Y, ROW_W, ROW_H, TMP) then
+      -- 一级门：左栏「微信」图标上的红点数字（没有托盘可闪，从这里起手）
+      if not grab(way, RAIL_X, RAIL_Y, RAIL_W, RAIL_H, TMP) then
         log("grim 失败 -> 重探 wayland")
         way = nil
       else
-        local rowdata = read_file(TMP) or ""
-        local red = has_badge(scan_red(rowdata))
+        local raildata = read_file(TMP) or ""
+        last_dots = rail_red(scan_red(raildata))
+        local red = last_dots > 0
         os.remove(TMP)
         if red then
           red_run = red_run + 1
           if red_run >= CONFIRM then
             if not st.unread then
-              -- 上升沿候选：先过名字门（只在这一刻 OCR 一次，结果缓存在 gate）
-              if gate == nil then gate = row_is_wanted(way, rowdata) end
+              -- 上升沿候选：先过名字门（这时才抓会话第一行；结果缓存在 gate）
+              if gate == nil then
+                local rowdata = ""
+                if grab(way, ROW_X, ROW_Y, ROW_W, ROW_H, TMP) then
+                  rowdata = read_file(TMP) or ""
+                  os.remove(TMP)
+                end
+                gate = row_is_wanted(way, rowdata)
+              end
               if gate ~= false then
                 -- 上升沿：这是「有新消息」唯一的出处
                 -- seq 用 epoch 秒：单调、重启不复用，bridge 靠它判新旧。
@@ -655,16 +699,18 @@ local function main()
                 st.seq = sq
                 st.unread = true
                 save_state(st)
-                notify(st.n, gate == true and "第一行红色未读角标+名字是文件传输助手"
-                                            or "第一行红色未读角标（名字门判不出，放行）", st.seq)
+                notify(st.n, string.format("左栏「微信」红点 %d 个（%s）", last_dots,
+                         gate == true and "第一行是文件传输助手"
+                                      or "名字门判不出，放行"), st.seq)
                 panel(st.n)
               end
-              -- gate == false：明确是别的会话的未读，不报；红点消失才重新判
+              -- gate == false：红点在别的会话上，不报；红点消失才重新判
             elseif os.time() - last_notify >= RETRY_SEC then
               -- 角标还亮着 = 那条还没被 bridge 成功处理（成功的话 lite 那边回话
               -- 会把未读消掉）。同一个 n 再叫一次 bridge；它游标没推进就会重取，
               -- 推进过就只是空转一次，无害。
-              notify(st.n, string.format("未读仍亮，重叫 bridge（%ds）", RETRY_SEC), st.seq)
+              notify(st.n, string.format("红点仍亮（%d 个），重叫 bridge（%ds）",
+                                          last_dots, RETRY_SEC), st.seq)
             end
           end
         else
@@ -673,7 +719,7 @@ local function main()
           if st.unread then
             st.unread = false
             save_state(st)
-            log("未读角标消失 -> 重新武装（已报 %d）", st.n)
+            log("未读红点消失 -> 重新武装（已报 %d）", st.n)
           end
         end
       end
