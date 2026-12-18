@@ -73,7 +73,11 @@
 - **lite 是单线程：任何可能跑 >20s 的命令一律 `bash background=true`（或 `timeout 20`）**，禁止前台
   阻塞。ssh 到盒子跑 `wx.lua a11y` 全树 dump、`luajit` 扫全树、编内核、ffmpeg 之类前台跑 = lite UI
   全程不读键盘鼠标，用户看到的就是「界面卡死、哪里都点不了」（2026-12-17 已犯两次，用户斥责）。
-  查 123 用一条窄查询，别 dump 整棵树。
+  查 123 用窄查询，别 dump 整棵树。
+- **盒上跑的代码只能盒上改**：`/root/.local/share/lite/**`、`/opt/desktop/**` 这些是 123 上真在跑的，
+  本机 `~/.local/share/lite` 只是镜像。**禁止 `scp` 本地文件覆盖盒上**（2026-12-17 犯过：为修 lite 面板
+  空白直接 `scp serve.lua/session.lua` 盖过去，用户斥责）。要改就 `ssh 123` 上改（先 `md5sum` 对账、
+  改动前 diff、改完 `luajit -bl` 验语法）；本机同步过来前必须先 diff，确认只差自己那几行。
 
 ## 5 永不入库（已经犯过，别再犯）
 
