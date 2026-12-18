@@ -487,7 +487,7 @@ end
 --   「左栏红点数字 = 未读总数字，必须循环消 until 全消；目标行带红才报」。
 -- 这里不再自己做名字门：调用 `wx.lua sweep [rounds]` 一次跑完
 --   （双击 rail → OCR 会话列 → 目标行带红即停 / 别的红行点掉 → 重复到 rail 无红），
--- 输出一行 `clear_red: <ok> (<why>) target_red=0|1 cleared=N rail=N`。
+-- 输出一行 `sweep: <ok> (<why>) target_red=0|1 cleared=N rail=N`。
 -- sweep 不可用（OCR 挂了/抓图失败/窗口不可信）时返回 scanned=false，
 -- 调用方退回老的第一行名字门，绝不因为认不出而把真消息丢掉。
 local SWEEP_TIMEOUT = tonumber(env("WX_SWEEP_TIMEOUT")) or 90
@@ -506,14 +506,14 @@ local function sweep(way)
   if not p then return { scanned = false, why = "popen-failed" } end
   local out = p:read("*a") or ""
   p:close()
-  local ok = out:match("clear_red:%s*(%a+)")
+  local ok = out:match("sweep:%s*(%a+)")
   if not ok then
     return { scanned = false, why = "no-output: " .. (out:gsub("%s+", " "):sub(1, 60)) }
   end
   return {
     scanned = true,
     ok = ok == "true",
-    why = out:match("clear_red:%s*%a+%s*%(([^)]*)%)") or "?",
+    why = out:match("sweep:%s*%a+%s*%(([^)]*)%)") or "?",
     target_red = out:match("target_red=(%d)") == "1",
     cleared = tonumber(out:match("cleared=(%d+)") or "0") or 0,
     rail = tonumber(out:match("rail=(%d+)") or "0") or 0,
@@ -732,31 +732,43 @@ local function main()
         if red then
           red_run = red_run + 1
           if red_run >= CONFIRM then
+            -- 红底白字还挂着：每 SWEEP_GAP 跑一遍 sweep（消噪音数字 + 看目标行
+            -- 带不带红）。目标行带红才叫 bridge；纯噪音由 sweep 自己点掉，
+            -- 直到 rail 红底白字没了（red=false）逻辑才结束。
+            local sw
+            if os.time() - last_sweep >= SWEEP_GAP then
+              last_sweep = os.time()
+              sw = sweep(way)
+              if sw.scanned and sw.why ~= "no-ocr" then
+                log("sweep: ok=%s why=%s target_red=%s cleared=%d rail=%d",
+                    tostring(sw.ok), tostring(sw.why), tostring(sw.target_red),
+                    sw.cleared, sw.rail)
+              else
+                log("sweep 不可用（%s）-> 退回第一行名字门", tostring(sw.why))
+              end
+            end
+            local scanned = sw and sw.scanned and sw.why ~= "no-ocr"
+            local need_bridge, why_notify
+            if scanned then
+              need_bridge = sw.target_red
+              why_notify = string.format("文件传输助手带红（sweep 清掉 %d 个噪音）",
+                                         sw.cleared)
+            elseif not st.unread then
+              -- sweep 没跑/不可用：老的第一行名字门兜底（判不出 -> 放行）
+              local rowdata = ""
+              if grab(way, ROW_X, ROW_Y, ROW_W, ROW_H, TMP) then
+                rowdata = read_file(TMP) or ""
+                os.remove(TMP)
+              end
+              local g = row_is_wanted(way, rowdata)
+              need_bridge = (g ~= false)
+              why_notify = "名字门判不出，放行"
+            else
+              need_bridge = true
+              why_notify = "重叫 bridge"
+            end
             if not st.unread then
-              -- 上升沿候选：先跑 sweep（lite 口径：循环消数字到 rail 无红，或
-              -- 目标行带红就停）。节流 SWEEP_GAP，别每 2s 点一遍微信。
-              if gate ~= true and os.time() - last_sweep >= SWEEP_GAP then
-                last_sweep = os.time()
-                local sw = sweep(way)
-                if sw.scanned and sw.why ~= "no-ocr" then
-                  gate = sw.target_red and true or false
-                  log("sweep: ok=%s why=%s target_red=%s cleared=%d rail=%d",
-                      tostring(sw.ok), tostring(sw.why), tostring(sw.target_red),
-                      sw.cleared, sw.rail)
-                else
-                  log("sweep 不可用（%s）-> 退回第一行名字门", tostring(sw.why))
-                end
-              end
-              -- sweep 没跑到（刚跑过/不可用）：老的第一行名字门兜底
-              if gate == nil then
-                local rowdata = ""
-                if grab(way, ROW_X, ROW_Y, ROW_W, ROW_H, TMP) then
-                  rowdata = read_file(TMP) or ""
-                  os.remove(TMP)
-                end
-                gate = row_is_wanted(way, rowdata)
-              end
-              if gate ~= false then
+              if need_bridge then
                 -- 上升沿：这是「有新消息」唯一的出处
                 -- seq 用 epoch 秒：单调、重启不复用，bridge 靠它判新旧。
                 -- 同一秒内两条会撞同一个 os.time()，强制 +1 保证严格递增。
@@ -766,16 +778,15 @@ local function main()
                 st.seq = sq
                 st.unread = true
                 save_state(st)
-                notify(st.n, string.format("左栏「微信」红点 %d 个（%s）", last_dots,
-                         gate == true and "第一行是文件传输助手"
-                                      or "名字门判不出，放行"), st.seq)
+                notify(st.n, string.format("左栏「微信」红点 %d 个（%s）",
+                         last_dots, why_notify), st.seq)
                 panel(st.n)
               end
-              -- gate == false：红点在别的会话上，不报；红点消失才重新判
-            elseif os.time() - last_notify >= RETRY_SEC then
-              -- 角标还亮着 = 那条还没被 bridge 成功处理（成功的话 lite 那边回话
-              -- 会把未读消掉）。同一个 n 再叫一次 bridge；它游标没推进就会重取，
-              -- 推进过就只是空转一次，无害。
+              -- need_bridge == false：红点全在噪音会话上，sweep 已点掉；
+              -- rail 红底白字消失后 red=false 那一支才重新武装
+            elseif os.time() - last_notify >= RETRY_SEC and need_bridge then
+              -- 角标还亮着、目标行还带红 = 那条还没被 bridge 成功处理（成功的话
+              -- lite 那边回话会把未读消掉）。同一个 n 再叫一次 bridge。
               notify(st.n, string.format("红点仍亮（%d 个），重叫 bridge（%ds）",
                                           last_dots, RETRY_SEC), st.seq)
             end

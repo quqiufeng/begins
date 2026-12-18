@@ -566,14 +566,10 @@ local function wrap_prompt(body, id)
 		.. "**路径别当文字 send 出去** —— wx.lua 是 wl-copy 粘贴，带空格/中文/括号"
 		.. "原样传，不用转义。\n"
 		-- 2026-12-17：wx.lua 不止发消息，还有维护命令要教给 lite，否则它不知道能用。
-		--   clear-red —— 左栏（第一列）那个红点 = 某功能页的未读；配方是
-		--     「双击第一列第一个图标 → 点第二列搜索框下第一行 → 再双击第一个图标」，
-		--     函数里已经封装好了，lite 只要跑命令。
-		--   voice     —— 最后一条是语音消息（a11y name 形如 Audio2"sec）时转文字。
+		--   voice —— 最后一条是语音消息（a11y name 形如 Audio2"sec）时转文字。
+		-- 左栏红点消数字由 wx-detect 自动 sweep（双击 rail → 点掉非文件传输助手
+		--  的行），lite 不用自己清，本提示词不再教 clear-red。
 		.. "  另有维护命令（不是发消息，别加 `#lite: ` 头）："
-		.. "`luajit wx.lua clear-red` 清掉左栏红点（自动走「双击左栏首个图标 → "
-		.. "点第二列搜索框下第一行 → 再双击左栏首个图标回主列表」，红点没了就打 "
-		.. "`clear_red: true (clean)`）；"
 		.. "`luajit wx.lua voice` 把最后一条语音消息转成文字（转完会永久留在那条消息上）。%s"
 		-- 下面这段是拿误判换来的（2026-12-10）：lite 回完信习惯 `sleep 20; tail
 		-- wx-bridge.log` 想确认「自己这条回信被认领掉了」，可 bridge 虽 1s tick，

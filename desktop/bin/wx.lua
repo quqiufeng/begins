@@ -3253,7 +3253,7 @@ end
 ------------------------------------------------------------------ 消红点
 -- 用户 2026-12-17：最左那栏（rail 的聊天 tab）上挂着未读红点，淡红点来源是
 -- Service Accounts / Official Accounts / 群 这些会话行，不是普通消息。
--- clear_red：抓一张窗内 PPM（win_ppm）→ 量 rail 上有没有红点 → 量会话列表
+-- sweep：抓一张窗内 PPM（win_ppm）→ 量 rail 上有没有红点 → 量会话列表
 -- 每行头像右上角的红点 → 逐行点开（row tag 左键，点开就等于把该行未读清掉）
 -- → 再量一次 rail 红点还在不在。
 -- 全程只读像素 + 发左键，**不碰键盘**（ESC 落主窗就是「退出登录」）。
@@ -3344,15 +3344,18 @@ end
 
 -- 返回 ok(bool), why(string), info{table}
 -- 用户 2026-12-18 口径：参考 lite helper/lib/wx_watch_daemon.lua:open_chat
---   · 左栏（rail）第一个「微信」图标上的红点 = 还有没读的数字，必须**循环消**
---     until 全消（不是只看第一行）；
+--   · 左栏（rail）第一个「微信」图标上的红底白字数字 = 全部未读总和；
+--     **一定要消到红底白字没有（rail_red==0）逻辑才算结束**；
 --   · 每轮：OCR 会话列各行名字（上半行，名字+时间戳不混）、逐行扫红角标；
---     · 目标行（文件传输助手）有红 → 停，info.target_red=true（bridge 去开它）；
---     · 别的行有红 → 点它一下消掉（一轮一个）；
+--     · 非目标行（公众号/小程序/群聊…噪音）带红 → 点它一下去掉数字（一轮一个）
+--       → 继续循环，直到没有噪音红；
+--     · 只剩目标行（文件传输助手 / File Transfer）带红 → 停，info.target_red=true，
+--       交给 bridge 进对话框走指令执行逻辑（它回话后红点自己会消）；
 --     · 列内无红但 rail 还挂 → 再双击 rail 第一个图标进下一层。
--- 点行前 OCR 到名字才点（未知行不碰），避免老版本「盲点头像红点清掉一堆会话」。
-function M.clear_red(max_rounds)
-  max_rounds = tonumber(max_rounds) or 10
+-- sweep 只在成功消干净（rail 红底白字没了）或目标行带红时才返回；
+-- 其余情况（超过 max_rounds 还挂着红）返回 ok=false -> detect 隔 SWEEP_GAP 再试。
+function M.sweep(max_rounds)
+  max_rounds = tonumber(max_rounds) or 20
   local r = win()
   if not r then return false, "no-window" end
   if r.trusted == false then return false, "window-untrusted" end
@@ -3364,7 +3367,7 @@ function M.clear_red(max_rounds)
   local function rail_dclick(why)
     entered = true
     M.dclick(r.x + 42, r.y + 107, "rail")
-    trace("clear_red：双击 rail 第一个图标（%s）", why)
+    trace("sweep：双击 rail 第一个图标（%s）", why)
     ffi.C.usleep(800000)
   end
   local ok, why = true, "clean"
@@ -3374,10 +3377,10 @@ function M.clear_red(max_rounds)
     local dots = rail_red(img)
     info.rail = dots
     if dots == 0 then
-      trace("clear_red：左栏没有红点（第 %d 轮）", round)
+      trace("sweep：左栏没有红点（第 %d 轮）", round)
       ok, why = true, "clean"; break
     end
-    trace("clear_red：第 %d 轮，左栏有 %d 个红点", round, dots)
+    trace("sweep：第 %d 轮，左栏有 %d 个红点", round, dots)
     -- ① 双击 rail 第一个图标（聊天 tab，红点画在它右上角）→ 回到会话列表
     rail_dclick("进会话列表")
     img = win_ppm(r)
@@ -3403,42 +3406,42 @@ function M.clear_red(max_rounds)
       local n = names[i] or ""
       return n:find("文件", 1, true) ~= nil or n:find("file", 1, true) ~= nil
     end
-    -- ③ 逐行扫红角标：目标行有红就停；否则挑一个非目标红行点掉（一轮一个）
+    -- ③ 逐行扫红角标：噪音行（非文件传输助手）先点掉消数字；全消完只剩
+    --    目标行带红时再交 bridge 进对话框（红底白字没有的逻辑才结束）
     local trow, tn, pick, pn
     for i = 0, nrows - 1 do
       local has, n = row_badge(img, row_y0 + i * G.ROW_H)
       if has then
-        if is_target(i) then trow, tn = i, n
+        if is_target(i) then
+          if not trow then trow, tn = i, n end
         elseif not pick then pick, pn = i, n end
       end
     end
-    if trow then
-      info.target_red, why = true, string.format("target-red row=%d n=%d", trow + 1, tn)
-      ok = true
-      trace("clear_red：第 %d 轮 目标行「%s」有红角标 n=%d -> 新消息", round,
-            names[trow] or "?", tn)
-      break
-    end
     if pick then
-      -- 名字都 OCR 不到的行不点（宁可留着红点，也不乱开会话）
-      if (names[pick] or "") == "" then
-        ok, why = false, "row-name-missing"; break
-      end
+      -- 噪音行：点它一下去掉数字（OCR 不到名字也点 —— 用户口径是「噪音
+      -- 必须点掉」，不点 rail 红底白字永远消不掉；只有目标是文件传输助手，
+      -- 名字认不出的行肯定不是它，只进会话不影响指令链）
       local cx = r.x + math.floor((G.LIST_X0 + G.LIST_X1) / 2)
       local cy = r.y + row_y0 + pick * G.ROW_H + math.floor(G.ROW_H / 2)
       if not M.click(cx, cy, "row") then
         ok, why = false, "row-click-failed"; break
       end
       info.cleared = info.cleared + 1
-      trace("clear_red：第 %d 轮点第 %d 行「%s」消一个数字 n=%d（共消 %d）",
-            round, pick + 1, names[pick], pn, info.cleared)
+      trace("sweep：第 %d 轮点第 %d 行「%s」消一个噪音数字 n=%d（共消 %d）",
+            round, pick + 1, names[pick] or "?", pn, info.cleared)
       ffi.C.usleep(1000000)
+    elseif trow then
+      info.target_red, why = true, string.format("target-red row=%d n=%d", trow + 1, tn)
+      ok = true
+      trace("sweep：第 %d 轮 目标行「%s」有红角标 n=%d -> 进对话框", round,
+            names[trow] or "?", tn)
+      break
     else
       -- 列内没有红：看 rail 还剩几个
       local img2 = win_ppm(r)
       info.rail = img2 and rail_red(img2) or 0
       if info.rail == 0 then ok, why = true, "clean"; break end
-      trace("clear_red：第 %d 轮列内无红但 rail 还挂 %d 个，下一轮再双击", round, info.rail)
+      trace("sweep：第 %d 轮列内无红但 rail 还挂 %d 个，下一轮再双击", round, info.rail)
       if round == max_rounds then ok, why = false, "still-red" end
       ffi.C.usleep(400000)
     end
@@ -3581,10 +3584,10 @@ elseif sub == "key" then
         or ("key " .. k .. " 未发出（队列超时，或被按停落点闸拦下——ESC 需有浮窗）"))
 elseif sub == "clear" then
   print(M.clear() and "clear ok" or "clear 失败")
-elseif sub == "clear-red" or sub == "clear_red" or sub == "sweep" then
-  local ok, why, info = M.clear_red(tonumber(argv[2]) or nil)
+elseif sub == "sweep" then
+  local ok, why, info = M.sweep(tonumber(argv[2]) or nil)
   info = info or {}
-  print(string.format("clear_red: %s (%s) target_red=%d cleared=%d rail=%d",
+  print(string.format("sweep: %s (%s) target_red=%d cleared=%d rail=%d",
     tostring(ok), tostring(why), info.target_red and 1 or 0,
     info.cleared or 0, info.rail or 0))
 elseif sub == "dclick" or sub == "click" then
