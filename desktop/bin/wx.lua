@@ -3342,6 +3342,38 @@ local function row_badge(img, ry0)
   return (nb >= 60 and nb / area >= 0.004), nb
 end
 
+-- 文件传输助手的头像槽是微信绿 #07C160（wx-detect 实测占比 48%，照片头像 0%）。
+-- 加这一层是因为 23:54 出过事：OCR 把「File Transfer」切头读成 "ansfe"，is_target
+-- 认不出 -> 真·目标行被当噪音点掉，红消了 bridge 永远等不到。像素认头像不依赖
+-- 识别质量，名字认不出时它兜底。
+local function is_wx_green(r, g, b)
+  return g >= 150 and g - r >= 80 and g - b >= 60
+end
+local function row_green_ratio(img, x0, y0, x1, y1)
+  local tot, hit = 0, 0
+  x1 = math.min(x1, img.w - 1); y1 = math.min(y1, img.h - 1)
+  for y = y0, y1 do
+    for x = x0, x1 do
+      local r, g, b = img.px(img, x, y)
+      tot = tot + 1
+      if r and is_wx_green(r, g, b) then hit = hit + 1 end
+    end
+  end
+  if tot == 0 then return nil end
+  return hit / tot
+end
+-- 返回 true=是文件传输助手（绿头像）/ false=明确不是 / nil=判不出（整行选中）
+local function row_is_filetransfer(img, ry0)
+  local ax0, ay0 = G.LIST_X0 + 4, ry0 + 8
+  local a = row_green_ratio(img, ax0, ay0, G.LIST_X0 + 42, ry0 + 52)
+  local n = row_green_ratio(img, G.LIST_X0 + 45, ry0 + 8, G.LIST_X0 + 200, ry0 + 30)
+  if not a or not n then return nil end
+  if n > 0.10 then return nil end      -- 整行绿底（选中行）-> 判不出
+  if a >= 0.30 then return true end
+  if a <= 0.05 then return false end
+  return nil
+end
+
 -- 返回 ok(bool), why(string), info{table}
 -- 用户 2026-12-18 口径：参考 lite helper/lib/wx_watch_daemon.lua:open_chat
 --   · 左栏（rail）第一个「微信」图标上的红底白字数字 = 全部未读总和；
@@ -3387,9 +3419,12 @@ function M.sweep(max_rounds)
     if not img then ok, why = false, "grab-failed"; break end
     -- ② OCR 会话列（名字+时间戳在上半行，右边预览/时间不参与组名）
     local nrows = math.max(1, math.min(20, math.floor((img.h - row_y0) / G.ROW_H)))
-    local ocr_x = G.LIST_X0 + 70
+    -- 23:54 踩过：以前从 LIST_X0+70 起 OCR，把「File Transfer」的头两个字符
+    -- 切掉 → 认成 "ansfe"/"e Transfer"，is_target 不中 → 被当噪音点掉，
+    -- 目标行的红直接清没了，bridge 永远等不到。名字从头像右边起（≈ +44）。
+    local ocr_x = G.LIST_X0 + 44
     local bs = ocr_boxes(r.x + ocr_x, r.y + row_y0,
-                         (G.LIST_X1 - G.LIST_X0 - 70), G.ROW_H * nrows, "sweep")
+                         (G.LIST_X1 - G.LIST_X0 - 44), G.ROW_H * nrows, "sweep")
     if not bs then ok, why = false, "no-ocr"; break end
     local names = {}
     for _, b in ipairs(bs) do
@@ -3402,9 +3437,16 @@ function M.sweep(max_rounds)
         end
       end
     end
+    -- 目标行认法放宽到「任何一段还在就算」：OCR 可能切头/切尾，但只要
+    -- 还剩 file / transfer / 文件 / 传输 就知道是文件传输助手。
     local function is_target(i)
       local n = names[i] or ""
-      return n:find("文件", 1, true) ~= nil or n:find("file", 1, true) ~= nil
+      for _, k in ipairs({ "文件", "file", "transfer", "传输" }) do
+        if n:find(k, 1, true) then return true end
+      end
+      -- OCR 认不出时用头像像素兜底（绿头像 = 文件传输助手）
+      if row_is_filetransfer(img, row_y0 + i * G.ROW_H) == true then return true end
+      return false
     end
     -- ③ 逐行扫红角标：噪音行（非文件传输助手）先点掉消数字；全消完只剩
     --    目标行带红时再交 bridge 进对话框（红底白字没有的逻辑才结束）
