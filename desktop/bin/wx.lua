@@ -3339,7 +3339,10 @@ local function row_badge(img, ry0)
     if b.n >= 40 and b.w <= 40 and b.h <= 26 then nb = nb + b.n end
   end
   local area = (rx1 - rx0 + 1) * G.ROW_H
-  return (nb >= 60 and nb / area >= 0.004), nb
+  -- 2026-12-19：纯红点（不带数字的角标，实测 n≈52..59、8x8..13x14）也算带红。
+  -- 旧门槛 nb>=60 且占比>=0.4%（≈92px）只对 15x15 带数字的角标成立，纯红点全漏
+  -- → sweep 判「列内无红」→ 再双击 rail → 落回已打开的会话（看着像"点不中"）。
+  return (nb >= 40 and nb / area >= 0.0015), nb
 end
 
 -- 文件传输助手的头像槽是微信绿 #07C160（wx-detect 实测占比 48%，照片头像 0%）。
@@ -3415,28 +3418,13 @@ function M.sweep(max_rounds)
     return true
   end
 
-  local ok, why = true, "clean"
-  for round = 1, max_rounds do
-    local img0 = win_ppm(r)
-    if not img0 then ok, why = false, "grab-failed"; break end
-    info.rail = rail_red(img0)
-    if info.rail == 0 then
-      trace("sweep：左栏没有红点（第 %d 轮）", round)
-      ok, why = true, "clean"; break
-    end
-    trace("sweep：第 %d 轮，左栏有 %d 个红点", round, info.rail)
-    -- ① 双击 rail 第一个图标（聊天 tab，红点画在它右上角）→ 最新会话顶到第二列首行
-    if not rail_dclick("进会话列表") then ok, why = false, "dclick-blocked"; break end
-    local img = win_ppm(r)
-    if not img then ok, why = false, "grab-failed"; break end
-    -- ② OCR 会话列名字（只取行上半部，别被消息预览里的「文件传输助手」骗了）
-    -- 第 1 行按用户口径优先判；整列 ≤20 行是兜底（lite 实测服务通知能排到第 13 行，
-    -- 只看第 1 行会永远扫不到它那份红角标 → rail 红消不掉 → 死循环 still-red）。
+  -- OCR 会话列名字（只取行上半部，别被消息预览里的「文件传输助手」骗了）
+  local function read_names(img)
     local nrows = math.max(1, math.min(20, math.floor((img.h - row_y0) / G.ROW_H)))
     local ocr_x = G.LIST_X0 + 44
     local bs = ocr_boxes(r.x + ocr_x, r.y + row_y0,
                          (G.LIST_X1 - G.LIST_X0 - 44), G.ROW_H * nrows, "sweep")
-    if not bs then ok, why = false, "no-ocr"; break end
+    if not bs then return nil end
     local names = {}
     for _, b in ipairs(bs) do
       if b.sx >= r.x + ocr_x then
@@ -3448,15 +3436,54 @@ function M.sweep(max_rounds)
         end
       end
     end
-    -- 目标行认法：名字里任何一段关键词还在就算；OCR 认不出时用头像像素兜底
-    local function is_target(i)
-      local n = names[i] or ""
-      for _, k in ipairs({ "文件", "file", "transfer", "传输" }) do
-        if n:find(k, 1, true) then return true end
-      end
-      if row_is_filetransfer(img, row_y0 + i * G.ROW_H) == true then return true end
-      return false
+    return names
+  end
+  -- 目标行认法：名字里任何一段关键词还在就算；OCR 认不出时用头像像素兜底
+  local function target_row(img, names, i)
+    local n = (names and names[i]) or ""
+    for _, k in ipairs({ "文件", "file", "transfer", "传输" }) do
+      if n:find(k, 1, true) then return true end
     end
+    if row_is_filetransfer(img, row_y0 + i * G.ROW_H) == true then return true end
+    return false
+  end
+
+  local ok, why = true, "clean"
+  for round = 1, max_rounds do
+    local img0 = win_ppm(r)
+    if not img0 then ok, why = false, "grab-failed"; break end
+    info.rail = rail_red(img0)
+    if info.rail == 0 then
+      trace("sweep：左栏没有红点（第 %d 轮）", round)
+      ok, why = true, "clean"; break
+    end
+    trace("sweep：第 %d 轮，左栏有 %d 个红点", round, info.rail)
+    -- ⓪ 绕过微信 bug（2026-12-19 用户口径）：双击 rail「微信」常常无操作、
+    --    既定位不到文件传输助手、又把未读数字直接消掉。所以本轮先不双击：
+    --    直接看第二列第二行（搜索框下第 2 格）——是文件传输助手且带红底白字
+    --    → 直接交 bridge（它自己 M.open 进对话框），不点任何行。
+    do
+      local has2, n2 = row_badge(img0, row_y0 + G.ROW_H)
+      if has2 then
+        local names0 = read_names(img0)
+        if names0 and target_row(img0, names0, 1) then
+          info.target_red = true
+          trace("sweep：第 %d 轮 第 2 行「%s」是文件传输助手且带红 n=%d -> 交 bridge（不双击 rail）",
+                round, names0[1] or "?", n2)
+          ok, why = true, string.format("target-red row=2 n=%d", n2)
+          break
+        end
+      end
+    end
+    -- ① 双击 rail 第一个图标（聊天 tab，红点画在它右上角）→ 最新会话顶到第二列首行
+    if not rail_dclick("进会话列表") then ok, why = false, "dclick-blocked"; break end
+    local img = win_ppm(r)
+    if not img then ok, why = false, "grab-failed"; break end
+    -- ② OCR 会话列名字（第 1 行按用户口径优先判；整列 ≤20 行是兜底：lite 实测服务
+    -- 通知能排到第 13 行，只看第 1 行会永远扫不到它那份红角标 → still-red）。
+    local names = read_names(img)
+    if not names then ok, why = false, "no-ocr"; break end
+    local is_target = function(i) return target_row(img, names, i) end
     -- 这一行是不是当前已打开的会话（微信给选中行铺绿底）——已打开的会话没有红角标
     local function row_open(i)
       local ry0 = row_y0 + i * G.ROW_H
