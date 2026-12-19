@@ -1,0 +1,170 @@
+# 128 盒子（H618）刷 Armbian 到 eMMC 全过程
+
+> 2026-12-19 实录。机器：局域网新盒子 **128**（全志 H618 / `sun50iw9p1` / 4GB / eMMC 116.6G），
+> MAC `20:24:0b:14:4c:e3`，序列号 `ZXC12511040210`。出厂是伪装 Pixel 3 的 Android 12（`ro.boot.flash.locked=1`、
+> `veritymode=enforcing`、slot `_a`）。目标：**扔掉 Android，把 Armbian 装进 eMMC，不依赖 SD 卡启动**。
+> 结果：`/dev/mmcblk2p2` 114G 根、内核 `6.18.59-ophub`、IP `192.168.1.129`、ssh `root/1234`。
+
+## 0 一句话流程
+
+```
+Android 备份（adb dd 逐分区）
+  → 拿 ophub Allwinner 镜像 backup.img 写 SD 卡（dd 到卡头，SPL 在 0x2000）
+  → 换 dtb 修黑屏（x98h-100mb → painet-p5）+ 去掉强制 video=
+  → SD 卡启动出 ssh（192.168.1.129）
+  → 盒上跑 armbian-install 选「装到 eMMC」
+  → 关机、拔 SD、上电 → / 挂到 mmcblk2p2，完成
+```
+
+## 1 先摸清机器（别照抄 123 的 dtb）
+
+| 项 | 值 | 怎么拿的 |
+|---|---|---|
+| SoC | H618 / apollo / `sun50iw9p1` | `getprop ro.soc.model`、`/proc/device-tree` |
+| 内存 | 4GB（MemTotal 4003316 kB） | `getprop` / 上机后 `free` |
+| eMMC | `mmcblk0` 116.6G，userdata 111G | `adb shell` |
+| 网卡 | `eth@5020000` **RGMII + RTL8211F**（`phy_id=0x001cc916`） | vendor_boot 解出的 dts |
+| 电源 | `axp1530`（AXP313a 同族，镜像里都叫 axp313a） | dts |
+| adb | `adb connect 192.168.1.128:58778`，端口会变 | `avahi-browse -r _adb._tcp` 找 `adb-ZXC12511040210` |
+
+> `adb shell 'su -c id'` 报 `invalid uid/gid '-c'`，直接 `adb root` 即可。
+
+## 2 备份原厂 Android（回滚的唯一保险）
+
+脚本 `/tmp/bk128.sh`，产物 `~/backup-128/`（5.6G）：
+
+```sh
+A="adb -s 192.168.1.128:58778"
+D=/home/quqiufeng/backup-128
+mkdir -p "$D/parts" "$D/meta"
+$A shell 'getprop' > "$D/meta/getprop.txt"
+$A shell 'cat /proc/cmdline; cat /proc/partitions; ls -l /dev/block/by-name/' > "$D/meta/procinfo.txt"
+for p in bootloader_a bootloader_b env_a env_b misc frp metadata private Reserve0 \
+         vcache media_data dtbo_a dtbo_b vbmeta_a vbmeta_b vbmeta_system_a vbmeta_system_b \
+         vbmeta_vendor_a vbmeta_vendor_b boot_a boot_b vendor_boot_a vendor_boot_b; do
+  $A exec-out "dd if=/dev/block/by-name/$p bs=1M 2>/dev/null" > "$D/parts/$p.img"
+done
+$A exec-out "dd if=/dev/block/by-name/super bs=1M 2>/dev/null" > "$D/parts/super.img"
+echo ALLDONE
+```
+
+- 24 个分区，`super.img` 3072M、`vcache.img` 2304M 是主体；日志出现 `ALLDONE` 才算完。
+- 校验：`boot_a.img` 头 `ANDROID!`，`vendor_boot_a.img` 头 `VNDRBOOT`。
+- 逐分区写回命令在 `~/backup-128/README.md`；写回用 `adb push` + `dd if=… of=/dev/block/by-name/<p>`（Android 下）。
+
+## 3 拿镜像 + 写 SD 卡
+
+镜像来自 NAS WebDAV：`http://192.168.1.53:5005/sata11-18072858035/X98H/backup.gz`（凭据在 `~/.env`，
+`set -a; . ~/.env; set +a` 后用 `curl -u $WEBDAV_USER:$WEBDAV_PASS -o …`）。
+
+```sh
+sha256sum backup.gz          # 与 NAS 侧一致：2b6d33d3…0269b8
+gzip -dc backup.gz > backup.img      # 3699376128 B
+sudo wipefs -a /dev/sdb
+sudo dd if=backup.img of=/dev/sdb bs=4M conv=fsync      # 约 279s
+# 校验 SPL：卡偏移 0x2000 应为 16 00 00 ea 65 47 4f 4e (eGON.BT0)
+sudo dd if=/dev/sdb bs=1 skip=8192 count=8 2>/dev/null | od -An -tx1
+sudo parted -s /dev/sdb resizepart 2 100% ; sudo e2fsck -f /dev/sdb2 ; sudo resize2fs /dev/sdb2
+```
+
+- 卡上原本 p2 只有 6G（p1 511M FAT `BOOT`，p2 起于 1081344 扇区），扩到 14G 才有空间装 rootfs。
+- 镜像内 `u-boot-sunxi-with-spl.bin` 790521B、`U-Boot SPL 2025.01-armbian`。
+- 想离线看分区：`sudo losetup -fP --show backup.img`；只挂某一个分区用
+  `sudo losetup -o $((1081344*512)) --sizelimit $((6144000*512)) -fP --show backup.img`（整盘 loop 会被自动扫到重叠分区）。
+
+## 4 修黑屏：dtb 换 + 去强制 video=
+
+**症状**：SD 卡启动黑屏，无 HDMI，机器不上网。
+
+**根因**：镜像 `/boot/armbianEnv.txt` 里 `fdtfile=allwinner/sun50i-h618-x98h-100mb.dtb` —— 那是百兆板
+（`ethernet@5030000` rmii、无 ac200），而 128 是 `ethernet@5020000` rgmii + RTL8211F。加上 `extraargs`
+里强制 `video=HDMI-A-1:1920x1080@60e`，painet 这类 dts 一上电就卡。
+
+**修法**（挂卡第一分区改 `armbianEnv.txt`）：
+
+```
+fdtfile=allwinner/sun50i-h618-painet-p5.dtb     # rgmii, phy@1，与 128 实际网卡一致
+extraargs=rw rootwait plymouth.enable=0          # 删掉 video=
+```
+
+镜像内 13 个 `sun50i-h618-*.dtb` 对照：`painet-p5` / `longanpi-3h` / `ai-douhe` / `bt-1000m` 是 rgmii
+（`ethernet@5020000`）；`x98h-100mb` / `x98h` / `bt-100m` / `vontar-h618` 是 rmii 百兆（123 的板子就是这族）。
+
+修完冷启动，机器拿到 `192.168.1.129`，ssh 登录（`root/1234`）：
+
+```sh
+sshpass -p 1234 ssh -o UserKnownHostsFile=/tmp/kh129 -o StrictHostKeyChecking=no root@192.168.1.129
+```
+
+- 主机密钥冲突先 `ssh-keygen -f /tmp/kh129 -R 192.168.1.129`。
+- 验证：`uname -r` = `6.18.59-ophub`、`cat /proc/device-tree/model`、`free -m` 约 3911MB、
+  `dmesg | grep dwmac` 应见 `5020000.ethernet eth0: Link is Up - 1Gbps/Full`。
+
+## 5 插曲：FEL 验证 SPL（不在流程里，排障用）
+
+曾怀疑「黑屏 = 镜像/SD 卡没写对」，用 FEL 把 SD 里的 SPL 拉回来单独验：
+
+```sh
+adb reboot efex              # Android 起来后进 FEL；lsusb 见 1f3a:efe8 Allwinner H616
+sunxi-fel -l                 # 芯片 id 0103d950
+sunxi-fel spl /tmp/spl-x98h.bin          # 即 backup.img 偏移 0x2000 len 0xa000
+sunxi-fel read 0x41000000 0x100 /tmp/out.bin ; sunxi-fel write 0x41000000 /tmp/out.bin
+sunxi-fel wdreset            # 没有 reset 子命令，用 wdreset 退出
+```
+
+结论：SPL 读写一致、正常 → **黑屏不是 DRAM/SPL 问题**，后来定位到是 dtb。
+
+## 6 把 Armbian 装进 eMMC（armbian-install）
+
+SD 卡启动后，eMMC 是 `/dev/mmcblk2`（116.6G），SD 是 `/dev/mmcblk0`。盒上有 ophub 的
+`/usr/sbin/armbian-install`（函数 `check_depends/init_var/set_rootfs_type/create_partition/copy_bootfs/copy_rootfs`，
+`ophub_release_file=/etc/ophub-release`，`tmp_path=/ddbr`）。
+
+流程：选「安装到 eMMC / 内部存储」→ 文件系统 ext4 → 等它格式化 `mmcblk2p1`+`mmcblk2p2` 并拷 boot/rootfs。
+
+**注意（踩过的坑）**：安装器日志在 tmpfs（重启就没），中途看着像停在 `Formatting ROOTFS` 是假的——
+拷贝其实还在后台跑，**别看日志就断电**。判断装完用：
+
+```sh
+lsblk -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT
+# mmcblk2p1 511M vfat  BOOT_EMMC
+# mmcblk2p2 116.1G ext4 ROOTFS_EMMC
+mount /dev/mmcblk2p2 /mnt/e2 && du -sh /mnt/e2 && find /mnt/e2 -xdev | wc -l   # 1.9G / 59359 个文件（SD 上 59376）
+mount /dev/mmcblk2p1 /mnt/e1 && ls /mnt/e1 | wc -l                              # 28 个
+cat /mnt/e1/armbianEnv.txt                                                      # rootdev=UUID=3c9dcdab-…  == blkid mmcblk2p2
+dd if=/dev/mmcblk2 bs=1 skip=8192 count=4 2>/dev/null | od -An -tx1             # 16 00 00 ea = eGON.BT0
+```
+
+`mmcblk2` 前 4M 里 `strings` 应见 `U-Boot SPL 2025.01-armbian` 和 `U-Boot 2025.01 … Allwinner Technology`
+（`mmcblk2boot0/1` 的 `force_ro=1`、内容全 0 属正常，SPL 写在 user 区偏移 0x2000）。
+
+## 7 拔卡切到 eMMC
+
+全志 BROM **SD 优先于 eMMC**：只要卡在槽里，无论重启多少次都从 SD 起。所以必须先：
+
+```sh
+# 盒上（SD 系统里）关机
+sync; systemctl poweroff        # ssh 里跑完等 ping 不通即可
+```
+
+然后**断电、拔 SD 卡、上电**。验收入口：
+
+```sh
+sshpass -p 1234 ssh root@192.168.1.129 'findmnt -no SOURCE /; uname -r; lsblk -dno NAME,SIZE'
+# /dev/mmcblk2p2   6.18.59-ophub   mmcblk2 116.6G（且没有 mmcblk0）
+```
+
+实测首启后：根 114G、`/boot` 在 `mmcblk2p1`、`eth0` 直接拿 `192.168.1.129`（DHCP，IP 没变）、自动扩了根分区。
+没拔卡时会看到 `/` 仍是 `mmcblk0p2` + `mmcblk0 14.6G` 还在 `lsblk` 里 —— 这就是「还在跑 SD」的判据。
+
+## 8 回滚回 Android（如需要）
+
+1. 拔掉 SD（或反过来，用 SD 起的 Linux 都行），让盒子进 Android 的 fastboot / 或直接进 Linux 用 `adb`/`dd`；
+2. 用 `~/backup-128/parts/*.img` 逐分区写回 `bootloader_a`、`boot_a`、`vendor_boot_a`、`env_a`、`super`、`vbmeta*` 等；
+3. `~/backup-128/README.md` 有逐条命令；原厂 `env_a` 里 `bootcmd=run setargs_nand boot_normal`。
+
+## 9 待收尾（可选）
+
+- 改 root 密码、塞 SSH 公钥、设静态 IP（现在 129 是 DHCP 拿的，和 SD 时代的 IP 撞过）；
+- 装桌面 + lite（照 123 那套五层：`/opt/desktop`、`/opt/player`、`/root/AGENTS*.md`）；
+- 确认 HDMI 输出（`card0-HDMI-A-1` 的 state/modes），必要时加 `video=`（128 的 painet 板上不要再用 `@60e`）。
