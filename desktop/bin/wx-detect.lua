@@ -273,6 +273,31 @@ local function popen_ok(cmd)
   return ok and true or false, out
 end
 
+-- ── 前台/后台：检测到新消息 -> 切到微信的 workspace 1 处理；未读角标消失 -> 回 desk ──
+-- wx.lua 的发送链路（focus_con + 点击输入框 + wtype）要求微信真在前台，
+-- 后台(desk)下会 "等 发消息 超时（库没动）"。所以检测到就切上来，处理完退回去。
+local function sway_sock(way)
+  local d = (way or ""):match("XDG_RUNTIME_DIR=([^ ]+)") or "/run/user/1000"
+  local p = io.popen("ls " .. d .. "/sway-ipc.*.sock 2>/dev/null | head -1")
+  local sock = p and (p:read("*l") or "") or ""
+  if p then p:close() end
+  if sock == "" then return nil end
+  return d, sock
+end
+
+local function sway_ws(way, name)
+  local d, sock = sway_sock(way)
+  if not sock then
+    log("sway_ws: 没有 sway socket，跳过切 workspace %s", name)
+    return false
+  end
+  local cmd = string.format("XDG_RUNTIME_DIR=%s SWAYSOCK=%s timeout 5 swaymsg %s",
+    shq(d), shq(sock), shq("workspace " .. name))
+  local ok = popen_ok(cmd)
+  log("sway_ws -> workspace %s (%s)", name, ok and "ok" or "fail")
+  return ok and true or false
+end
+
 -- ── Wayland env ───────────────────────────────────────────────────────────
 -- 微信（box 用户）跑在 /run/user/1000 的 sway 上；grim 要连的就是那个 socket。
 -- 写死一处、另一处就 "failed to create display"，所以先探再定。
@@ -878,6 +903,17 @@ local function main()
   -- 启动对账只做一次（wayland 出现 + OCR 预热之后）。做完置 true，
   -- 之后完全交给红点上升沿，不重复打扰 bridge。
   local reconciled = false
+  -- 这是本进程自己切上去的前台（用户手动切的不动它，处理完也别把用户拽走）
+  local fg_on = false
+  local function fg_enter()
+    if fg_on then return end
+    if sway_ws(way, "1") then fg_on = true end
+  end
+  local function fg_leave()
+    if not fg_on then return end
+    sway_ws(way, "desk")
+    fg_on = false
+  end
   while true do
     -- 没人接 wayland（微信/会话没起）就只等，不猜、不报
     if not way then
@@ -927,15 +963,18 @@ local function main()
             if sq <= (st.seq or 0) then sq = (st.seq or 0) + 1 end
             st.seq, st.unread, st.last_key = sq, true, key
             save_state(st)
+            fg_enter()
             notify(st.n, "AT-SPI：文件传输助手未读角标 [" .. (arow.preview or "") .. "] @ " .. (arow.when or ""), st.seq)
             panel(st.n)
           elseif os.time() - last_notify >= RETRY_SEC then
+            fg_enter()
             notify(st.n, string.format("AT-SPI：未读角标还在（%ds 重叫 bridge）", RETRY_SEC), st.seq)
           end
         elseif st.unread then
           st.unread, st.last_key = false, key
           save_state(st)
           log("AT-SPI：未读角标消失 -> 重新武装（已报 %d）", st.n)
+          fg_leave()
         end
       else
       -- 兜底（a11y 不可用）：一级门：左栏「微信」图标上的红点数字（没有托盘可闪，从这里起手）
