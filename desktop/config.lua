@@ -369,7 +369,7 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 	-- 两个格子同时在架上，谁起来谁抢 DRM master，另一个起不来（单实例）。
 	if exists(env("DESKTOP_TETRIS_APP_CMD", "/opt/tetris/tetris.sh")) then
 		add_app({
-			name = "俄罗斯方块", kind = "tetris", meta = "方块", app = true, order = 90,
+			name = "俄罗斯方块", kind = "tetris", meta = "方块", app = true, order = 6,
 			cmd = env("DESKTOP_TETRIS_APP_CMD", "/opt/tetris/tetris.sh"),
 		})
 	end
@@ -584,7 +584,7 @@ if env("DESKTOP_APPS", "1") ~= "0" then
 	-- 没有本地预生成文件，换 IP/端口也不用重跑任何脚本。
 	-- 首页顺序由 order 决定（core/appreg.lua 按 (order, seq) 排），不是注册先后：
 	-- 遥控 5 / lite 10 / 音乐 20 / 微信 30 / 设置 40 / 浏览器 50 / 本机 60 / NAS 70，
-	-- 其余 app 排在后面（游戏 80、俄罗斯方块 90、hello 100、小白云 110、
+	-- 其余 app 排在后面（游戏 80、hello 100（demo 默认隐藏）、小白云 110、
 	-- 阅读器 120）。这里**不能**再用 last = true：那是「钉到整行最右、
 	-- 排在 U 盘之后」，设置要排第 4 就必须走 order。
 	add_app({ name = "设置", kind = "qr", order = 40 })
@@ -599,6 +599,10 @@ M.appreg = appreg
 M.apps_hidden_file = env("DESKTOP_APPS_HIDDEN",
 	(env("HOME", "/root")) .. "/.config/desktop/apps.hidden")
 appreg.load(M.apps_hidden_file)
+
+-- demo（hello 样板）默认收起：首次开机种下隐藏态（落盘到 apps.hidden），
+-- 之后用户自己 appreg.show("hello") 就真显示，不会被这里每次强行藏回去。
+if not exists(M.apps_hidden_file) and appreg.get("hello") then appreg.hide("hello") end
 
 -- 外部注册方：给一个 lua 文件，里面用传进来的 appreg 注册格子，
 -- 不用改这份 config（agent 按用户要求"加个图标"最省事的就是这条路）。
