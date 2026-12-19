@@ -327,3 +327,31 @@ ssh 129 'localedef -i en_US -f UTF-8 en_US.UTF-8; localedef -i zh_CN -f UTF-8 zh
 
 验收：`ssh 129 locale 2>&1 | head -3` 无警告；`locale -a | grep -E '^en_US|^zh_CN'` 有 `en_US.utf8` /
 `zh_CN.utf8`；`script -qc "ssh -t 129 'bash -ic true'" /dev/null` 无输出。
+
+## 12 给 129 编内核：就两步（2026-12-19）
+
+前提：`~/kernel/src/linux-7.2.12` 已补 `sun50i-h618-painet-p5.dts`（§1.2 末 / §1.3），
+config 用 `/x98-build/kbuild/.config`（除 `CONFIG_TUN=m` 外全驱动内建 =y，见 `x98h.md` §9.10/§9.11）。
+
+```sh
+cd /x98-build
+export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
+
+# 1) 常规内核：Image + modules（约 25 分钟，6 核）
+nohup make -C linux-7.2.12 O=/x98-build/kbuild -j6 Image modules > kbuild/build.log 2>&1 &
+
+# 2) dts 编译：出这张板子的 dtb
+make -C linux-7.2.12 O=/x98-build/kbuild dtbs
+```
+
+一步一产物：
+
+| 步 | 命令 | 产物 | 装到 129 |
+|---|---|---|---|
+| 1 常规内核 | `make … Image modules` | `arch/arm64/boot/Image`、`System.map`、`drivers/net/tun.ko` | `/boot/Image`、`/boot/System.map-7.2.12-x98`、tun.ko + depmod |
+| 2 dts 编译 | `make … dtbs` | `arch/arm64/boot/dts/allwinner/sun50i-h618-painet-p5.dtb` | `/boot/dtb/allwinner/sun50i-h618-painet-p5.dtb` |
+
+- 第二步**不能省**：7.2.12 树里没有 painet-p5 的 dts 就编不出来；用 6.18 的 dtb 顶着＝内核配置和
+  设备树不同步（WiFi/PHY/PMIC 这些节点对不上），不要那样跑。
+- 两步用同一个 `O=/x98-build/kbuild`，第 2 步会在第 1 步之后再跑（同时跑会抢 build 目录）。
+- 装完重启验：`ssh 129 'uname -r; ls -l /boot/dtb/allwinner/sun50i-h618-painet-p5.dtb'`。
