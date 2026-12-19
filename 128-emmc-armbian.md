@@ -202,3 +202,74 @@ pigz -9 -p$(nproc) -c 128-emmc.img > ~/128-emmc-armbian.img.gz
 **还原到另一台 H618**：`gzip -dc 128-emmc-armbian.img.gz | sudo dd of=/dev/sdX bs=4M conv=fsync`
 （或 `gunzip` 后 dd 到 SD/读卡器；eMMC 可用 SD 起机后 `dd if=… of=/dev/mmcblk2`）。注意 `armbianEnv.txt`
 里 `rootdev` 是 UUID，dd 复制后 UUID 不变，免改；换板要换 dtb（`fdtfile=`）。
+
+## 11 装完立刻要做的三件收尾（2026-12-19 晚上做的）
+
+盒子起来后（新 IP `192.168.1.129`，DHCP，和 SD 时代抢过），这三件不做就每回都绊一下：
+
+### 11.1 免密 + `ssh 129` 别名（本机 + 123 都装）
+
+```sh
+# 1) 129 上 authorized_keys（首次要密码 1234）
+PUB=$(cat ~/.ssh/id_ed25519.pub)
+sshpass -p 1234 ssh root@192.168.1.129 "mkdir -p /root/.ssh && chmod 700 /root/.ssh && \
+  grep -qF '$PUB' /root/.ssh/authorized_keys 2>/dev/null || echo '$PUB' >> /root/.ssh/authorized_keys; \
+  chmod 600 /root/.ssh/authorized_keys"
+
+# 2) ~/.ssh/config 追加 Host（本机 quqiufeng 和 root 的都要，两处共用同一把 id_ed25519）
+cat >> ~/.ssh/config <<'EOC'
+
+Host 129 x88 pro x88pro
+  HostName 192.168.1.129
+  User root
+  IdentityFile ~/.ssh/id_ed25519
+  IdentitiesOnly yes
+  PreferredAuthentications publickey
+  StrictHostKeyChecking no
+  UserKnownHostsFile /dev/null
+  LogLevel ERROR
+  ControlMaster auto
+  ControlPath ~/.ssh/cm/%r@%h:%p
+  ControlPersist 10m
+EOC
+```
+
+**注意 `~/.ssh/cm/` 的 ControlMaster 复用**：改过 config / 129 重装系统后要 `rm -f ~/.ssh/cm/root@192.168.1.129:22`
+再连，否则会拿旧 master 判断「已通」造成误判。123 那台也要装（同一把公钥 + 同一段 Host 块），不然从 123
+上 `ssh 129` 还会问密码。
+
+### 11.2 干掉 Armbian 首次登录向导（`.not_logged_in_yet`）
+
+症状：`ssh -t 129` 进去先弹 `armbian-firstlogin`（设 root 密码 / 建用户名 / 选 locale / 开无线），
+不走完连 shell 都没有。触发点是 `/etc/profile.d/armbian-check-first-login.sh` 看到 `/root/.not_logged_in_yet`
+就 `bash /usr/lib/armbian/armbian-firstlogin`（**只有控制台看这个文件，ssh 也看**）。手动跳过：
+
+```sh
+ssh 129 'set -e
+echo "root:1234" | chpasswd                                   # 沿用原密码，省得记新密码
+rm -f /etc/systemd/system/getty@.service.d/override.conf \
+      /etc/systemd/system/getty@tty1.service.d/override.conf \
+      /etc/systemd/system/serial-getty@.service.d/override.conf \
+      /etc/systemd/system/serial-getty@ttyGS0.service.d/override.conf
+systemctl daemon-reload
+rm -f /root/.not_logged_in_yet; sync'
+```
+
+验收：`ssh -t 129 'whoami; uname -r'` → `root` / `6.18.59-ophub`，无向导。
+（`armbian-firstlogin` 的退出码 trap 只有在走完向导、`FIRSTLOGIN_SUCCESS=1` 时才删标记，所以断电/中断
+会靠 `.not_logged_in_yet` 留着重跑——我们直接删掉标记 + 手动做了它该做的事。）
+
+### 11.3 补 locale：`bash -ic` 报 `cannot change locale (en_US.UTF-8)`
+
+症状：`ssh 129` 进去每条 bash 命令都刷
+`bash: warning: setlocale: LC_CTYPE: cannot change locale (en_US.UTF-8): No such file or directory`。
+`/etc/default/locale` 写的是 `en_US.UTF-8`，但 `/usr/lib/locale/locale-archive` 只剩 C/C.utf8（18:54 那次
+locale 重建没带上 en_US）。**不要跑 `locale-gen`**（它按 `/etc/locale.gen` 生成全部 500+ 个 locale，H618 上
+要很久还会刷 `curl` 日志），直接补这两个：
+
+```sh
+ssh 129 'localedef -i en_US -f UTF-8 en_US.UTF-8; localedef -i zh_CN -f UTF-8 zh_CN.UTF-8; ls -l /usr/lib/locale/locale-archive'
+```
+
+验收：`ssh 129 locale 2>&1 | head -3` 无警告；`locale -a | grep -E '^en_US|^zh_CN'` 有 `en_US.utf8` /
+`zh_CN.utf8`；`script -qc "ssh -t 129 'bash -ic true'" /dev/null` 无输出。
