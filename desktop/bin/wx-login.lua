@@ -1542,10 +1542,14 @@ local function main(argv)
   if st ~= "MAIN" then
     emit("wait", { state = st, msg = "等手机上点确认" })
     while os.time() < deadline do
-      sleep(2.0)
-      -- 登录成功那一刻窗口从 280x380 卡片变成铺满左半屏的主界面，
-      -- 尺寸变了位置还停在左列正中（500,530）→ 每轮先摆回左列整格。
-      if not ppm_in then place_win(wechat_win()) end
+      -- 摆位每 0.1s 一次、抓屏探测仍是 2s 一次。
+      -- 登录成功那一刻 Qt 先把自己撑成主界面尺寸，位置却还停在左列正中
+      -- （500,530）→ 以前摆位跟着 2s 的抓屏轮询走，用户看到的就是
+      -- 「几秒后窗口才靠左对齐、中间压着 lite」（2026-12-19 报的回归）。
+      for _ = 1, 20 do
+        if not ppm_in then place_win(wechat_win()) end
+        sleep(0.1)
+      end
       local s2 = probe_frame(W, H, ppm_in)
       st = s2.state
       if st ~= last then
