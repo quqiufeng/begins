@@ -233,13 +233,29 @@ fi
 
 # mpv 偶发段错误（vo/panfrost）时自动重启，别让音乐直接断在那里；
 # 正常退出（桌面 IPC quit / 歌单放完 loop）退出码 0，不进重启分支。
+# ---- 上屏后端：有合成器（sway）在就让它画 ----
+# 2026-12-12 起桌面是 sway 的 wayland 客户端，DRM master 在 sway 手里；
+# 走 --gpu-context=drm 会 EBUSY 重试 750×20ms=15s 然后 modeset -EPERM 直接退，
+# 音乐就是「点了没反应 + 屏上还是桌面」（2026-12-19 实测 /tmp/kmsflip.log）。
+# 所以：sway 的 wayland socket 在 → 走 wayland 后端当它的客户端；
+# 没有合成器（老 KMS 桌面/121 直出）才退回原来的 DRM 直出。
+WL_SOCK=${MUSIC_WL_SOCK:-/run/user/1000/wayland-1}
+if [ -S "$WL_SOCK" ]; then
+	export XDG_RUNTIME_DIR=${MUSIC_XDG_RUNTIME_DIR:-$(dirname "$WL_SOCK")}
+	export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-$(basename "$WL_SOCK")}
+	VO_ARGS="--vo=gpu --gpu-context=wayland"
+	MODE_ARG=
+else
+	VO_ARGS="--vo=gpu --gpu-context=drm"
+fi
+
 tries=0
 # 起 mpv 前确认本轮开机 USB DAC 真的放过电（详见 audio-ensure.sh 注释）。
 # 只做一次：mpv 崩溃重启的循环里不必再复检。
 [ -x /opt/player/audio-ensure.sh ] && /opt/player/audio-ensure.sh
 while :; do
 raise_usb_vol
-mpv --no-config --vo=gpu --gpu-context=drm $MODE_ARG $GPU_FLAGS --fs --osc=no \
+mpv --no-config $VO_ARGS $MODE_ARG $GPU_FLAGS --fs --osc=no \
 	--scale="$SCALE" \
 	$AO_ARGS --volume="$VOL" \
 	--http-header-fields="$AUTH" \
