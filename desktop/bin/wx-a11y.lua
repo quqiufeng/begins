@@ -29,7 +29,7 @@ M.schema = {
     parameters = {
         type = "object",
         properties = {
-            action = { type = "string", enum = { "apps", "tree", "find", "act", "text", "rect" },
+            action = { type = "string", enum = { "apps", "tree", "find", "act", "text", "rect", "settext" },
                 description = "apps(默认)/tree/find/act/text/rect" },
             app = { type = "string", description = "应用名子串（选中第一个匹配），如 wechat" },
             pid = { type = "number", description = "应用 pid（比 app 准；两者都给时 pid 优先）" },
@@ -80,6 +80,7 @@ local CDEFS = {
     "typedef struct _AtspiComponent AtspiComponent;",
     "typedef struct _AtspiAction AtspiAction;",
     "typedef struct _AtspiText AtspiText;",
+    "typedef struct _AtspiEditableText AtspiEditableText;",
     "typedef struct _AtspiStateSet AtspiStateSet;",
     "typedef struct _AtspiRect { int x; int y; int width; int height; } AtspiRect;",
     "int atspi_init(void);",
@@ -100,6 +101,8 @@ local CDEFS = {
     "char *atspi_action_get_action_name(AtspiAction *obj, int i, GError **error);",
     "int atspi_action_do_action(AtspiAction *obj, int i, GError **error);",
     "char *atspi_text_get_text(AtspiText *obj, int start, int end, GError **error);",
+    "AtspiEditableText *atspi_accessible_get_editable_text_iface(AtspiAccessible *obj);",
+    "int atspi_editable_text_set_text_contents(AtspiEditableText *obj, const char *s, GError **error);",
     "void g_free(void *p);",
     "void g_error_free(GError *e);",
 }
@@ -127,6 +130,7 @@ local function ensure_ffi()
         "atspi_accessible_get_state_set", "atspi_state_set_contains",
         "atspi_component_get_extents", "atspi_action_get_n_actions",
         "atspi_action_get_action_name", "atspi_action_do_action", "atspi_text_get_text",
+        "atspi_accessible_get_editable_text_iface", "atspi_editable_text_set_text_contents",
     }
     for _, n in ipairs(fns) do C[n] = lib[n] end
     C.g_free = glib.g_free
@@ -708,6 +712,28 @@ actions.text = function(args)
     if em then return "a11y text 失败: " .. em end
     local s = take_str(p) or ""
     return s
+end
+
+-- settext：把文本写进可编辑控件（微信输入框 role=text 有 EditableText 接口）。
+-- 后台模式发消息靠它：不聚焦窗口、不点鼠标、不 wtype（wtype 只能打焦点窗口，
+-- 聚焦 WeChat 会把 workspace 切回 1 = 前台）。写完再用 act 点 Send 按钮。
+actions.settext = function(args)
+    if not args.path and not args.role and not args.name then
+        return "a11y settext: 需要 path 或 role/name 之一"
+    end
+    local t, err = resolve_target(args)
+    if not t then return err end
+    local eiface = C.atspi_accessible_get_editable_text_iface(t.acc)
+    if eiface == nil then
+        return ("a11y settext: %s %s 没有 EditableText 接口（role=%s）"):format(
+            t.path, quote(get_name(t.acc)), get_role(t.acc))
+    end
+    local e = new_err()
+    local ok = C.atspi_editable_text_set_text_contents(eiface, tostring(args.text or ""), e)
+    local em = err_msg(e)
+    if em then return "a11y settext 失败: " .. em end
+    return ("a11y settext: %s %s -> %s（%dB）"):format(t.path, quote(get_name(t.acc)),
+        ok ~= 0 and "ok" or "false", #tostring(args.text or ""))
 end
 
 -- 逻辑 rect → 真实屏幕像素 rect（含中心点）
