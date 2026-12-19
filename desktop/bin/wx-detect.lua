@@ -804,6 +804,56 @@ local function startup_reconcile(way, st)
   panel(st.n)
 end
 
+
+-- ── AT-SPI 主路：读会话行的未读角标 ──────────────────────────────────────
+-- 微信退到 desk workspace（后台模式）时 grim 抓到的是桌面，像素红点/OCR 全瞎；
+-- AT-SPI 树照样可读，后台模式只能靠这条。a11y 读不到（可用=false）才落回像素门。
+local A11Y_MOD = nil
+local function a11y_mod()
+  if A11Y_MOD ~= nil then return A11Y_MOD or nil end
+  local ok, m = pcall(dofile, "/opt/desktop/bin/wx-a11y.lua")
+  A11Y_MOD = (ok and m) or false
+  if not A11Y_MOD then log("a11y 加载失败 -> 退回像素红点门") end
+  return A11Y_MOD or nil
+end
+
+-- 目标会话行（第一行是 File Transfer/文件传输助手 的 list item）：
+-- name 由 "\n" 分段 = 名字 | Pinned to top | [未读数] | 预览 | 时间 |
+local function a11y_target_row()
+  local m = a11y_mod()
+  if not m or not m.locate_all then return nil end
+  local ok, list = pcall(m.locate_all, { app = "wechat", role = "list item",
+                                         showing = true, max = 8000, depth = 30 })
+  if not ok or type(list) ~= "table" or #list == 0 then return nil end
+  for _, r in ipairs(list) do
+    if r.cx and r.cx < 400 then
+      local nm = tostring(r.name or "")
+      local lines = {}
+      for seg in nm:gmatch("[^\n]+") do lines[#lines + 1] = seg end
+      local first = (lines[1] or ""):lower()
+      if first:find("file transfer", 1, true) or lines[1] == "文件传输助手" then
+        local badge, preview, when = false, "", ""
+        for i, seg in ipairs(lines) do
+          if i == 1 then
+            -- 第一行就是会话名，不是预览
+          elseif seg:match("^%s*%[%d+%+?%]%s*$") then
+            badge = true
+          elseif seg:match("^%d%d?:%d%d$") or seg == "Yesterday"
+                 or seg:match("^%d%d:%d%d$") then
+            when = seg
+          elseif seg == "Pinned to top" or seg == "Mute Notifications" then
+            -- 元信息，跳过
+          elseif not seg:match("^%s*$") and preview == "" then
+            preview = seg
+          end
+        end
+        return { badge = badge, preview = preview, when = when }
+      end
+    end
+  end
+  return nil
+end
+
 -- ── 主循环 ────────────────────────────────────────────────────────────────
 local function main()
   local st = load_state()
@@ -864,7 +914,31 @@ local function main()
     end
 
     if way then
-      -- 一级门：左栏「微信」图标上的红点数字（没有托盘可闪，从这里起手）
+      -- 主路：AT-SPI。微信藏在后台时 grim 抓到的是桌面，像素门必漏，所以先走 a11y。
+      local arow = a11y_target_row()
+      if arow then
+        -- key = 时间|预览|角标：角标清不掉（后台没开聊天窗）也不会重复报同一行
+        local key = (arow.when or "") .. "|" .. (arow.preview or "") ..
+                    "|" .. (arow.badge and "1" or "0")
+        if arow.badge then
+          if st.last_key ~= key then
+            st.n = st.n + 1
+            local sq = os.time()
+            if sq <= (st.seq or 0) then sq = (st.seq or 0) + 1 end
+            st.seq, st.unread, st.last_key = sq, true, key
+            save_state(st)
+            notify(st.n, "AT-SPI：文件传输助手未读角标 [" .. (arow.preview or "") .. "] @ " .. (arow.when or ""), st.seq)
+            panel(st.n)
+          elseif os.time() - last_notify >= RETRY_SEC then
+            notify(st.n, string.format("AT-SPI：未读角标还在（%ds 重叫 bridge）", RETRY_SEC), st.seq)
+          end
+        elseif st.unread then
+          st.unread, st.last_key = false, key
+          save_state(st)
+          log("AT-SPI：未读角标消失 -> 重新武装（已报 %d）", st.n)
+        end
+      else
+      -- 兜底（a11y 不可用）：一级门：左栏「微信」图标上的红点数字（没有托盘可闪，从这里起手）
       if not grab(way, RAIL_X, RAIL_Y, RAIL_W, RAIL_H, TMP) then
         log("grim 失败 -> 重探 wayland")
         way = nil
@@ -945,6 +1019,7 @@ local function main()
           end
         end
       end
+      end   -- if arow then ... else（像素兜底）
     end
 
     -- 首选：等 AT-SPI 事件（最多 POLL_MS）；没事件就是兜底轮询照旧跑一遍。
