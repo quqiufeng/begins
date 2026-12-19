@@ -692,6 +692,18 @@ local function lock_take()
   lock_fd, lock_held = fd, true
 end
 
+-- 放下注入锁。锁只该罩住「一串注入」那几秒；OCR / a11y 扫树 / 等界面这些
+-- 长活儿（盒上实测 10~27s）攥着不放，别的 wx 进程（bridge 的 send）就会在
+-- vm() 里干等 LOCK_WAIT —— 2026-12-19 日志实证：sweep 13:00:18 双击 rail 后
+-- 带着锁 OCR 了 27s，13:00:34 的 send 一直等到 13:00:49 才打出 click（15s 空档）。
+local function lock_release()
+  if lock_fd then
+    ffi.C.flock(lock_fd, 8)      -- LOCK_UN
+    ffi.C.close(lock_fd)
+  end
+  lock_fd, lock_held = nil, false
+end
+
 -- 追加一行给常驻 vmoused，然后轮询到队列被吃干净（不是固定延时）
 local function vm(line, timeout_ms)
   lock_take()
@@ -1123,9 +1135,12 @@ local function toolbar(img, sb)
   if not besty or bestn < 6 then return nil end
   -- 在图标行上下各取几行做「列投影」，簇边界更稳
   local cols = {}
+  -- 下界夹到 img.h-1：besty 可能落在最后一行（img.h-3），besty+10 越界后
+  -- img.px 返回 nil -> `nil < 170` 直接报错（2026-12-19 窗口挪到 640,0 后
+  -- 缓存键不匹配、重测几何时踩到，sweep 整个崩掉）。
   for x = x0, x1 do
     local n = 0
-    for y = besty - 10, besty + 10 do
+    for y = math.max(besty - 10, 0), math.min(besty + 10, img.h - 1) do
       if img.px(img, x, y) < 170 then n = n + 1 end
     end
     cols[x] = n
@@ -3415,28 +3430,39 @@ function M.sweep(max_rounds)
     entered = true
     trace("sweep：双击 rail 第一个图标（%s，%d,%d via %s）", why, px, py, how)
     ffi.C.usleep(900000)
+    lock_release()      -- 别攥着锁做后面的 OCR / 像素扫（见 lock_release 注释）
     return true
   end
 
-  -- OCR 会话列名字（只取行上半部，别被消息预览里的「文件传输助手」骗了）
+  -- OCR 会话列名字（只取行上半部，别被消息预览里的「文件传输助手」骗了）。
+  -- 按行懒加载（2026-12-19）：以前一次 OCR 整列 20 行（310x1300），盒上实测
+  -- 10~27s，而且这整个进程同时攥着注入锁 → 别的进程干等 15s。现在只在真要
+  -- 判某一行时才 OCR 那一行（310x65，约 0.5s），命中后进 names 缓存。
   local function read_names(img)
     local nrows = math.max(1, math.min(20, math.floor((img.h - row_y0) / G.ROW_H)))
     local ocr_x = G.LIST_X0 + 44
-    local bs = ocr_boxes(r.x + ocr_x, r.y + row_y0,
-                         (G.LIST_X1 - G.LIST_X0 - 44), G.ROW_H * nrows, "sweep")
-    if not bs then return nil end
-    local names = {}
-    for _, b in ipairs(bs) do
-      if b.sx >= r.x + ocr_x then
-        local rel = b.sy - (r.y + row_y0)
-        local i = math.floor(rel / G.ROW_H)
-        local t = (b.text or ""):lower():gsub("%s+", "")
-        if t ~= "" and i >= 0 and i < nrows and (rel % G.ROW_H) < G.ROW_H * 0.55 then
-          names[i] = (names[i] or "") .. t
+    local ocr_w = G.LIST_X1 - G.LIST_X0 - 44
+    local cache = {}
+    return setmetatable(cache, { __index = function(t, i)
+      local acc = ""
+      if type(i) == "number" and i >= 0 and i < nrows then
+        local ry = row_y0 + i * G.ROW_H
+        local bs = ocr_boxes(r.x + ocr_x, r.y + ry, ocr_w, G.ROW_H, "sweep")
+        if bs then
+          for _, b in ipairs(bs) do
+            if b.sx >= r.x + ocr_x then
+              local rel = b.sy - (r.y + ry)
+              local s = (b.text or ""):lower():gsub("%s+", "")
+              if s ~= "" and rel >= 0 and rel < G.ROW_H * 0.55 then
+                acc = acc .. s
+              end
+            end
+          end
         end
       end
-    end
-    return names
+      t[i] = acc
+      return acc
+    end })
   end
   -- 目标行认法：名字里任何一段关键词还在就算；OCR 认不出时用头像像素兜底
   local function target_row(img, names, i)
@@ -3481,8 +3507,9 @@ function M.sweep(max_rounds)
     if not img then ok, why = false, "grab-failed"; break end
     -- ② OCR 会话列名字（第 1 行按用户口径优先判；整列 ≤20 行是兜底：lite 实测服务
     -- 通知能排到第 13 行，只看第 1 行会永远扫不到它那份红角标 → still-red）。
+    if not ocr() then ok, why = false, "no-ocr"; break end
     local names = read_names(img)
-    if not names then ok, why = false, "no-ocr"; break end
+    local nrows = math.max(1, math.min(20, math.floor((img.h - row_y0) / G.ROW_H)))
     local is_target = function(i) return target_row(img, names, i) end
     -- 这一行是不是当前已打开的会话（微信给选中行铺绿底）——已打开的会话没有红角标
     local function row_open(i)
@@ -3500,7 +3527,9 @@ function M.sweep(max_rounds)
     local function click_row(i)
       local cx = r.x + math.floor((G.LIST_X0 + G.LIST_X1) / 2)
       local cy = r.y + row_y0 + i * G.ROW_H + math.floor(G.ROW_H / 2)
-      return M.click(cx, cy, "row")
+      local okk = M.click(cx, cy, "row")
+      lock_release()
+      return okk
     end
 
     -- ③ 第 1 行（搜索框下第一格）按用户口径优先判

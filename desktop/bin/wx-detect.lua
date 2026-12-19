@@ -74,7 +74,7 @@ local AVA_GREEN_RATIO = 0.30      -- 头像槽绿占比 ≥30% 认（实测 48.1
 local AVA_GREEN_MAX   = 0.05      -- ≤5% 明确不是（照片头像实测精确 0）
 local NAME_GREEN_MAX  = 0.10      -- 名字区绿 ≤10% 才认（实测 0.53%；整行选中会满绿）
 
-local POLL_MS    = tonumber(env("WX_POLL_MS")) or 2000   -- 采样周期
+local POLL_MS    = tonumber(env("WX_POLL_MS")) or 1000   -- 采样周期（2026-12-19: 2000→1000，CONFIRM=2 下发现延迟 4s→2s）
 -- 角标一直亮、但 bridge 那边没成功（取不到正文/投不出去）时，隔这么久再 append
 -- 一条**同一个 n** 的事件行把 bridge 再叫起来一次。bridge 的游标是「成功才推进」，
 -- 所以同 n 重投在没有失败的情况下是无害的空转；有失败时它就是重试开关。
