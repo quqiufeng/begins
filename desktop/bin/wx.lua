@@ -3506,18 +3506,25 @@ function M.sweep(max_rounds)
     --    既定位不到文件传输助手、又把未读数字直接消掉。所以本轮先不双击：
     --    直接看第二列第二行（搜索框下第 2 格）——是文件传输助手且带红底白字
     --    → 直接交 bridge（它自己 M.open 进对话框），不点任何行。
+    -- 只查首行（搜索框下第 1 格）和它下面那一格：目标行不在前两格就别指望
+    -- 这一步能省，直接走双击 rail 的正路。以前的坑：只查 i=1（第 2 格）时，
+    -- 文件传输助手正好在第 1 格就漏判 → 白双击一次 rail（2026-12-19 14:27）。
     do
-      local has2, n2 = row_badge(img0, row_y0 + G.ROW_H)
-      if has2 then
-        local names0 = read_names(img0)
-        if names0 and target_row(img0, names0, 1) then
-          info.target_red = true
-          trace("sweep：第 %d 轮 第 2 行「%s」是文件传输助手且带红 n=%d -> 交 bridge（不双击 rail）",
-                round, names0[1] or "?", n2)
-          ok, why = true, string.format("target-red row=2 n=%d", n2)
-          break
+      local names0 = nil
+      for i = 0, 1 do
+        local hasb, nb = row_badge(img0, row_y0 + i * G.ROW_H)
+        if hasb then
+          names0 = names0 or read_names(img0)
+          if names0 and target_row(img0, names0, i) then
+            info.target_red = true
+            trace("sweep：第 %d 轮 第 %d 行「%s」是文件传输助手且带红 n=%d -> 交 bridge（不双击 rail）",
+                  round, i + 1, names0[i] or "?", nb)
+            ok, why = true, string.format("target-red row=%d n=%d", i + 1, nb)
+            break
+          end
         end
       end
+      if info.target_red then break end
     end
     -- ① 双击 rail 第一个图标（聊天 tab，红点画在它右上角）→ 最新会话顶到第二列首行
     if not rail_dclick("进会话列表") then ok, why = false, "dclick-blocked"; break end
