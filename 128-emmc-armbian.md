@@ -165,7 +165,8 @@ sshpass -p 1234 ssh root@192.168.1.129 'findmnt -no SOURCE /; uname -r; lsblk -d
 
 ## 9 待收尾（可选）
 
-- 改 root 密码、塞 SSH 公钥、设静态 IP（现在 129 是 DHCP 拿的，和 SD 时代的 IP 撞过）；
+- ~~改 root 密码、塞 SSH 公钥~~、设静态 IP（现在 129 是 DHCP 拿的，和 SD 时代的 IP 撞过）——
+  免密/`ssh 129` 已做，见 §11.1；root 密码沿用 `1234`；静态 IP 还没设；
 - 装桌面 + lite（照 123 那套五层：`/opt/desktop`、`/opt/player`、`/root/AGENTS*.md`）；
 - 确认 HDMI 输出（`card0-HDMI-A-1` 的 state/modes），必要时加 `video=`（128 的 painet 板上不要再用 `@60e`）。
 
