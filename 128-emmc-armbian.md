@@ -168,3 +168,37 @@ sshpass -p 1234 ssh root@192.168.1.129 'findmnt -no SOURCE /; uname -r; lsblk -d
 - 改 root 密码、塞 SSH 公钥、设静态 IP（现在 129 是 DHCP 拿的，和 SD 时代的 IP 撞过）；
 - 装桌面 + lite（照 123 那套五层：`/opt/desktop`、`/opt/player`、`/root/AGENTS*.md`）；
 - 确认 HDMI 输出（`card0-HDMI-A-1` 的 state/modes），必要时加 `video=`（128 的 painet 板上不要再用 `@60e`）。
+
+## 10 把装好的 eMMC 打成镜像保存到 ~
+
+目标：留一份「eMMC 装好 Armbian 之后」的整盘镜像，以后别的 H618 盒子可 `dd` 直接复用。
+产物：`~/128-emmc-armbian.img.gz`（**1015M**），中间件在 `~/armbian-h618/128-emmc/`。
+
+```sh
+# 1) 取盘头 528M（MBR + eGON SPL + p1 vfat BOOT）。p1 起于扇区 32768，占 511M，到 527M 结束
+ssh root@192.168.1.129 'dd if=/dev/mmcblk2 bs=1M count=528 conv=sparse of=/root/head.img'
+# 2) 取 p2 的「已用块」镜像（e2image -ra 只搬 allocated block，其余留空洞）
+ssh root@192.168.1.129 'e2image -ra -f /dev/mmcblk2p2 /root/p2.img'
+# 3) tar -cS 保稀疏拉回本机（1.9G 真数据 ~32s）
+ssh root@192.168.1.129 'tar -cSf - -C /root head.img p2.img' | tar -xSf - -C ~/armbian-h618/128-emmc
+# 4) 拼成整盘（稀疏，只占 2.4G 磁盘），p2 起点 = 1081344 扇区 = 528MiB
+dd if=head.img of=128-emmc.img bs=1M conv=sparse
+dd if=p2.img  of=128-emmc.img bs=1M seek=528 conv=sparse
+# 5) pigz -9（多核，比 -1 小 30%）
+pigz -9 -p$(nproc) -c 128-emmc.img > ~/128-emmc-armbian.img.gz
+```
+
+验收：`sfdisk -d` 两个分区在；`dd if=… bs=1 skip=8192 count=4` = `16 00 00 ea`（eGON.BT0）；
+`losetup -fP` 后 `blkid` 见 `BOOT_EMMC` + `ROOTFS_EMMC`，`armbianEnv.txt` 里
+`fdtfile=sun50i-h618-painet-p5.dtb`、`rootdev=UUID=3c9dcdab-…`（与分区块一致）。
+
+**两个坑（这次踩了，镜像从 1015M 变 1564M）**：
+1. **别把临时镜像写进被备份的 fs 里**。`e2image` 读的是活着的 `/dev/mmcblk2p2`，`/root/head.img`(528M)+
+   `/root/p2.img`(1.9G) 会被自己一起照进去，rootfs 从 1.9G 涨到 ~3.8G。要么先删再打，要么暂存到
+   `mount -t tmpfs -o size=2300M tmpfs /mnt/stage`（4G 内存放得下 1.8G 真数据），打完 `umount` 走人。
+2. **压缩档位**：`pigz -1` 很快但只压到 1564M；`pigz -9` 压到 **1015M**（源厂 `backup.gz` 885M，差在
+   我们的 rootfs 实际内容 1.9G、比厂家的 SD 镜像大一点点）。
+
+**还原到另一台 H618**：`gzip -dc 128-emmc-armbian.img.gz | sudo dd of=/dev/sdX bs=4M conv=fsync`
+（或 `gunzip` 后 dd 到 SD/读卡器；eMMC 可用 SD 起机后 `dd if=… of=/dev/mmcblk2`）。注意 `armbianEnv.txt`
+里 `rootdev` 是 UUID，dd 复制后 UUID 不变，免改；换板要换 dtb（`fdtfile=`）。
