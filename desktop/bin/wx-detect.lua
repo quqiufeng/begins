@@ -40,6 +40,16 @@ struct pollfd { int fd; short events; short revents; };
 struct timeval { long tv_sec; long tv_usec; };
 struct sockaddr_un { sa_family_t sun_family; char sun_path[108]; };
 int      mkdir(const char *pathname, unsigned int mode);
+int      pipe(int fds[2]);
+int      fork(void);
+int      dup2(int oldfd, int newfd);
+int      close(int fd);
+int      read(int fd, void *buf, size_t count);
+int      execlp(const char *file, const char *arg, ...);
+int      fcntl(int fd, int cmd, ...);
+int      gettimeofday(struct timeval *tv, void *tz);
+int      waitpid(int pid, int *status, int options);
+void     _exit(int status);
 ]]
 
 local env = os.getenv
@@ -125,6 +135,133 @@ local function write_file(p, s)
 end
 
 local function sleep_ms(ms) C.poll(nil, 0, ms) end
+
+local function now_ms()
+  local tv = ffi.new("struct timeval")
+  C.gettimeofday(tv, nil)
+  return tonumber(tv.tv_sec) * 1000 + math.floor(tonumber(tv.tv_usec) / 1000)
+end
+
+-- ── AT-SPI 事件触发（2026-12-19，用户口径「事件驱动做首选，轮询做兜底」）──────
+-- sway 里微信是 Qt 应用，无障碍事件走 at-spi 总线（org.a11y.atspi.Event.Object）。
+-- 这里 fork 一个 dbus-monitor 订 TextChanged/NameChanged/ChildrenChanged 那一类
+-- 「内容变了」的信号（StateChanged 是 Qt 的噪声风暴 140/s，丢掉），有信号就把
+-- 主循环从 poll 里提前叫醒立刻走一遍红点门；没有信号就照旧按 POLL_MS 轮询，
+-- 所以 monitor 挂了/总线没起也不影响功能（启动日志会写一行状态）。
+local EV_BUDDY = "AT-SPI 事件"
+local ev_fd, ev_pid, ev_tail, ev_last = nil, nil, "", 0
+local ev_min_gap = 120   -- 两次事件唤醒的最小间隔，防多信号同时到达空转
+
+local function ev_kill()
+  if ev_pid then
+    os.execute("kill " .. tostring(ev_pid) .. " 2>/dev/null")
+    local st = ffi.new("int[1]")
+    C.waitpid(ev_pid, st, 1)   -- WNOHANG，不阻塞
+    ev_pid = nil
+  end
+  if ev_fd then C.close(ev_fd) ev_fd = nil end
+  ev_tail = ""
+end
+
+local function ev_spawn()
+  if ev_fd then return true end
+  local fds = ffi.new("int[2]")
+  if C.pipe(fds) ~= 0 then return false end
+  local pid = C.fork()
+  if pid < 0 then C.close(fds[0]) C.close(fds[1]) return false end
+  if pid == 0 then
+    C.close(fds[0])
+    C.dup2(fds[1], 1)
+    C.close(fds[1])
+    local bus = (env("XDG_RUNTIME_DIR") or "/run/user/1000") .. "/at-spi/bus"
+    C.execlp("dbus-monitor", "dbus-monitor", "--address", "unix:path=" .. bus,
+             "type=signal,interface=org.a11y.atspi.Event.Object", ffi.cast("void *", nil))
+    C._exit(127)
+  end
+  C.close(fds[1])
+  ev_fd, ev_pid, ev_tail = fds[0], pid, ""
+  -- O_NONBLOCK（F_SETFL=4, O_NONBLOCK=0x800）。varargs 必须显式 cast 成 int：
+  -- 直接传 Lua number 会被当 double 塞进寄存器，fcntl 读到的低 32 位是 0（实测
+  -- getfl 一直是 0，read 阻塞死主循环）。
+  local fl = tonumber(C.fcntl(ev_fd, 3)) or 0
+  local rc = C.fcntl(ev_fd, 4, ffi.cast("int", bit.bor(fl, 0x800)))
+  if rc ~= 0 then
+    log("%s: fcntl O_NONBLOCK 失败 rc=%d -> 不订事件，退纯轮询", EV_BUDDY, rc)
+    ev_kill()
+    return false
+  end
+  log("%s: 订阅 at-spi（pid=%d）", EV_BUDDY, pid)
+  return true
+end
+
+-- 读回 monitor 的输出：返回 true = 有「内容变了」类信号
+local function ev_drain()
+  local buf = ffi.new("char[8192]")
+  local hit = false
+  for _ = 1, 8 do
+    local k = C.read(ev_fd, buf, 8192)
+    if k == nil or k <= 0 then break end
+    ev_tail = ev_tail .. ffi.string(buf, k)
+    local last = 1
+    while true do
+      local nl = ev_tail:find("\n", last, true)
+      if not nl then break end
+      local line = ev_tail:sub(last, nl - 1)
+      last = nl + 1
+      -- 只看信号头那一行里的 member=…
+      local m = line:match("member=([A-Za-z]+)")
+      if m == "TextChanged" or m == "NameChanged" or m == "ChildrenChanged" then
+        hit = true
+      end
+    end
+    ev_tail = ev_tail:sub(last)
+    if #ev_tail > 8192 then ev_tail = "" end
+  end
+  return hit
+end
+
+-- 等下一个事件，最多 ms 毫秒（= 兜底轮询周期）。返回 true 表示被事件叫醒。
+local function ev_wait(ms)
+  if not ev_fd then
+    if ev_pid then  -- 上一轮 monitor 挂了，收尸后重来
+      local st = ffi.new("int[1]")
+      C.waitpid(ev_pid, st, 1)
+      ev_pid = nil
+    end
+    sleep_ms(ms)
+    return false
+  end
+  local deadline = now_ms() + ms
+  local pfd = ffi.new("struct pollfd[1]")
+  while true do
+    local left = deadline - now_ms()
+    if left <= 0 then return false end
+    pfd[0].fd = ev_fd
+    pfd[0].events = 1     -- POLLIN
+    pfd[0].revents = 0
+    local rc = C.poll(pfd, 1, left)
+    if rc < 0 then return false end
+    if rc == 0 then return false end
+    local re = pfd[0].revents
+    if re == 0 then
+      -- 什么都没有，重算剩余时间
+    elseif bit.band(re, 1) ~= 0 then
+      if ev_drain() then
+        local t = now_ms()
+        if t - ev_last >= ev_min_gap then
+          ev_last = t
+          return true
+        end
+      end
+    end
+    if bit.band(re, 24) ~= 0 then   -- POLLERR(8)|POLLHUP(16)
+      log("%s: monitor 退出（revents=%d）-> 回退纯轮询", EV_BUDDY, re)
+      ev_kill()
+      sleep_ms(math.min(200, ms))
+      return false
+    end
+  end
+end
 
 local function shq(s) return "'" .. tostring(s):gsub("'", "'\\''") .. "'" end
 
@@ -683,6 +820,7 @@ local function main()
   -- 文件时也快（两进程共享只读页）。
   -- 名字门不是必需的（判不出就放行），所以预热失败也不退出，只记一行。
   local way, red_run, said_noway, gate, warmed = nil, 0, false, nil, false
+  local last_ev_try = 0
   -- 名字门只在 red 上升沿做一次（要抓会话第一行），红点一直亮就复用缓存。
   local last_dots = 0
   -- sweep（消数字+认目标行）上次跑的 epoch 秒；节流用。
@@ -717,6 +855,12 @@ local function main()
     if way and not reconciled then
       reconciled = true
       startup_reconcile(way, st)
+    end
+
+    -- 事件源：sway 会话起来了才去订阅（总线在 /run/user/1000 里）；挂了就每 5s 重试
+    if way and not ev_fd and now_ms() - (last_ev_try or 0) > 5000 then
+      last_ev_try = now_ms()
+      ev_spawn()
     end
 
     if way then
@@ -803,7 +947,15 @@ local function main()
       end
     end
 
-    sleep_ms(POLL_MS)
+    -- 首选：等 AT-SPI 事件（最多 POLL_MS）；没事件就是兜底轮询照旧跑一遍。
+    -- 打字时输入框每敲一个字都有 TextChanged，日志按 5s 节流，别把日志刷爆。
+    if ev_wait(POLL_MS) then
+      local t = os.time()
+      if t - (ev_log_last or 0) >= 5 then
+        ev_log_last = t
+        log("事件唤醒：at-spi 内容变化 -> 立刻过红点门")
+      end
+    end
   end
 end
 
