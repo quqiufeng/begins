@@ -27,13 +27,18 @@
 答案：「**换内核**：在 `~/kernel/src/linux-7.2.12` 上用树内 `defconfig-h618-x98h`」。121 的出厂 `6.18.59-ophub`
 也是**整套删掉换自编**——换基线是常规操作，不是禁区。`/etc/ophub-release` 是盒子在描述自己，**不是操作指南**。
 
-## 2 三台机器（别串台）
+## 2 四台机器（别串台）
 
 | | 主机 | SoC / 内核 | 屏 |
 |---|---|---|---|
 | 123 | `root@192.168.1.123` X98H | H618 / `7.2.12-x98`（自编，`/boot` **单槽 Image**，`boot.cmd` 写死无菜单） | BenQ 2560x1440@60 |
 | 121 | `root@192.168.1.121` X96Max | S905X2 / `7.2.12-x96-trim` | SONY 3840x2160 |
 | 125 | `root@192.168.1.125` X88 Pro X3 | S905X3 sm1 / 出厂 `6.18.37-ophub` | BenQ（`uEnv.txt` 必须保留 `video=HDMI-A-1:1920x1080@60e`） |
+| 129 | `root@192.168.1.129` **Painet P5**（原 128） | H618 / 出厂 `6.18.59-ophub`（eMMC，dtb `sun50i-h618-painet-p5.dtb`） | HDMI（不要写 `video=…@60e`） |
+
+129 硬件速记（详见 `128-emmc-armbian.md` §1）：PMIC AXP313a(i2c 0-0036)、`eth@5020000` RGMII + RTL8211F(phy@1)、
+eMMC 116.6G HS200、「WiFi 在 mmc1 且 dts 里 disabled（无 WiFi）」、蓝牙 brcm bcm43438-bt、Mali-G31 panfrost、
+cedrus `/dev/video0`、HDMI 出声卡 card0、IR、CEC、4GB/4 核。树 `linux-7.2.12` 原本**没有** painet-p5 dts（已补，见 §9）。
 
 125 注意：删掉 `uEnv.txt` 里的 `video=` → connector 假报 `disconnected`、`kmsdrm not available`；
 强推 `2560x1440@60e` → meson 拒 `User-defined mode not supported`，退 1024x768。

@@ -1,6 +1,6 @@
-# 128 盒子（H618）刷 Armbian 到 eMMC 全过程
+# 128 盒子（Painet P5 / H618）刷 Armbian 到 eMMC 全过程
 
-> 2026-12-19 实录。机器：局域网新盒子 **128**（全志 H618 / `sun50iw9p1` / 4GB / eMMC 116.6G），
+> 2026-12-19 实录。机器：局域网新盒子 **128**（板子 **Painet P5**，芯片全志 **H618** / `sun50iw9p1` / 4GB / eMMC 116.6G），
 > MAC `20:24:0b:14:4c:e3`，序列号 `ZXC12511040210`。出厂是伪装 Pixel 3 的 Android 12（`ro.boot.flash.locked=1`、
 > `veritymode=enforcing`、slot `_a`）。目标：**扔掉 Android，把 Armbian 装进 eMMC，不依赖 SD 卡启动**。
 > 结果：`/dev/mmcblk2p2` 114G 根、内核 `6.18.59-ophub`、IP `192.168.1.129`、ssh `root/1234`。
@@ -18,16 +18,52 @@ Android 备份（adb dd 逐分区）
 
 ## 1 先摸清机器（别照抄 123 的 dtb）
 
+### 1.1 板子型号（问「这是什么型号」时的答案）
+
+| 概念 | 值 | 说明 |
+|---|---|---|
+| **板子 / 盒子型号** | **Painet P5** | ophub 里 `MODEL_NAME='Painet P5'`、`BOARD='painet-p5'`、`MODEL_ID='w204'` |
+| 芯片 SoC 型号 | **Allwinner H618** | `SOC='h618'`、`FAMILY='sun50i-h616'`、`ro.soc.model=H618`（与 123 的 X98H 同芯片） |
+| dts compatible | `painet,p5` / `allwinner,sun50i-h618` | `cat /proc/device-tree/compatible` → `painet,p5 allwinner,sun50i-h618` |
+| 对应的 dtb | `sun50i-h618-painet-p5.dtb` | `/etc/ophub-release`: `FDTFILE='sun50i-h618-painet-p5.dtb'` |
+| 本机别名 / IP | 128 → 现 `192.168.1.129`（`ssh 129`） | hostname `armbian`，root 密码 `1234` |
+
+> **H618 是芯片，Painet P5 是板子。** H618 有一大堆板子（x98h / longanpi-3h / orangepi-zero3 /
+> transpeed-8k618-t / painet-p3 / painet-p5…），网卡 PHY、PMIC、WiFi 引脚各不同，所以**换板必须换 dtb**，
+> 不能因为「都是 H618」就抄 123 的 `sun50i-h618-x98h-100mb.dtb`（123 那块是 rmii 百兆，这里会黑屏）。
+> `sun50i-h618-painet-p3.dtb` 在本机 `/boot/dtb/allwinner/` 也在，但 129 是 p5。
+
+### 1.2 硬件档案（2026-12-19 实测，`ssh 129` 上取的）
+
 | 项 | 值 | 怎么拿的 |
 |---|---|---|
-| SoC | H618 / apollo / `sun50iw9p1` | `getprop ro.soc.model`、`/proc/device-tree` |
-| 内存 | 4GB（MemTotal 4003316 kB） | `getprop` / 上机后 `free` |
-| eMMC | `mmcblk0` 116.6G，userdata 111G | `adb shell` |
-| 网卡 | `eth@5020000` **RGMII + RTL8211F**（`phy_id=0x001cc916`） | vendor_boot 解出的 dts |
-| 电源 | `axp1530`（AXP313a 同族，镜像里都叫 axp313a） | dts |
-| adb | `adb connect 192.168.1.128:58778`，端口会变 | `avahi-browse -r _adb._tcp` 找 `adb-ZXC12511040210` |
+| 板子型号 | `Painet P5`（`compatible = "painet,p5","allwinner,sun50i-h618"`） | `cat /proc/device-tree/model` / `compatible` |
+| SoC | 全志 H618（`apollo` / `sun50iw9p1`），4×Cortex-A53 | `nproc`=4、`ro.soc.model` |
+| 内存 | 4GB（MemTotal 4003316 kB，`free` 3.8Gi） | `free -h` |
+| 序列号 / MAC | `ZXC12511040210` / `20:24:0b:14:4c:e3`（eth0 现跑出来是 `02:00:82:24:0a:2e`，Armbian 覆盖了 MAC） | `getprop`、`cat /sys/class/net/eth0/address` |
+| eMMC | `mmcblk2` 117GiB / 116.6G，HS200，型号串 `C09F00`（`/sys/block/mmcblk2/device/name`） | `dmesg \| grep mmc2` |
+| 存储分区 | p1 511M vfat `BOOT_EMMC`、p2 116.1G ext4 `ROOTFS_EMMC`（`/` 挂这里） | `lsblk -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT` |
+| 网卡 | `eth@5020000` **RGMII + RTL8211F**（`phy_id=0x001cc916`，PHY@1，mdio 挂在 eth 下） | vendor_boot 的 dts、`/sys/bus/mdio_bus/devices/*/phy_id` |
+| 电源 PMIC | **AXP313a**（i2c `0-0036`，驱动 `axp20x-i2c`，不是 rsb） | `dmesg \| grep axp20x`、`/sys/bus/i2c/devices/0-0036/name` |
+| GPU | Mali-G31（`panfrost`，`/dev/dri/renderD128`） | `ls /sys/class/drm` |
+| 硬解 | `cedrus` 视频引擎（`/dev/video0`） | `ls /dev/video*` |
+| 显示 | HDMI（`card0-HDMI-A-1`），dwc-hdmi v2.12a，出 `card0` 声卡 | `ls /sys/class/drm`、`/proc/asound/cards` |
+| 音频 | 只有 HDMI 一路（`cat /proc/asound/cards` → `0 [HDMI]`），无模拟/耳机 | |
+| 蓝牙 | Broadcom `bcm43438-bt`（hci_uart，`btrtl/btqca/btbcm`） | 6.18 上 `hci0` |
+| WiFi | **没有**：`mmc1`(SDIO) 的 `wifi@1` 在 dts 里 `status = "disabled"`，phy 也没跟 | dts / `ls /sys/class/net` |
+| 红外 | `sunxi-cir`（IR 接收） | dts |
+| CEC | `dw_hdmi_cec` → `/dev/cec0` | `ls /dev/cec*` |
+| USB | ehci/ohci + `phy-sun4i-usb`（OTG 口 = FEL 入口，`1f3a:efe8`） | 见 §5 |
+| 启动 | eMMC 单槽；`/boot`=`mmcblk2p1`，`armbianEnv.txt` 里 `fdtfile=allwinner/sun50i-h618-painet-p5.dtb` | `findmnt`、`cat /boot/armbianEnv.txt` |
+| 现役内核 | `6.18.59-ophub`（`#1 SMP PREEMPT_DYNAMIC Sun Nov 1 23:07:44 UTC 2026`） | `uname -r`/`uname -v` |
+| adb（Android 时代） | `adb connect 192.168.1.128:58778`，端口会变 | `avahi-browse -r _adb._tcp` 找 `adb-ZXC12511040210` |
 
 > `adb shell 'su -c id'` 报 `invalid uid/gid '-c'`，直接 `adb root` 即可。
+
+> **内核 dts 缺口（2026-12-19 已知）**：`~/kernel/src/linux-7.2.12` 树里原本**没有**
+> `sun50i-h618-painet-p5.dts`（只有 x98h/longanpi/orangepi/transpeed/yuzukihd）。已从 129 现役 dtb 反编译出
+> 2198 行 dts 补进 `arch/arm64/boot/dts/allwinner/sun50i-h618-painet-p5.dts` 并加进该目录 Makefile
+> （`dtc` 单独校验通过）。**给 129 换自编内核必须一起编这个 dtb**，否则只能拿 6.18 的 dtb 顶着。
 
 ## 2 备份原厂 Android（回滚的唯一保险）
 
