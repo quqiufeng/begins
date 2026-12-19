@@ -65,6 +65,23 @@ Android 备份（adb dd 逐分区）
 > 2198 行 dts 补进 `arch/arm64/boot/dts/allwinner/sun50i-h618-painet-p5.dts` 并加进该目录 Makefile
 > （`dtc` 单独校验通过）。**给 129 换自编内核必须一起编这个 dtb**，否则只能拿 6.18 的 dtb 顶着。
 
+### 1.3 dtb 是干什么的（这次为什么卡在这）
+
+- 内核 `Image` 是**通用**的，驱动靠 `compatible` 字符串匹配，不认识任何一块具体板子。
+- **板级差异全写在设备树里**：网卡是 RGMII 还是 RMII、PHY 挂在 mdio 的哪个地址、PMIC 型号
+  （这里 AXP313a）、eMMC 在 mmc2、哪个口是 HDMI、WiFi 在 mmc1 且 `status = "disabled"`、
+  IR/LED 的 GPIO……源文件是 `.dts`（文本），编译成 `.dtb`（二进制）。
+- 启动时 u-boot 把 dtb 读进内存并把地址传给内核，内核解析后按节点去 probe 驱动。
+  `/boot/armbianEnv.txt` 的 `fdtfile=allwinner/sun50i-h618-painet-p5.dtb` 就是「加载哪一份」的开关，
+  dtb 文件在 `/boot/dtb/allwinner/`（镜像自带几十张板子）。
+- 所以同一颗 H618 有很多板子（x98h / longanpi-3h / orangepi-zero3 / painet-p3 / painet-p5），
+  **驱动是同一套，差别只在 dtb**。
+- 这次踩的两个直接后果：
+  1. **黑屏**：镜像默认 `sun50i-h618-x98h-100mb.dtb`（`ethernet@5030000` rmii 百兆），而 129 是
+     `eth@5020000` rgmii + RTL8211F → dtb 不对，网卡/显示都不工作；换成 painet-p5 的 dtb 立刻正常（§4）。
+  2. **自编内核要自带这份 dtb**：`linux-7.2.12` 树里原本没有 `sun50i-h618-painet-p5.dts`，已补进
+     `arch/arm64/boot/dts/allwinner/` + Makefile（见上面「内核 dts 缺口」）；否则新内核没有这张板子的 dtb。
+
 ## 2 备份原厂 Android（回滚的唯一保险）
 
 脚本 `/tmp/bk128.sh`，产物 `~/backup-128/`（5.6G，**现已移到 NAS WebDAV `sata11-18072858035/backup-128`（`dav://192.168.1.53:5005/sata11-18072858035/backup-128`）**）：
