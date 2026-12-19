@@ -31,7 +31,7 @@ Android 备份（adb dd 逐分区）
 
 ## 2 备份原厂 Android（回滚的唯一保险）
 
-脚本 `/tmp/bk128.sh`，产物 `~/backup-128/`（5.6G）：
+脚本 `/tmp/bk128.sh`，产物 `~/backup-128/`（5.6G，**现已移到 NAS WebDAV `sata11-18072858035/backup-128`（`dav://192.168.1.53:5005/sata11-18072858035/backup-128`）**）：
 
 ```sh
 A="adb -s 192.168.1.128:58778"
@@ -50,7 +50,7 @@ echo ALLDONE
 
 - 24 个分区，`super.img` 3072M、`vcache.img` 2304M 是主体；日志出现 `ALLDONE` 才算完。
 - 校验：`boot_a.img` 头 `ANDROID!`，`vendor_boot_a.img` 头 `VNDRBOOT`。
-- 逐分区写回命令在 `~/backup-128/README.md`；写回用 `adb push` + `dd if=… of=/dev/block/by-name/<p>`（Android 下）。
+- 逐分区写回命令在 `backup-128/README.md`；写回用 `adb push` + `dd if=… of=/dev/block/by-name/<p>`（Android 下）。
 
 ## 3 拿镜像 + 写 SD 卡
 
@@ -160,8 +160,8 @@ sshpass -p 1234 ssh root@192.168.1.129 'findmnt -no SOURCE /; uname -r; lsblk -d
 ## 8 回滚回 Android（如需要）
 
 1. 拔掉 SD（或反过来，用 SD 起的 Linux 都行），让盒子进 Android 的 fastboot / 或直接进 Linux 用 `adb`/`dd`；
-2. 用 `~/backup-128/parts/*.img` 逐分区写回 `bootloader_a`、`boot_a`、`vendor_boot_a`、`env_a`、`super`、`vbmeta*` 等；
-3. `~/backup-128/README.md` 有逐条命令；原厂 `env_a` 里 `bootcmd=run setargs_nand boot_normal`。
+2. 用 `backup-128/parts/*.img` 逐分区写回 `bootloader_a`、`boot_a`、`vendor_boot_a`、`env_a`、`super`、`vbmeta*` 等；
+3. `backup-128/README.md` 有逐条命令；原厂 `env_a` 里 `bootcmd=run setargs_nand boot_normal`。
 
 ## 9 待收尾（可选）
 
@@ -169,10 +169,10 @@ sshpass -p 1234 ssh root@192.168.1.129 'findmnt -no SOURCE /; uname -r; lsblk -d
 - 装桌面 + lite（照 123 那套五层：`/opt/desktop`、`/opt/player`、`/root/AGENTS*.md`）；
 - 确认 HDMI 输出（`card0-HDMI-A-1` 的 state/modes），必要时加 `video=`（128 的 painet 板上不要再用 `@60e`）。
 
-## 10 把装好的 eMMC 打成镜像保存到 ~
+## 10 把装好的 eMMC 打成镜像保存（现放 NAS）
 
 目标：留一份「eMMC 装好 Armbian 之后」的整盘镜像，以后别的 H618 盒子可 `dd` 直接复用。
-产物：`~/128-emmc-armbian.img.gz`（**1015M**）。中间件（`~/armbian-h618/128-emmc/` 4.6G、`backup.img` 3.5G）已清，按下面命令可重做。
+产物：`~/128-emmc-armbian.img.gz`（**原 1015M，瘦身后 708M**，2026-12-19 已移到 NAS WebDAV `sata11-18072858035/backup-128`（`dav://192.168.1.53:5005/sata11-18072858035/backup-128`）/128-emmc-armbian.img.gz，md5 `7dbd28765d8f6f60fcbf930d355eff16`，`pigz -t` 通过）。中间件（`~/armbian-h618/128-emmc/` 4.6G、`backup.img` 3.5G）已清，按下面命令可重做。
 
 ```sh
 # 1) 取盘头 528M（MBR + eGON SPL + p1 vfat BOOT）。p1 起于扇区 32768，占 511M，到 527M 结束
