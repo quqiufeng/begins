@@ -172,7 +172,7 @@ sshpass -p 1234 ssh root@192.168.1.129 'findmnt -no SOURCE /; uname -r; lsblk -d
 ## 10 把装好的 eMMC 打成镜像保存到 ~
 
 目标：留一份「eMMC 装好 Armbian 之后」的整盘镜像，以后别的 H618 盒子可 `dd` 直接复用。
-产物：`~/128-emmc-armbian.img.gz`（**1015M**），中间件在 `~/armbian-h618/128-emmc/`。
+产物：`~/128-emmc-armbian.img.gz`（**1015M**）。中间件（`~/armbian-h618/128-emmc/` 4.6G、`backup.img` 3.5G）已清，按下面命令可重做。
 
 ```sh
 # 1) 取盘头 528M（MBR + eGON SPL + p1 vfat BOOT）。p1 起于扇区 32768，占 511M，到 527M 结束
