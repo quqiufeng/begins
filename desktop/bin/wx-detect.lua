@@ -36,6 +36,7 @@ int      connect(int fd, const void *addr, unsigned int addrlen);
 ssize_t  send(int fd, const void *buf, size_t len, int flags);
 ssize_t  recv(int fd, void *buf, size_t len, int flags);
 int      setsockopt(int fd, int level, int optname, const void *optval, unsigned int optlen);
+int      shutdown(int fd, int how);
 struct pollfd { int fd; short events; short revents; };
 struct timeval { long tv_sec; long tv_usec; };
 struct sockaddr_un { sa_family_t sun_family; char sun_path[108]; };
@@ -296,6 +297,31 @@ local function sway_ws(way, name)
   local ok = popen_ok(cmd)
   log("sway_ws -> workspace %s (%s)", name, ok and "ok" or "fail")
   return ok and true or false
+end
+
+-- 微信回后台 = 直投层（desktop）的活，不是我们硬切 desk：走它的自动化口
+-- click wx.hide，桌面自己决定回到哪（wx_hide -> 桌面 sway 客户端上屏 + 切 desk）。
+local DSOCK = env("DESKTOP_SOCK") or "/tmp/desktop-automation.sock"
+local function desk_click(id)
+  local fd = C.socket(1, 1, 0)                     -- AF_UNIX, SOCK_STREAM
+  if fd < 0 then return false end
+  local addr = ffi.new("struct sockaddr_un")
+  addr.sun_family = 1
+  ffi.copy(addr.sun_path, DSOCK)
+  if C.connect(fd, addr, ffi.sizeof(addr)) ~= 0 then C.close(fd); return false end
+  local line = string.format('{"cmd":"click","id":"%s"}\n', id)
+  C.send(fd, line, #line, 0)
+  C.shutdown(fd, 1)
+  local buf = ffi.new("char[?]", 65536)
+  local out = ""
+  while true do
+    local r = C.recv(fd, buf, 65536, 0)
+    if r <= 0 then break end
+    out = out .. ffi.string(buf, r)
+    if out:find("\n", 1, true) then break end
+  end
+  C.close(fd)
+  return out:find('"ok":true', 1, true) ~= nil, out
 end
 
 -- ── Wayland env ───────────────────────────────────────────────────────────
@@ -911,8 +937,11 @@ local function main()
   end
   local function fg_leave()
     if not fg_on then return end
-    sway_ws(way, "desk")
     fg_on = false
+    -- 微信回后台交给直投层：它决定把桌面（或别的 app）摆上来
+    local ok, raw = desk_click("wx.hide")
+    log("问直投层 wx.hide -> %s", ok and "ok" or ("fail: " .. tostring(raw):gsub("\n", " "):sub(1, 120)))
+    if not ok then sway_ws(way, "desk") end
   end
   while true do
     -- 没人接 wayland（微信/会话没起）就只等，不猜、不报
