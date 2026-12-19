@@ -70,7 +70,7 @@ curl -s localhost:8765/health         # 我自己（serve）还活着吗 {queued
 
 给用户看的一屏：桌面书架首格是**遥控**（二维码）。顺序只认 `config.lua` 每项的 `order`，**不是注册先后**；
 放不下时末位自动让给「更多」（`goto=apps:` 伪格子），**少一格不是被人改过**。
-注册表 11 项，`/root/.config/desktop/apps.hidden` 里 `- hello` `- 游戏`；该不该在查 `config.lua` 的 `exists()`。
+俄罗斯方块 `order=6` 是第二格；demo(`hello`) 默认隐藏（首起写 `apps.hidden`）；在不在查 `exists()`。
 
 ## 3 一个 socket 一个 app（全机唯一 IPC 协议）
 
