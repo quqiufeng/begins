@@ -4,17 +4,13 @@
 没有 X11、没有 D-Bus。你的手脚全在下面这几张表里；表里没有的能力就是**没有**，
 去 §13 对一遍再动手，别凭印象编 API。
 
-代价说明：每轮都进 system prompt（`prompt.lua:PROJECT_FILES` 读 `cwd/AGENTS.md`，
-`LITE_INSTRUCTIONS_CHARS` 超了**静默截尾**）。只写「不看就会踩坑」和「怎么调」，不写流水账。
-**cwd = `/opt/lite`** → `/opt/lite/AGENTS.md`（软链 → `/root/.local/share/lite/ws/AGENTS.md`，同一份）。
+每轮整份进 system prompt（`LITE_INSTRUCTIONS_CHARS` 超了**静默截尾**→只写踩坑和怎么调）。
+**cwd = `/opt/lite`** → `/opt/lite/AGENTS.md`（软链 `/root/AGENTS.md`，同一份）。
 
 **写 app 是硬规矩：只要沾「新增/修改一个 app」，动手前必须 `read /root/AGENTS-newapp.md` 读全全文**
-（五层接入口 + `appreg` + 手柄两条路 + 骨架 `desktop/sample/{hello,tetris,game}.lua` + 黑屏判据；
-`read` 被拒就 `cat`）。**grep 几个关键词不算读过**——不读必犯两类错：把 `click "select.<名字>"` 当
-「点开了」（它只移光标，真拉起是 `open.<名字>`）；「五层登记全对、屏全黑」时以为是层没接对。
-（原件 639 行 / 38KB，**故意拆出去**：放这里会被 `LITE_INSTRUCTIONS_CHARS` 截掉，等于没有）。
-**分辨率不对 → 请阅读 `/root/display.md` 修复**（EDID 池+display-adapt+drm-setmode；
-别自己改 `uEnv.txt`/`video=`）。
+（五层接入口 + `appreg` + 手柄 + 骨架 `desktop/sample/` + 黑屏判据；`read` 被拒就 `cat`）。
+**grep 不算读过**——不读必犯两错：把 `click "select.<名>"` 当点开了（须 `open.<名>`）；「五层全对、屏全黑」
+以为是层没接对。**分辨率不对 → 读 `/root/display.md`**（EDID 池+display-adapt+drm-setmode；别改 `uEnv.txt`/`video=`）。
 
 ## 0 三条自检（动手前先跑，10 秒）
 
@@ -64,7 +60,7 @@ curl -s localhost:8765/health         # 我自己（serve）还活着吗 {queued
 | 截图 | **只用** `/root/shot.sh out.png` | 三档自动选路，别自己写 lua/ffmpeg |
 | 读写 NAS | WebDAV（`dav://`），凭据 `/root/.env` | `WEBDAV_URL/USER/PASS/MOVIES/MUSIC/SEARCH` |
 | 手机/微信派活 | `:8765`（lite serve）+ H5 `:8081` | `/api/send` 把一句话塞进本进程 |
-| 微信 | sway 合成器 + `/opt/wechat/wechat`（wayland 客户端） | 会话常驻，见 §4-1。**2026-12-17 已删自带浏览器内核 `RadiumWMPF/`（346M，`/opt/wechat` 718M→372M）**：登录/聊天/传文件正常，小程序·公众号·聊天链接·视频号打不开（重装 deb 才有）。**新盒子离线包**：`tools/pack-wechat.sh` → `dist/wechat-4.1.13.29-arm64-*.tar.xz`（62M，自带 `install.sh`），见 `docs/wechat.md` §15 |
+| 微信 | sway 合成器 + `/opt/wechat/wechat`（wayland 客户端） | 会话常驻，见 §4-1。**2026-12-17 已删自带浏览器内核 `RadiumWMPF/`（346M，`/opt/wechat` 718M→372M）**：登录/聊天/传文件正常，小程序·公众号·聊天链接·视频号打不开（重装 deb 才有）。离线包 `tools/pack-wechat.sh`（62M），见 `docs/wechat.md` §15 |
 | 硬解转码 | `/opt/ffmpeg-hw/ffmpeg`、`/opt/drm/v4l2hevc-aarch64` | 见 §6 |
 | 内核/系统 | 能编能装（`~/x88Prox3/install.sh`） | **先问用户**，这是不可回退动作 |
 
@@ -103,15 +99,15 @@ curl -s -X POST localhost:8080/api/desktop -d '{"cmd":"click","id":"select.音�
 curl -s -X POST localhost:8080/api/desktop/call -d '{"fn":"app.goto","args":{"dir":"home:"}}'
 ```
 
-- 导航动作全集（`list` 回的就是它）：`nav.left/right/up/down/pageup/pagedown/home/end/ok/back/refresh/roots/menu/theme/fontup/fontdown/fontreset`、`view.screenshot/quit/yield/restore`、`select.<名字>`。
+- 导航动作全集（`list` 回的就是它）：`nav.{left,right,up,down,pageup,pagedown,home,end,ok,back,refresh,roots,menu,theme,fontup,fontdown,fontreset}`、`view.{screenshot,quit,yield,restore}`、`select.<名字>`。
 - **`call` 白名单实测**：`app.capture/goto/key/quit/rescan/restore/size/yield` + `wx.hide`/`wx.show`。
   代码里还有 `app.apps/hide/show/toggle`，但 **caps 没放行**（返 `capability denied`），别照代码名硬调。
-- `state` 里的关键字段：`dir`（当前目录，`home:`=书架）、`item`（选中项，含 `kind`）、`pos/total`、
+- `state` 关键字段：`dir`（`home:`=书架）、`item`（选中项，含 `kind`）、`pos/total`、
   `screen.{app,busy}`（谁占屏）、`book.{book,page}`、`window.{w,h,driver}`（`driver=KMSDRM|wayland`）、`roots[]`。
 - 虚拟条目（`kind`）：`nas host term music ebook wechat qr qr_remote more`；`lite` 是 `kind=term` 的**虚拟条目**
   （`cmd=/opt/desktop/deploy/lite.sh`，`keep_kbd=true`），只在 `home:` 层。
-- 两个码格（`qr`=8080 设置 / `qr_remote`=8081 遥控）**不预生成、不入库**：`core/qr.lua` 现问
-  openresty（`qr.lua` 挑 IPv4）→ `/tmp/desktop-qr*.png`。
+- 两个码格（`qr`=8080 设置 / `qr_remote`=8081 遥控）**不预生成、不入库**：`core/qr.lua` 现问 openresty
+  （IP 现取）→ `/tmp/desktop-qr*.png`；细节 `AGENTS-newapp.md` §12。
 - 起停一律 `systemctl restart desktop`；改了 openresty/bridge 配置用 `reload openresty`（不是 restart）。
 
 ### 4-1 微信会话（sway 合成器，唯一常驻的第二屏栈）
@@ -121,10 +117,19 @@ curl -s -X POST localhost:8080/api/desktop/call -d '{"fn":"app.goto","args":{"di
   `[title="^desktop$"]`（SDL 的 `app_id` 恒为 `luajit`），并发 `exec /opt/desktop/bin/wx-run.sh`。
 - `wx-run.sh` = 微信常驻外壳：退了**就地重拉**（退避 2→30s 封顶），**不带 sway 退**（sway 持 master）；
   跑满 60s 的正常退出清零计数，连续 10 次秒退才 `swaymsg exit` 还屏。
-- 会话里桌面是 **sway 客户端**（`window.driver=wayland`，不碰 `card0`），`box shot`（DRM plane）此时拍的是滞后帧，
+- 会话里桌面是 **sway 客户端**（`window.driver=wayland`，不碰 `card0`），`box shot`（DRM plane）此时是滞后帧；
   **验收只认** `runuser -u box -- env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-1 grim`。
-- 会话里还有 `lite` 侧栏（`lite-pane.service` 的 foot 窗）；它挂了 sway 报 `failed to read events from
-  the Wayland socket`，别急着拆 sway。
+- 会话里还有 `lite` 侧栏（`lite-pane.service` 的 foot 窗）；它挂了 sway 报 `failed to read events from the Wayland socket`，别拆 sway。
+
+### 4-2 直投层 + 微信后台唤醒→回后台（细节 `AGENTS-newapp.md` §14）
+
+- **直投层 = `desktop.service`，唯一仲裁者**：让屏 `click view.yield`（=`call app.yield`），收屏 `view.restore`；
+  一次性直出 app 由桌面起前 yield、退出后 restore。新 app 第一行 `. /opt/drm/direct-env.sh`；
+  **别自己 `swaymsg workspace`、别 `systemctl stop desktop`**。
+- **微信后台唤醒**：`wx-detect` 读 AT-SPI（`a11y_target_row`；后台 grim 拍到桌面，像素/OCR 仅兜底）
+  → `wx-newmsg.jsonl` → `wx-bridge`（正文 `wx.lua M.copy_last`）→ lite；要发时 `fg_enter()` 切
+  `sway_ws("1")`，发完 `fg_leave()` **交直投层 `click wx.hide`**（调不通才兜底 `sway_ws("desk")`）。
+  日志 `/tmp/wx-detect.log`、台账 `wx-bridge.claim`。
 
 ## 5 keybd（遥控键闸门，别停）
 
@@ -132,9 +137,8 @@ curl -s -X POST localhost:8080/api/desktop/call -d '{"fn":"app.goto","args":{"di
   `POST /api/keybd {"cmd":"key","name":"RIGHT"}` 或桌面在线时 `POST /api/desktop {"cmd":"key"}`。
 - 坐标点击是最后手段（`{"cmd":"click","x":..,"y":..}` 走 uinput）。
 - **lite 跑在 VT1 时 `keep_kbd=true`**：lite 自己不抓 evdev，keybd 一停遥控器彻底失灵，连「返回」都打不到桌面。
-- **「返回」在微信会话里是「隐藏」，不是退出**：`BACK/ESC/BROWSER_BACK` 被 keybd 截下，会话活着时调
-  桌面的 `wx.hide`（切 workspace → 桌面当 sway 客户端上屏，微信留在 `workspace 1`）；桌面没在跑/调不通就
-  兜底 `/opt/desktop/bin/wx-back.sh`。桌面自己 `nav.back` 仍是「回上一级目录」。
+- **「返回」在微信会话里是「隐藏」不是退出**：`BACK/ESC/BROWSER_BACK` 被 keybd 截下，会话活着时调桌面
+  `wx.hide`（桌面上屏，微信留 `workspace 1`）；调不通才兜底 `wx-back.sh`；桌面自己 `nav.back` 仍是「回上一级目录」。
 - `/api/box` 里 keybd 报 `online:false / connection refused` 但 socket 存在 → accept 卡住或刚重启，
   `systemctl restart keybd` 后重发 `state`，**别据此说遥控坏了**。
 
@@ -187,7 +191,7 @@ maximize/dual/eye/back/quit shelf.up/down/pageup/pagedown select.open app.ok`（
 /root/shot.sh /tmp/a.png     # 不给路径 → /tmp/shot-HHMMSS.png，成功打印路径
 ```
 
-按「屏现在归谁」三档：desktop 在跑 → socket `call app.capture`（SDL 读自己 renderer，不要 master）；没人出图 →
+按「屏现在归谁」三档：desktop 在跑 → `call app.capture`（SDL 自读 renderer）；没人出图 →
 `grabplane-aarch64` 抓主平面直出；外部 app 占屏 → 报错退出，让那个 app 自己落盘。**sway 会话里别用它**（§4-1）。
 
 | 现象 | 含义 / 下一步 |
@@ -208,22 +212,20 @@ maximize/dual/eye/back/quit shelf.up/down/pageup/pagedown select.open app.ok`（
 
 ## 12 lite 自己（我就是它）
 
-- 代码：`/root/.local/share/lite`（`tools/lite`、`lua/`、`helper/`、`lib/`、`bin/`、`third_party/`）。
-  **没有 `/opt/` 那份代码**；`/opt/lite` 是**数据/记忆目录**，别混。
-- 记忆在 `/opt/lite`：`mem.bin`+`mem.idx`+`mem.lock`（`LITE_SERVE_DIR`/`LITE_MEMORY_DIR` 指它）+`serve.log`。
-  **同时只有一个写实例**，被占时报 pid 退出码 3，只读用 `--readonly`。
-- 常驻：`lite-serve.service` → `tools/serve_up.sh --loop`，`0.0.0.0:8765`。TUI 由桌面 `lite` 图标拉起
-  （`/opt/desktop/deploy/lite.sh`：`chvt 1`+`openvt`+解绑 fbcon，退出反过来），**全程不动 `desktop.service`**。
+- 代码：`/root/.local/share/lite`（`tools/lite`、`lua/`、`helper/`、`lib/`）。**没有 `/opt/` 那份代码**；
+  `/opt/lite` 只是**数据/记忆目录**，别混。
+- 记忆在 `/opt/lite`：`mem.bin`+`mem.idx`+`mem.lock`（`LITE_SERVE_DIR`）+`serve.log`；**同时只有一个写实例**，
+  被占时报 pid 退出码 3，只读 `--readonly`。
+- 常驻：`lite-serve.service` → `tools/serve_up.sh --loop`（`0.0.0.0:8765`）；TUI 由桌面 `lite` 图标拉起
+  （`/opt/desktop/deploy/lite.sh`：`chvt 1`+`openvt`+解绑 fbcon），**全程不动 `desktop.service`**。
 - 干活：`lite --once --json "prompt"`（单轮）、`tools/test.sh`（回归）、`tools/build.sh`（改 C 必走）、
-  `tools/release.sh`（进安装树，直接改安装树会被覆盖）。
-- 自造插件放 `helper/<name>.lua`（按名即调）；`native` 可现场编 `.so`。改仓库文件用 `edit/write`，
-  **不要 `sed -i`**。
-- **工具怎么用/能力到哪 → 读 lite 自带手册** `/root/.local/share/lite/AGENTS.md`（通用规则：§2 代码地图、
-  §3 命令、§5 扩展「`helper/` 插件 + `native` 现场编 `.so` + FFI」）+ `design.md`/`trace.md`、
-  `tools/run.sh plugins --json`（插件清单带加载错误）。**内置工具只是快捷键，缺能力先造。**
-  本文件先命中就**直接返回**，那份只是兜底（`prompt.lua:53/60`）；上限 20000 字节，**别往上堆**。
-- **软链要自己验**：serve 的 cwd 是 `/opt/lite`、桌面 TUI 的 cwd 是 `/root/.local/share/lite/ws`，两边都要有
-  指向 `/root/AGENTS.md` 的软链（`deploy-opt.sh` 建），缺了盒上就只知道通用规则。
+  `tools/release.sh`（进安装树；直接改安装树会被覆盖）。
+- 自造插件放 `helper/<name>.lua`（按名即调）；`native` 可现场编 `.so`。改文件用 `edit/write`，**不要 `sed -i`**。
+- **工具怎么用/能力到哪 → 读 lite 自带手册** `/root/.local/share/lite/AGENTS.md`（§2 代码地图/§3 命令/§5 扩展
+  `helper/`+`native` 编 `.so`+FFI）+ `design.md`/`trace.md`、`tools/run.sh plugins --json`。**内置工具只是快捷键，
+  缺能力先造。** 本文件先命中就返回，那份只兜底（`prompt.lua:53/60`）；上限 20000 字节，**别往上堆**。
+- **软链要自己验**：serve 的 cwd `/opt/lite`、桌面 TUI 的 cwd `/root/.local/share/lite/ws` 都要有指向
+  `/root/AGENTS.md` 的软链（`deploy-opt.sh` 建）。
 - **shell 坑（真踩过）**：`cat > file` 在 stdin=`/dev/null` 时把文件写**空**（写脚本后必 `wc -c` 验）；
   `pkill -f` 会杀掉自己的 ssh；盒上**没有** `/usr/bin/time`、`xxd`、`socat`、`nc`、`uhubctl`。
 
@@ -233,7 +235,7 @@ maximize/dual/eye/back/quit shelf.up/down/pageup/pagedown select.open app.ok`（
 |---|---|
 | X11 / xdotool / D-Bus | 没有。窗口、点击、截图全走 §3 的 socket |
 | 浏览器 / chromium | **有**：`/usr/bin/chromium` 156.0.8078.129 + `/usr/bin/cage`，书架有「浏览器」格；调试口见 `x98h-newapp.md` §9（CDP 9222） |
-| 微信 | **有**：`/opt/wechat/wechat` + `/usr/bin/sway` + `/opt/desktop/bin/wx-run.sh`、`wx-back.sh`；书架第 3 格（§4-1）。PC 版 `wechat_watch` 那套仍不可用 |
+| 微信 | **有**：`/opt/wechat/wechat` + `sway` + `wx-run.sh`/`wx-back.sh`；书架第 3 格（§4-1） |
 | 代理 mihomo | **没有**该单元/二进制 → 盒上**不能直连外网**，别 curl 公网 |
 | 语音三件套 | `bin/asrd/ttsd/ocrd` 在，但**服务未起、`/opt/models` 不在** → 不能用 `voice` |
 | 前面板 VFD（vfdd） | 没有（那是 123 的） |
@@ -256,5 +258,5 @@ reader / player / music 由桌面或 shell 拉起、用完就退，socket 不在
 4. 结论标来源：读代码 `[static]`、实跑验证 `[verified]`。**没验证的别说成验证过**。
 5. 收尾：跨会话仍成立的坑写进这份文档，或 `remember`。别写「我做了啥」的流水账。
 6. **不可回退动作**（编/换内核、动 `/boot`/`uEnv.txt`/`boot.cmd`、改分辨率、刷机、装系统包）**先问用户**，
-   并先 `git log`+`recall`+读对应章节。125 曾因 `uEnv.txt` 写 `LINUX=/boot/zImage-…` 黑屏（`fatload` 根是 FAT 分区根）。
+   并先 `git log`+`recall`+读对应章节（125 曾因 `uEnv.txt` 写 `LINUX=/boot/zImage-…` 黑屏）。
 

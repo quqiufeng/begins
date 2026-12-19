@@ -890,3 +890,83 @@ wx-detect 一直报「未启用」）、没有 `/opt/desktop/models`、库只在
     四个文件，编完把 `ocr_simple.c` 的 md5 写进 `/opt/desktop/lib/.ocr-src.md5`，下次源没改
     就不重编（重复跑 0 变更）；
   - `verify()` 里加两条：v5 模型齐不齐、`libocr_simple.so` 在不在（缺任一条算异常）。
+
+## 14 直投层：谁占主平面、怎么让/收，微信后台唤醒→处理→回后台（2026-12-19）
+
+**直投层 = 「屏幕这一条主平面归谁」的仲裁者**，就是 `desktop.service` 自己（`/opt/desktop/main.lua`）。
+它同时是书架、是遥控键的落点、也是 `:8080/api/desktop` 唯一入口。别的 app 想上屏**只能求它让**，
+不许自己去抢 DRM master（抢来的后果：`-EBUSY`、黑屏、桌面永久没窗口）。
+
+### 14.1 让屏 / 收屏：两条等价口令 + 两组状态位
+
+| 做什么 | 怎么调（自动化口） | 代码 |
+|---|---|---|
+| 桌面让出主平面（进程不退、后台继续应答） | `click "view.yield"` 或 `call {"fn":"app.yield"}` | `main.lua:861 yield_display`（`win:suspend()`）、`1131/1304` |
+| 桌面把主平面收回来 | `click "view.restore"` 或 `call {"fn":"app.restore"}` | `main.lua:875 restore_display`（`win:resume()`） |
+| 读当前谁占屏 | `GET /api/desktop` → `state.screen.app` / `state.screen.busy` | — |
+
+- 判据只有一条：**窗口在不在**（`win.ren`）。别再自己记 `yielded` 布尔——历史上「launcher 用
+  `screen:suspend()` 拆了窗口、`yielded` 还是 false」导致 restore 回 `already`、桌面永久没窗口。
+- `restore_display` 失败时 `yielded` **必须保持 true**（老代码写 false → 下次 restore 走 `already`
+  分支 → 只能重启桌面）。
+- CAPS 白名单（`main.lua:705`）：`click` 放行 `^view%.yield$`/`^view%.restore$`/`^wx%.hide$`/`^wx%.show$`/
+  `^app%.hide%.`/`^app%.show%.`/`^app%.toggle%.`；`call` 放行 `app.yield/app.restore` 等。
+  代码里另有 `app.apps/hide/show/toggle` 但 **caps 没放行** → 返 `capability denied`，别硬调。
+
+### 14.2 别人怎么「被直投层调配」（三条既有现实，别发明第四条）
+
+1. **一次性直出 app（音乐 mpv / 播放器 / 浏览器 cage / 游戏 / 阅读器）**：
+   桌面 `launcher:run()` 起它之前先 `screen:suspend()`（等价 yield），app 起来第一行
+   `. /opt/drm/direct-env.sh`（`DRM_REQUIRE_MASTER=1`）拿 master 并 `drm_mode_baseline` 还原模式；
+   退出后桌面 `win:resume()` 收回来。
+   - 播放器走的是「踹 systemd」那条老路：`play.sh:767 drm_yield_kick` 开局就 `systemctl stop --no-block desktop`，
+     `play.sh:775 drm_yield` 等它退干净（最多 5s）再起播，落 `/tmp/play.desktop.stopped` 供 `resident-heal.sh` 还原。
+   - 阅读器是被桌面让屏后进入的：`DRM_REQUIRE_MASTER=0 . /opt/drm/direct-env.sh`（不再自己抢 master）。
+2. **微信 / lite（sway 会话里的两个 wayland 客户端）**：它们**不碰 master**，sway 持着。
+   桌面的调配手段只有两个动作：`wx.hide`（切 `workspace desk`，桌面自己作为 sway 客户端上屏）和
+   `wx.show`（切 `workspace 1`）。CAPS 明确放行 `^wx%.hide$`/`^wx%.show$`，因为 keybd 的「返回」和
+   桌面自己的「微信」格都要调它。
+3. **纯 HTTP/socket 后端（keybd、bridge、ocrd、asrd）**：不占屏，不参与让屏，只被调用。
+
+**谁来判断「现在该谁上屏」**：桌面自己（`screen.app/busy`、书架选中项、yield/restore）——
+其它进程只报需求、不裁决。所以新 app 别自己 `swaymsg workspace`，也别 `systemctl stop desktop`
+（那是 `play.sh` 的历史特例，不是模板）。
+
+### 14.3 微信后台唤醒 → 处理指令 → 回后台静默（全链路，2026-12-19 实测）
+
+微信**留在后台**（sway 的 `workspace 1` 不被聚焦、屏幕上桌面在 `desk`）时，一条新消息是这样走完的：
+
+```
+① wx-detect.service（User=box，常驻）
+   · 主路 AT-SPI：a11y_target_row() 每轮 locate_all{app=wechat,role="list item",showing=true,
+     max=8000,depth=30}，取 cx<400 且首行是 File Transfer/文件传输助手 的会话行；
+     name 按 "\n" 分段 = 会话名 | Pinned to top | [N] 角标 | 预览 | 时间
+     → 有 [N] = 未读，key = "时间|预览|角标"（i==1 是会话名，不算预览）
+   · a11y 拿不到才回落像素红点 + sweep + 首行名字门（后台 mode 下 grim 抓到的是桌面，像素路是瞎的）
+   · 事件唤醒：dbus-monitor 盯 at-spi 的 TextChanged/NameChanged/ChildrenChanged，POLLHUP 回退 5s 轮询
+   ↓ 写 /home/box/.cache/wx-newmsg.jsonl
+② wx-bridge.path/.service（root，oneshot，`WX_BRIDGE_*` 路径可覆）
+   · 认领 = /home/box/.cache/wx-bridge.claim（一行 <epoch>\t<n>\t<claimed|delivered|nobody>\t<正文80字>）
+   · 取正文：dynamic.lua → loadfile wx.lua → M.copy_last（**不用** OCR 猜、不写死坐标）
+   ↓ 文本回给 lite（serve :8765）
+③ lite 处理完要发回去 → desktop/bin/wx.lua M.send
+   · 若在后台：wx-detect 的 fg_enter() 先 sway_ws("1") 把微信切到前台（只切自己切的那种）
+   · A11Y_TTL=15s（读缓存），M.copy_last 内部 open 前强制 ttl=0 重扫
+   ↓ 发完
+④ 回到后台：fg_leave() 不问 workspace 名字，**问直投层** `desk_click("wx.hide")`
+   （/tmp/desktop-automation.sock，一行 JSON `{"cmd":"click","id":"wx.hide"}`；CAPS 放行）
+   → 桌面 wx_hide() 决定回哪（自己上屏 + 切 desk）
+   → 直投层调不通才兜底 sway_ws("desk")
+```
+
+一句话：**检测靠 AT-SPI（像素/OCR 只兜底），切前台靠 `sway_ws("1")`，回后台交直投层 `wx.hide`。**
+日志：`/tmp/wx-detect.log`（`sway_ws -> workspace 1 (ok)` / `未读角标消失` / `问直投层 wx.hide -> ok`）、
+`/tmp/desktop.log`（`返回：切到 desk workspace…` / `切回微信：切到 workspace 1`）、
+`/home/box/.cache/wx-bridge.log`。
+
+复现/排查要点：
+- 卡在检测：先 `tail -20 /tmp/wx-detect.log` 看有没有 `new message #N（AT-SPI：…）`；没有就查
+  `wx-a11y.lua locate_all` 是否返回 nil（AT-SPI 断了/微信没开无障碍）→ 那条才会落回像素路。
+- 卡在「切过去了但不回后台」：`grep 'wx.hide' /tmp/wx-detect.log /tmp/desktop.log`，
+  看是不是 automation socket 不在 → 兜底 `sway_ws("desk")` 生效没有。
+- `A11Y_TTL` 别调回 1s：一次 copy 内会重复扫 5 遍全树（+ OCR 回落），白耗十几秒。
