@@ -707,7 +707,13 @@ end
 -- 追加一行给常驻 vmoused，然后轮询到队列被吃干净（不是固定延时）
 local function vm(line, timeout_ms)
   lock_take()
-  local f = io.open(VM_CMD, "a")
+  -- 不能直接用 io.open(path,"a")：那带 O_CREAT，而内核 fs.protected_regular=2
+  -- 会让 root 在 /tmp（sticky）里 O_CREAT 打开属 box 的文件直接 EACCES
+  -- （2026-12-19 14:15 实测：wx-bridge 跑 root、detect 跑 box 建的文件 →
+  -- 「打不开 /tmp/vmouse.cmd」有消息取不到正文）。已有文件走 r+ 追加，
+  -- 只有文件真不存在时才 O_CREAT 自建。
+  local f = io.open(VM_CMD, "r+")
+  if f then f:seek("end") else f = io.open(VM_CMD, "a") end
   if not f then die("打不开 " .. VM_CMD .. "（vmoused 没跑？systemctl status vmoused）") end
   f:write(line .. "\n")
   f:close()
@@ -1003,7 +1009,7 @@ end
 -- 里找不到 Send File」，然后退回像素路径（2026-12-17 实测，见 docs/wechat.md §14）。
 -- 快照复用窗口：整棵树一次 ~2.2s（D-Bus 延迟主导），一个窗口内所有查询共用
 -- 快照（header_is / list_item_a11y / bar_pt_a11y / input_pt 都不再各扫一遍）。
-local A11Y_TTL = 1000
+local A11Y_TTL = 15000
 
 local function a11y_rect(names, opts)
   local m = a11y()
@@ -2281,7 +2287,14 @@ function M.copy_last(name)
   -- 快路（进会话之后再试一次）：上面那次是「人已经在会话里」才跑；
   -- 刚 open 进来时 header_is 在前，所以这里补一发 AT-SPI 直读，命中就不碰键鼠。
   do
-    local t = last_msg_a11y(name)
+    -- open 刚点完行：聊天区重载完 AT-SPI 树里才有新气泡，缓存的快照是点之前的
+    -- （那时还是旧会话/空聊天区）。等一拍、强制重扫一次（ttl=0），别直接落右键。
+    local t
+    for i = 1, 2 do
+      if i > 1 then ffi.C.usleep(600000) end
+      t = last_msg_a11y(name, 0)
+      if t and t ~= "" then break end
+    end
     if t and t ~= "" then
       trace("copy a11y 直读（open 后，%dB）：%s", #t, t:gsub("[\r\n]", " "):sub(1, 60))
       if voice_try then t = voice_try(t) end   -- nil = 语音转了但没看到转写，别拿 Audio2"sec 冒充正文
@@ -2361,8 +2374,9 @@ end
 -- 要发 right/DOWN/ENTER，菜单认不出来还会补发 ESC，ESC 打到主窗上把微信
 -- 弹成「Log out?」确认框（2026-12-17 18:05 实测：菜单那条盲 ESC 之后
 -- floating_con 330x231 就挂上来了）。结构里有正文就别再碰键鼠。
-last_msg_a11y = function(name)
-  local list = a11y_all({ role = "list item", depth = 30, max = 8000 })
+last_msg_a11y = function(name, ttl)
+  local list = a11y_all({ role = "list item", depth = 30, max = 8000,
+                          ttl_ms = ttl or A11Y_TTL })
   if not list then return nil end
   local r = win()
   if not r then return nil end
@@ -2511,14 +2525,14 @@ local function header_rect()
   return { x, r.y + G.HDR_Y, w, G.HDR_H }
 end
 
-function header_is(name)
+function header_is(name, ttl)
   -- ① AT-SPI：会话标题是聊天区顶部那条 role="label"（123 实测
   --    label "File Transfer" [417,47 78x19]）。结构定位零截图、零 OCR，
   --    wait_header 那种 250ms 轮询才跑得动（OCR 一次 0.6~1.2s，轮两下就超时）。
   do
     -- 走快照（A11Y_TTL=1000ms）：整棵树一次 ~2.2s，同窗口内的第二问 2ms。
     -- wait_header 250ms 一轮就靠这个复用才跑得动（否则第一轮就超时）。
-    local list = a11y_all({ role = "label", ttl_ms = A11Y_TTL })
+    local list = a11y_all({ role = "label", ttl_ms = ttl or A11Y_TTL })
     if list then
       local r = win()
       local sbm = sb_now() or G.SB
@@ -2555,10 +2569,14 @@ end
 -- 就是双击，**双击会单开一扇独立会话窗把主窗顶掉** —— 后面所有落点全错位。
 -- 所以改成：点一下，然后轮询标题直到超时；无论结果如何都绝不在一次判定里补第二下。
 local function wait_header(name, ms)
-  local spent, step = 0, 250000
+  -- 点完行后右栏要 1.2~2.0s 才画出标题：先让 600ms 再扫。
+  -- 必须 ttl=0 强制重扫（缓存的快照里标题还是旧的，会永远看不到变化），
+  -- 一次整树扫 ~1s，所以步长 500ms 而不是 250ms。
+  ffi.C.usleep(600000)
+  local spent, step = 0, 500000
   while true do
-    if header_is(name) then return true end
-    if spent >= (ms or 2500) * 1000 then return false end
+    if header_is(name, 0) then return true end
+    if spent >= (ms or 4000) * 1000 then return false end
     ffi.C.usleep(step)
     spent = spent + step
   end

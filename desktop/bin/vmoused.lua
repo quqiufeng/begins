@@ -43,6 +43,8 @@ int unlink(const char *path);
 int access(const char *path, int mode);
 int chmod(const char *path, unsigned int mode);
 int open(const char *path, int flags, unsigned int mode);
+int close(int fd);
+int truncate(const char *path, long len);
 ]]
 
 local W        = tonumber(os.getenv("VM_W") or "") or 2560
@@ -237,7 +239,13 @@ local function drain()
   f:close()
   if data:match("^%s*$") then return 0 end
   local okn, badn = 0, 0
-  local g = io.open(CMD, "w"); if g then g:close() end    -- 先截断，再执行
+  -- 先截断，再执行。**不能**用 io.open(CMD,"w")：它带 O_CREAT，而内核
+  -- fs.protected_regular=2 会让 root 在 /tmp（sticky）里以 O_CREAT 打开属 box
+  -- 的文件直接 EACCES → 截断失败，同一批指令被 inotify 每一轮反复重放
+  -- （2026-12-19 14:2x 实测：屏幕上鼠标自己一直点来点去）。
+  -- open(O_WRONLY|O_TRUNC) 不带 O_CREAT 就不受限；退化路径用 truncate(2)。
+  local tfd = C.open(CMD, 1 + 512, 0)
+  if tfd >= 0 then C.close(tfd) else C.truncate(CMD, 0) end
   for line in data:gmatch("[^\n]+") do
     if line:match("%S") then
       local called, res, why = pcall(execute, line)
