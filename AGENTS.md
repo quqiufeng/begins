@@ -36,7 +36,7 @@
 | 125 | `root@192.168.1.125` X88 Pro X3 | S905X3 sm1 / 出厂 `6.18.37-ophub` | BenQ（`uEnv.txt` 必须保留 `video=HDMI-A-1:1920x1080@60e`） |
 | 129 | `root@192.168.1.129` **Painet P5**（原 128） | H618 / 出厂 `6.18.59-ophub`（eMMC，dtb `sun50i-h618-painet-p5.dtb`） | HDMI（不要写 `video=…@60e`） |
 
-129 硬件速记（详见 `128-emmc-armbian.md` §1）：PMIC AXP313a(i2c 0-0036)、`eth@5020000` RGMII + RTL8211F(phy@1)、
+129 硬件速记（详见 `painet-p5.md` §1）：PMIC AXP313a(i2c 0-0036)、`eth@5020000` RGMII + RTL8211F(phy@1)、
 eMMC 116.6G HS200、「WiFi 在 mmc1 且 dts 里 disabled（无 WiFi）」、蓝牙 brcm bcm43438-bt、Mali-G31 panfrost、
 cedrus `/dev/video0`、HDMI 出声卡 card0、IR、CEC、4GB/4 核。树 `linux-7.2.12` 原本**没有** painet-p5 dts（已补，见 §9）。
 

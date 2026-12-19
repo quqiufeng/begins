@@ -1,4 +1,4 @@
-# 128 盒子（Painet P5 / H618）刷 Armbian 到 eMMC 全过程
+# Painet P5（H618）· 128 盒子刷 Armbian 到 eMMC 全过程
 
 > 2026-12-19 实录。机器：局域网新盒子 **128**（板子 **Painet P5**，芯片全志 **H618** / `sun50iw9p1` / 4GB / eMMC 116.6G），
 > MAC `20:24:0b:14:4c:e3`，序列号 `ZXC12511040210`。出厂是伪装 Pixel 3 的 Android 12（`ro.boot.flash.locked=1`、
